@@ -245,7 +245,12 @@ impl LpModel {
                 continue;
             }
 
-            let tokens: Vec<&str> = line.split_whitespace().collect();
+            // Standard MPS inline comments start at any whitespace-delimited
+            // field whose first character is '$'.
+            let tokens: Vec<&str> = line
+                .split_whitespace()
+                .take_while(|tok| !tok.starts_with('$'))
+                .collect();
             if tokens.is_empty() {
                 continue;
             }
@@ -760,5 +765,15 @@ ENDATA
         let m3 = parse_mps_str(neg_up_only);
         assert_eq!(m3.col_lb[0], -INF);
         assert_eq!(m3.col_ub[0], -1.0);
+    }
+
+    #[test]
+    fn mps_inline_dollar_comment_ignored() {
+        let mps = "NAME test\nROWS\n N OBJ\n L R1\nCOLUMNS\n C1 R1 0 $ empty column\n C2 OBJ 2 R1 1 $comment\nRHS\n RHS1 R1 5 $ rhs note\nENDATA\n";
+        let model = LpModel::from_mps_reader(mps.as_bytes()).unwrap();
+        assert_eq!(model.num_col, 2);
+        assert_eq!(model.num_row, 1);
+        assert_eq!(model.col_cost[1], 2.0);
+        assert_eq!(model.row_ub[0], 5.0);
     }
 }

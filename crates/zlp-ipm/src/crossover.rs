@@ -1776,8 +1776,12 @@ impl Crossover {
         pivot_tol: f64,
         ctl: &Control<'_>,
     ) -> Result<PrimalPushStatus, String> {
+        let mut retries = 0usize;
         loop {
-            check_control(ctl)?;
+            if retries > 0 {
+                check_control(ctl)?;
+            }
+            retries += 1;
             if self.inverse[j] < 0 || self.at_bound(j) {
                 return Ok(PrimalPushStatus::Pushed);
             }
@@ -1995,6 +1999,14 @@ impl Crossover {
                 }
             }
             if pending.len() >= UPDATE_WINDOW && !push_ctl.is_stopped() {
+                // Group smallest-displacement nonbasics together before bisection
+                // so blocks of near-bound variables can be jointly pushed in a single FTRAN.
+                pending.sort_unstable_by(|&a, &b| {
+                    (self.x[a] - self.nearest_bound(a))
+                        .abs()
+                        .total_cmp(&(self.x[b] - self.nearest_bound(b)).abs())
+                        .then(a.cmp(&b))
+                });
                 let mut queue = VecDeque::new();
                 if shrank {
                     queue.push_back((0, pending.len()));
@@ -2045,15 +2057,17 @@ impl Crossover {
             let mut deferred = Vec::new();
             let mut locked_deferred = Vec::new();
             let count = pending.len();
-            for j in pending {
-                check_control(ctl)?;
-                if push_ctl.is_stopped() {
-                    if std::env::var_os("ZLP_CROSSOVER_PROFILE").is_some() {
-                        eprintln!(
-                            "crossover primal_push: budget exhausted; snapping remaining nonbasics"
-                        );
+            for (step_idx, j) in pending.into_iter().enumerate() {
+                if (step_idx & 63) == 0 {
+                    check_control(ctl)?;
+                    if push_ctl.is_stopped() {
+                        if std::env::var_os("ZLP_CROSSOVER_PROFILE").is_some() {
+                            eprintln!(
+                                "crossover primal_push: budget exhausted; snapping remaining nonbasics"
+                            );
+                        }
+                        return Ok(self.snap_nonbasics());
                     }
-                    return Ok(self.snap_nonbasics());
                 }
                 match self.try_primal_push(j, tol, lock_priced_basics, pivot_tol, ctl)? {
                     PrimalPushStatus::Pushed => {}
