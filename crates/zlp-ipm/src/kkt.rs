@@ -1277,43 +1277,6 @@ impl AssemblyLane {
 }
 
 impl NormalRows {
-    #[inline(always)]
-    fn accumulate_col_tail(
-        rows_j: &[u32],
-        vals_j: &[f64],
-        scale: f64,
-        first: usize,
-        accumulator: &mut [f64],
-    ) {
-        let len = rows_j.len();
-        let mut k = 0;
-        if first == 0 {
-            while k + 4 <= len {
-                accumulator[rows_j[k] as usize] += scale * vals_j[k];
-                accumulator[rows_j[k + 1] as usize] += scale * vals_j[k + 1];
-                accumulator[rows_j[k + 2] as usize] += scale * vals_j[k + 2];
-                accumulator[rows_j[k + 3] as usize] += scale * vals_j[k + 3];
-                k += 4;
-            }
-            while k < len {
-                accumulator[rows_j[k] as usize] += scale * vals_j[k];
-                k += 1;
-            }
-        } else {
-            while k + 4 <= len {
-                accumulator[rows_j[k] as usize - first] += scale * vals_j[k];
-                accumulator[rows_j[k + 1] as usize - first] += scale * vals_j[k + 1];
-                accumulator[rows_j[k + 2] as usize - first] += scale * vals_j[k + 2];
-                accumulator[rows_j[k + 3] as usize - first] += scale * vals_j[k + 3];
-                k += 4;
-            }
-            while k < len {
-                accumulator[rows_j[k] as usize - first] += scale * vals_j[k];
-                k += 1;
-            }
-        }
-    }
-
     fn assemble_columns(
         &self,
         a: Csc<'_>,
@@ -1328,20 +1291,15 @@ impl NormalRows {
         match &self.entries {
             NormalEntries::Compact(entries) => {
                 for i in lane {
-                    if (i - first) & 255 == 0 {
+                    if (i - first) % 256 == 0 {
                         check_stop(ctl)?;
                     }
                     for &(j, q) in &entries[self.ptr[i]..self.ptr[i + 1]] {
                         let (j, q) = (j as usize, q as usize);
-                        let end = a.start[j + 1];
                         let scale = a.value[q] * d[j];
-                        Self::accumulate_col_tail(
-                            &a.row[q..end],
-                            &a.value[q..end],
-                            scale,
-                            first,
-                            accumulator,
-                        );
+                        for p in q..a.start[j + 1] {
+                            accumulator[a.row[p] as usize - first] += scale * a.value[p];
+                        }
                     }
                     for p in pattern.ptr[i]..pattern.ptr[i + 1] {
                         write(
@@ -1353,19 +1311,14 @@ impl NormalRows {
             }
             NormalEntries::Wide(entries) => {
                 for i in lane {
-                    if (i - first) & 255 == 0 {
+                    if (i - first) % 256 == 0 {
                         check_stop(ctl)?;
                     }
                     for &(j, q) in &entries[self.ptr[i]..self.ptr[i + 1]] {
-                        let end = a.start[j + 1];
                         let scale = a.value[q] * d[j];
-                        Self::accumulate_col_tail(
-                            &a.row[q..end],
-                            &a.value[q..end],
-                            scale,
-                            first,
-                            accumulator,
-                        );
+                        for p in q..a.start[j + 1] {
+                            accumulator[a.row[p] as usize - first] += scale * a.value[p];
+                        }
                     }
                     for p in pattern.ptr[i]..pattern.ptr[i + 1] {
                         write(
