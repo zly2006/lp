@@ -535,7 +535,7 @@ impl NewtonRhs {
             });
         }
         let start = Instant::now();
-        kkt.solve(rx, &self.rb, &mut d.x, &mut d.y, ctl)?;
+        kkt.solve_direct(rx, &self.rb, &mut d.x, &mut d.y, ctl)?;
         let elapsed = start.elapsed();
         for (k, &j) in bounds.lower.iter().enumerate() {
             d.sl[k] = d.x[j] - self.rl[k];
@@ -822,6 +822,7 @@ impl Refinement {
         } = equations;
         let elapsed = rhs.solve(bounds, p, &mut self.rx, d, kkt, ctl)?;
         let mut previous = f64::INFINITY;
+        let mut best_omega = f64::INFINITY;
         for pass in 0..=options.max_refinement_steps {
             if ctl.is_stopped() {
                 return Err(KktError::Interrupted);
@@ -843,6 +844,7 @@ impl Refinement {
             if omega >= previous || !omega.is_finite() {
                 break;
             }
+            best_omega = omega;
             if pass > 0 {
                 std::mem::swap(d, &mut self.candidate);
             }
@@ -859,6 +861,14 @@ impl Refinement {
             add(&mut c.su, &d.su, 1.0);
             add(&mut c.zl, &d.zl, 1.0);
             add(&mut c.zu, &d.zu, 1.0);
+        }
+        // Trigger barrier regularization retry only when 6-block backward error
+        // remains genuinely large (> 1e-6) after outer refinement, avoiding both
+        // premature aborts on 1e-10 directions and unregularized garbage steps.
+        if options.max_refinement_steps > 0 && best_omega > 1e-6 {
+            return Err(KktError::InaccurateSolve {
+                residual: best_omega,
+            });
         }
         Ok(elapsed)
     }

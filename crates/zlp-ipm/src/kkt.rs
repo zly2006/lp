@@ -2387,6 +2387,29 @@ impl NewtonSystem for NormalEquationsKkt<'_> {
             |rx, ry, dx, dy| self.solve_state.direct(rx, ry, dx, dy, ctl),
         )
     }
+    fn solve_direct(
+        &mut self,
+        rx: &[f64],
+        ry: &[f64],
+        dx: &mut [f64],
+        dy: &mut [f64],
+        ctl: &Control<'_>,
+    ) -> Result<(), KktError> {
+        budget(self.solve_state.sparse.required, ctl)?;
+        if !self.ready {
+            return Err(failed("refactor must succeed before solve"));
+        }
+        check_stop(ctl)?;
+        if rx.len() != self.form.num_vars()
+            || dx.len() != rx.len()
+            || ry.len() != self.form.num_rows()
+            || dy.len() != ry.len()
+            || rx.iter().chain(ry).any(|v| !v.is_finite())
+        {
+            return Err(failed("invalid Newton RHS or output dimensions"));
+        }
+        self.solve_state.direct(rx, ry, dx, dy, ctl)
+    }
 }
 
 /// Sparse signed quasi-definite system, retaining structural and logical columns.
@@ -2525,6 +2548,41 @@ impl NewtonSystem for AugmentedKkt<'_> {
                 check_stop(ctl)
             },
         )
+    }
+    fn solve_direct(
+        &mut self,
+        rx: &[f64],
+        ry: &[f64],
+        dx: &mut [f64],
+        dy: &mut [f64],
+        ctl: &Control<'_>,
+    ) -> Result<(), KktError> {
+        budget(self.sparse.required, ctl)?;
+        if !self.ready {
+            return Err(failed("refactor must succeed before solve"));
+        }
+        check_stop(ctl)?;
+        if rx.len() != self.form.num_vars()
+            || dx.len() != rx.len()
+            || ry.len() != self.form.num_rows()
+            || dy.len() != ry.len()
+            || rx.iter().chain(ry).any(|v| !v.is_finite())
+        {
+            return Err(failed("invalid Newton RHS or output dimensions"));
+        }
+        let n = rx.len();
+        for (v, &j) in self.sparse.rhs.iter_mut().zip(&self.sparse.permutation) {
+            *v = if j < n { rx[j] } else { ry[j - n] };
+        }
+        self.sparse.numeric.solve(&mut self.sparse.rhs, n + ry.len(), 1);
+        for (&v, &j) in self.sparse.rhs.iter().zip(&self.sparse.permutation) {
+            if j < n {
+                dx[j] = v;
+            } else {
+                dy[j - n] = v;
+            }
+        }
+        check_stop(ctl)
     }
 }
 

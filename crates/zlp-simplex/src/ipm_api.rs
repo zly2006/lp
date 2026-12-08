@@ -307,6 +307,20 @@ pub trait NewtonSystem {
         dy: &mut [f64],
         ctl: &Control<'_>,
     ) -> Result<SolveStats, KktError>;
+
+    /// Single direct KKT solve without internal 2-block residual/refinement.
+    /// Used by the barrier's outer 6-block iterative refinement loop to avoid
+    /// redundant SpMVs and nested refinement passes.
+    fn solve_direct(
+        &mut self,
+        rx: &[f64],
+        ry: &[f64],
+        dx: &mut [f64],
+        dy: &mut [f64],
+        ctl: &Control<'_>,
+    ) -> Result<(), KktError> {
+        self.solve(rx, ry, dx, dy, ctl).map(|_| ())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
