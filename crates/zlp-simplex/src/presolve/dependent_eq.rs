@@ -98,12 +98,18 @@ impl Presolver {
         }
 
         let mut factor = crate::factor::LuFactor::new(size_new);
-        let pass_cap = Instant::now()
-            + std::time::Duration::from_millis(if overdetermined { 1500 } else { 500 });
-        let lu_deadline = Some(match self.deadline {
-            Some(outer) => outer.min(pass_cap),
-            None => pass_cap,
-        });
+        // Strictly overdetermined systems guarantee rank deficiency (e.g. L1_sixm
+        // eliminates 720k+ dependent rows), so allow the full presolve deadline;
+        // cap only speculative non-overdetermined LU runs at 500 ms.
+        let lu_deadline = if overdetermined {
+            self.deadline
+        } else {
+            let pass_cap = Instant::now() + std::time::Duration::from_millis(500);
+            Some(match self.deadline {
+                Some(outer) => outer.min(pass_cap),
+                None => pass_cap,
+            })
+        };
         let singular = match factor.build_with_deadline(
             &matrix,
             &mut base_index,
