@@ -653,8 +653,15 @@ fn estimate_ipm_price_secs(
     let n_it = (10.0 + 5.0 * max_dim.log10()).clamp(20.0, 48.0);
     let parallel_scale = (threads.max(1) as f64).powf(hw.parallel_gamma);
     let aug_mult = if cost.selected_augmented { hw.omega_aug } else { 1.0 };
+    let k = cost.dense_cols as f64;
+    let border_iter = if k > 0.0 {
+        (k * fnnz) / hw.kappa_mem
+            + (k * k * k / 3.0 + k * k * r) / (hw.kappa_chol * parallel_scale)
+    } else {
+        0.0
+    };
     let chol_iter =
-        aug_mult * (fl / (hw.kappa_chol * parallel_scale) + fnnz / hw.kappa_mem);
+        aug_mult * (fl / (hw.kappa_chol * parallel_scale) + fnnz / hw.kappa_mem) + border_iter;
     let asm_iter = nz / hw.kappa_asm;
     let crossover = (r + c + nz) / hw.kappa_xo;
     n_it * (chol_iter + asm_iter) + crossover
@@ -826,18 +833,25 @@ fn try_auto_barrier(
                         &d_sum,
                         ctl.threads,
                     );
-                    let admit_dual = (d_sum.estimated_flops <= cost.estimated_flops
-                        && d_price <= ipm_price)
-                        || (d_sum.estimated_flops < 1.0e9 && d_price < 1.15 * ipm_price);
+                    let eff_flops = |s: &KktProbeSummary| -> f64 {
+                        let k = s.dense_cols as f64;
+                        s.estimated_flops
+                            + 4.0 * k * (s.nnz_factor as f64)
+                            + k * k * k / 3.0
+                    };
+                    let d_eff = eff_flops(&d_sum);
+                    let p_eff = eff_flops(&cost);
+                    let admit_dual = (d_eff <= p_eff && d_price <= ipm_price)
+                        || (d_eff < 1.0e9 && d_price < 1.15 * ipm_price);
                     println!(
                         "Dualize: primal=({}x{}, flops={:.2}G, price={:.1}s) vs dual=({}x{}, flops={:.2}G, price={:.1}s) -> {}",
                         lp.num_row,
                         lp.num_col,
-                        cost.estimated_flops / 1e9,
+                        p_eff / 1e9,
                         ipm_price,
                         dualized.dual_model.num_row,
                         dualized.dual_model.num_col,
-                        d_sum.estimated_flops / 1e9,
+                        d_eff / 1e9,
                         d_price,
                         if admit_dual { "ADMITTED" } else { "REJECTED" },
                     );

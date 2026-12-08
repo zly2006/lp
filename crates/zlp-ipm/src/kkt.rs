@@ -735,6 +735,11 @@ impl SparsePlan {
         // (about 32 multiply/subtract pairs), use dense frontal updates.
         let factor_flops: f64 = counts.iter().map(|&c| (c as f64).powi(2)).sum();
         let blocked = uses_blocked_factor(factor_flops, fill);
+        let factor_threads = if ctl.threads > 1 && factor_flops / (fill.max(1) as f64) < 350.0 {
+            1
+        } else {
+            ctl.threads.max(1)
+        };
         let (symbolic, len, numeric_req, input, factor_bytes) = if blocked {
             // Nearly filled bands can merge into wider BLAS panels cheaply.
             // Keep the compact layout when fill or the byte grant dominates.
@@ -751,7 +756,7 @@ impl SparsePlan {
                 panels,
             )
             .map_err(|e| failed(format!("supernodal analysis: {e:?}")))?;
-            let par = faer_par(ctl.threads);
+            let par = faer_par(factor_threads);
             let req = if ldlt {
                 supernodal::factorize_supernodal_numeric_ldlt_scratch::<usize, f64>(
                     &s,
@@ -837,7 +842,7 @@ impl SparsePlan {
             factor_flops,
             required,
             work,
-            threads: ctl.threads.max(1),
+            threads: factor_threads,
         })
     }
 
@@ -1761,7 +1766,7 @@ struct NormalSolve<'a> {
 }
 
 // Bound the supernodal solve scratch while reusing each factor block across RHS.
-const WOODBURY_BATCH: usize = 16;
+const WOODBURY_BATCH: usize = 32;
 struct NormalLayout {
     dense: Vec<usize>,
     extra: usize,
@@ -2063,7 +2068,8 @@ impl NormalSolve<'_> {
             }
             self.sparse.numeric.solve(panel, m, columns.len());
         }
-        // Stream one W column at a time, then symmetrize the small Gram matrix.
+        // Stream one W column at a time; compute only the lower triangle of the
+        // symmetric Gram matrix (dense_llt reads only the lower triangle).
         if ctl.threads > 1 && k >= 16 {
             let dense = &self.dense;
             let w_all = &self.w;
@@ -2073,7 +2079,8 @@ impl NormalSolve<'_> {
                 .try_for_each(|(c, mut col_out)| -> Result<(), KktError> {
                     check_stop(ctl)?;
                     let w = &w_all[c * m..(c + 1) * m];
-                    for (r, col) in dense.iter().enumerate() {
+                    for (offset, col) in dense[c..].iter().enumerate() {
+                        let r = c + offset;
                         let v = col.dot(w);
                         if !v.is_finite() {
                             return Err(failed("nonfinite Woodbury Schur complement"));
@@ -2090,22 +2097,30 @@ impl NormalSolve<'_> {
                 let w1 = &self.w[(c + 1) * m..(c + 2) * m];
                 let w2 = &self.w[(c + 2) * m..(c + 3) * m];
                 let w3 = &self.w[(c + 3) * m..(c + 4) * m];
-                for (r, col) in self.dense.iter().enumerate() {
+                for (offset, col) in self.dense[c..].iter().enumerate() {
+                    let r = c + offset;
                     let vs = col.dot4(w0, w1, w2, w3);
                     if vs.iter().any(|v| !v.is_finite()) {
                         return Err(failed("nonfinite Woodbury Schur complement"));
                     }
                     self.border_l[(r, c)] = vs[0];
-                    self.border_l[(r, c + 1)] = vs[1];
-                    self.border_l[(r, c + 2)] = vs[2];
-                    self.border_l[(r, c + 3)] = vs[3];
+                    if r >= c + 1 {
+                        self.border_l[(r, c + 1)] = vs[1];
+                    }
+                    if r >= c + 2 {
+                        self.border_l[(r, c + 2)] = vs[2];
+                    }
+                    if r >= c + 3 {
+                        self.border_l[(r, c + 3)] = vs[3];
+                    }
                 }
                 c += 4;
             }
             for col_idx in c..k {
                 check_stop(ctl)?;
                 let w = &self.w[col_idx * m..(col_idx + 1) * m];
-                for (r, col) in self.dense.iter().enumerate() {
+                for (offset, col) in self.dense[col_idx..].iter().enumerate() {
+                    let r = col_idx + offset;
                     let v = col.dot(w);
                     if !v.is_finite() {
                         return Err(failed("nonfinite Woodbury Schur complement"));
@@ -2116,9 +2131,6 @@ impl NormalSolve<'_> {
         }
         for c in 0..k {
             self.border_l[(c, c)] += 1.0;
-            for r in c + 1..k {
-                self.border_l[(r, c)] = 0.5 * self.border_l[(r, c)] + 0.5 * self.border_l[(c, r)];
-            }
         }
         dense_llt::cholesky_in_place(
             self.border_l.as_mut(),
