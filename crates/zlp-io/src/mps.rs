@@ -16,7 +16,16 @@ struct FxHasher {
 impl Hasher for FxHasher {
     #[inline]
     fn finish(&self) -> u64 {
-        self.hash
+        // MurmurHash3 fmix64 finalizer: bijective full-bit avalanche so
+        // sequential 8-byte ASCII MPS names (e.g. R1000000..R2897380) spread
+        // uniformly across both SwissTable low-bit buckets (h1) and top-7 h2.
+        let mut h = self.hash;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51afd7ed558ccd);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xc4ceb9fe1a85ec53);
+        h ^= h >> 33;
+        h
     }
     #[inline]
     fn write(&mut self, mut bytes: &[u8]) {
@@ -879,5 +888,23 @@ ENDATA
         assert_eq!(model.num_row, 1);
         assert_eq!(model.col_cost[1], 2.0);
         assert_eq!(model.row_ub[0], 5.0);
+    }
+
+    #[test]
+    fn fast_map_sequential_8byte_row_names_no_clustering() {
+        let t0 = std::time::Instant::now();
+        let mut map: FastMap<String, usize> = FastMap::default();
+        for i in 0..50_000usize {
+            map.insert(format!("R{:07}", 1_000_000 + i), i);
+        }
+        for i in 0..50_000usize {
+            let k = format!("R{:07}", 1_000_000 + i);
+            assert_eq!(map.get(k.as_str()), Some(&i));
+        }
+        assert!(
+            t0.elapsed().as_secs_f64() < 2.0,
+            "FastMap clustering regression: took {:.3}s",
+            t0.elapsed().as_secs_f64()
+        );
     }
 }
