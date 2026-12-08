@@ -2,6 +2,7 @@ pub use zlp_io::mps;
 
 pub mod dual_rhs;
 pub mod dual_row;
+pub mod dualize;
 pub mod factor;
 pub mod incremental;
 pub mod ipm_api;

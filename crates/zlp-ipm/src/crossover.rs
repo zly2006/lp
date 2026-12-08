@@ -2001,14 +2001,6 @@ impl Crossover {
                 }
             }
             if pending.len() >= UPDATE_WINDOW && !push_ctl.is_stopped() {
-                // Group smallest-displacement nonbasics together before bisection
-                // so blocks of near-bound variables can be jointly pushed in a single FTRAN.
-                pending.sort_unstable_by(|&a, &b| {
-                    (self.x[a] - self.nearest_bound(a))
-                        .abs()
-                        .total_cmp(&(self.x[b] - self.nearest_bound(b)).abs())
-                        .then(a.cmp(&b))
-                });
                 let mut queue = VecDeque::new();
                 if shrank {
                     queue.push_back((0, pending.len()));

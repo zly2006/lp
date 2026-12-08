@@ -593,12 +593,11 @@ fn solve_ipm(
     ctl: &Control<'_>,
     auto: bool,
 ) -> (SolveResult, IpmReport) {
-    let mut ipm_opts = IpmOptions {
+    let ipm_opts = IpmOptions {
         max_iter: opts.max_iter.min(200),
         tol: tolerances(opts),
         ..Default::default()
     };
-    ipm_opts.kkt.augmented_cost_multiplier = active_hw_profile().omega_aug.clamp(1.0, 2.0);
     let (res, report) = if auto {
         try_auto_barrier(lp, opts, ipm_opts, ctl, opts.enable_scaling)
     } else {
@@ -790,6 +789,112 @@ fn try_auto_barrier(
                             ..Default::default()
                         },
                     );
+                }
+            }
+            // For tall-and-narrow LPs (m >= 2n, m >= 2000) that have already committed
+            // to IPM (past any primal Dual-Simplex trial), compare the Step-0 symbolic
+            // KKT cost of the dualized LP against the already-probed primal KKT and
+            // run whichever has lower Roofline factor cost, reusing its probed plan
+            // with zero duplicate symbolic factorization.
+            let min_dualize_ratio = env::var("ZLP_DUALIZE_RATIO")
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(2.0);
+            if min_dualize_ratio > 0.0
+                && lp.num_row >= 2_000
+                && lp.num_col > 0
+                && (lp.num_row as f64) >= min_dualize_ratio * (lp.num_col as f64)
+                && !ctl.is_stopped()
+                && let Some(dualized) = zlp::dualize::DualizedLp::build(lp)
+            {
+                let d_now = Instant::now();
+                let d_cap = Duration::from_secs(5);
+                let d_ctl = Control {
+                    deadline: Some(ctl.deadline.map_or(d_now + d_cap, |d| d.min(d_now + d_cap))),
+                    ..*ctl
+                };
+                if let Ok((d_prepared, d_probed)) =
+                    PreparedForm::prepare(&dualized.dual_model, scaling, &d_ctl).and_then(|prep| {
+                        probe_kkt_plan(prep.form(), &opts.kkt, &d_ctl).map(|p| (prep, p))
+                    })
+                {
+                    let d_sum = d_probed.summary;
+                    let d_price = estimate_ipm_price_secs(
+                        dualized.dual_model.num_row,
+                        dualized.dual_model.num_col,
+                        dualized.dual_model.a_value.len(),
+                        &d_sum,
+                        ctl.threads,
+                    );
+                    let admit_dual = (d_sum.estimated_flops <= cost.estimated_flops
+                        && d_price <= ipm_price)
+                        || (d_sum.estimated_flops < 1.0e9 && d_price < 1.15 * ipm_price);
+                    println!(
+                        "Dualize: primal=({}x{}, flops={:.2}G, price={:.1}s) vs dual=({}x{}, flops={:.2}G, price={:.1}s) -> {}",
+                        lp.num_row,
+                        lp.num_col,
+                        cost.estimated_flops / 1e9,
+                        ipm_price,
+                        dualized.dual_model.num_row,
+                        dualized.dual_model.num_col,
+                        d_sum.estimated_flops / 1e9,
+                        d_price,
+                        if admit_dual { "ADMITTED" } else { "REJECTED" },
+                    );
+                    if admit_dual {
+                        drop((prepared, probed));
+                        opts.kkt.formulation = if d_sum.selected_augmented {
+                            KktFormulation::Augmented
+                        } else {
+                            KktFormulation::NormalEquations
+                        };
+                        println!(
+                            "Auto: step_zero=admitted formulation={:?} factor_nnz={} estimated_bytes={} flops_per_factor={:.0}",
+                            opts.kkt.formulation,
+                            d_sum.nnz_factor,
+                            d_sum.estimated_bytes,
+                            d_sum.estimated_flops
+                        );
+                        let probe_time = start.elapsed();
+                        let (mut d_result, mut d_report) = solve_ipm_with_probed(
+                            &dualized.dual_model,
+                            d_prepared,
+                            d_probed,
+                            &opts,
+                            ctl,
+                            scaling,
+                            0,
+                        );
+                        d_report.barrier_time += probe_time;
+                        if d_result.status == LpStatus::Optimal
+                            && let Some(pi_d) = d_report
+                                .basic_solution
+                                .take()
+                                .map(|b| b.row_dual)
+                                .or_else(|| d_report.fallback_row_dual.take())
+                            && let Some((x, y, obj)) = dualized.recover_primal_dual(
+                                &d_result.col_value,
+                                &pi_d,
+                                d_result.objective,
+                            )
+                        {
+                            d_result.col_value = x;
+                            d_result.objective = obj;
+                            d_report.fallback_row_dual = Some(y);
+                            return (d_result, d_report);
+                        }
+                        if d_result.status == LpStatus::TimeLimit || ctl.is_stopped() {
+                            return (d_result, d_report);
+                        }
+                        // Non-optimal dual status (e.g. Infeasible/Unbounded/NumericalError):
+                        // fall back cleanly to primal simplex recovery via NumericalError.
+                        d_result.status = LpStatus::NumericalError;
+                        d_report.basic_solution = None;
+                        d_report.fallback_row_dual = None;
+                        d_report.fallback_reason =
+                            Some(format!("dualized-ipm-status-{:?}", d_result.status));
+                        return (d_result, d_report);
+                    }
                 }
             }
             opts.kkt.formulation = if cost.selected_augmented {
