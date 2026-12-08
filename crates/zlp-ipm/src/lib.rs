@@ -244,7 +244,11 @@ fn solve_ipm_driver(
             return finish(stopped_result(status, 0), report);
         }
     }
-    let exit = match match pre_probed {
+    let used_normal_equations = match &pre_probed {
+        Some(probed) => !probed.summary.selected_augmented,
+        None => opts.kkt.formulation != api::KktFormulation::Augmented,
+    };
+    let mut exit = match match pre_probed {
         Some(probed) => kkt::materialize_kkt(prepared.form(), &opts.kkt, &analysis_ctl, probed),
         None => kkt::analyze_kkt(prepared.form(), &opts.kkt, &analysis_ctl),
     } {
@@ -258,6 +262,38 @@ fn solve_ipm_driver(
             None
         }
     }; // Drop Newton factors before allocating the crossover matrix and LU.
+    // If NormalEquations aborted early with NumericalError at an unconverged
+    // iterate (kappa(A D A^T) = kappa(A)^2 ill-conditioning), retry once with
+    // Augmented KKT (which avoids squaring kappa) before handing an unconverged
+    // iterate to crossover.
+    if used_normal_equations
+        && !ctl.is_stopped()
+        && let Some(ref first_exit) = exit
+        && first_exit.status == BarrierStatus::NumericalError
+        && (first_exit.primal_residual > 1e-4
+            || first_exit.dual_residual > 1e-4
+            || first_exit.rel_gap > 1e-3)
+    {
+        let mut aug_kkt_opts = opts.kkt.clone();
+        aug_kkt_opts.formulation = api::KktFormulation::Augmented;
+        if let Ok(aug_probed) = kkt::probe_kkt_plan(prepared.form(), &aug_kkt_opts, &analysis_ctl) {
+            let remaining = ctl
+                .deadline
+                .map(|end| end.saturating_duration_since(Instant::now()));
+            if !analysis_ctl.is_stopped()
+                && symbolic_factor_work_fits(&aug_probed.summary, ctl.threads, remaining)
+                && let Ok(mut aug_kkt) =
+                    kkt::materialize_kkt(prepared.form(), &aug_kkt_opts, &analysis_ctl, aug_probed)
+            {
+                let aug_exit = barrier::run_barrier(prepared.form(), &mut *aug_kkt, opts, ctl);
+                if aug_exit.status == BarrierStatus::OptimalInterior
+                    || aug_exit.iterations > first_exit.iterations
+                {
+                    exit = Some(aug_exit);
+                }
+            }
+        }
+    }
     report.barrier_time = barrier_start.elapsed();
     if let Some(exit) = exit {
         report.barrier_status = Some(exit.status);
