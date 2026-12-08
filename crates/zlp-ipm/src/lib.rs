@@ -88,7 +88,7 @@ pub fn solve_ipm_lp_with_scaling(
     ctl: &Control<'_>,
     enable_scaling: bool,
 ) -> (LpSolution, IpmReport) {
-    solve_ipm_driver(lp, opts, ctl, enable_scaling, None, None)
+    solve_ipm_driver(lp, opts, ctl, enable_scaling, None, None, None)
 }
 
 /// Share the CLI iteration allowance between the barrier and cold simplex recovery.
@@ -99,7 +99,30 @@ pub fn solve_ipm_with_simplex_budget(
     enable_scaling: bool,
     max_iter: usize,
 ) -> (LpSolution, IpmReport) {
-    solve_ipm_driver(lp, opts, ctl, enable_scaling, None, Some(max_iter))
+    solve_ipm_driver(lp, opts, ctl, enable_scaling, None, Some(max_iter), None)
+}
+
+/// Solve an LP with IPM+Crossover reusing a `PreparedForm` and `ProbedKkt`
+/// already constructed during Step-0 routing, avoiding duplicate preparation,
+/// AMD ordering, and symbolic factorization.
+pub fn solve_ipm_with_probed(
+    lp: &LpModel,
+    prepared: form::PreparedForm,
+    probed: kkt::ProbedKkt,
+    opts: &IpmOptions,
+    ctl: &Control<'_>,
+    enable_scaling: bool,
+    max_iter: usize,
+) -> (LpSolution, IpmReport) {
+    solve_ipm_driver(
+        lp,
+        opts,
+        ctl,
+        enable_scaling,
+        None,
+        Some(max_iter),
+        Some((prepared, probed)),
+    )
 }
 
 // Typical number of numeric factorizations for the auto router's forecast.
@@ -140,7 +163,7 @@ pub fn try_auto_ipm(
     enable_scaling: bool,
     admission: AutoIpmAdmission,
 ) -> (LpSolution, IpmReport) {
-    solve_ipm_driver(lp, opts, ctl, enable_scaling, Some(admission), None)
+    solve_ipm_driver(lp, opts, ctl, enable_scaling, Some(admission), None, None)
 }
 
 fn solve_ipm_driver(
@@ -150,6 +173,7 @@ fn solve_ipm_driver(
     enable_scaling: bool,
     auto: Option<AutoIpmAdmission>,
     simplex_budget: Option<usize>,
+    precomputed: Option<(form::PreparedForm, kkt::ProbedKkt)>,
 ) -> (LpSolution, IpmReport) {
     let start = Instant::now();
     let mut report = IpmReport::default();
@@ -181,20 +205,23 @@ fn solve_ipm_driver(
     };
     // Preparation owns the reversible canonicalization and equilibration maps.
     let barrier_start = Instant::now();
-    let prepared = match form::PreparedForm::prepare(lp, enable_scaling, &analysis_ctl) {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            report.barrier_time = barrier_start.elapsed();
-            report.analysis_failure("preparation", error, ctl);
-            let status = if ctl.is_stopped() {
-                LpStatus::TimeLimit
-            } else {
-                LpStatus::NumericalError
-            };
-            return finish(stopped_result(status, 0), report);
-        }
+    let (prepared, pre_probed) = match precomputed {
+        Some((prepared, probed)) => (prepared, Some(probed)),
+        None => match form::PreparedForm::prepare(lp, enable_scaling, &analysis_ctl) {
+            Ok(prepared) => (prepared, None),
+            Err(error) => {
+                report.barrier_time = barrier_start.elapsed();
+                report.analysis_failure("preparation", error, ctl);
+                let status = if ctl.is_stopped() {
+                    LpStatus::TimeLimit
+                } else {
+                    LpStatus::NumericalError
+                };
+                return finish(stopped_result(status, 0), report);
+            }
+        },
     };
-    if auto.is_some() {
+    if auto.is_some() && pre_probed.is_none() {
         // Probe the actual ordered pattern before allocating any numeric factors.
         match kkt::probe_kkt_cost(prepared.form(), &opts.kkt, &analysis_ctl) {
             Ok(cost) => {
@@ -217,7 +244,10 @@ fn solve_ipm_driver(
             return finish(stopped_result(status, 0), report);
         }
     }
-    let exit = match kkt::analyze_kkt(prepared.form(), &opts.kkt, &analysis_ctl) {
+    let exit = match match pre_probed {
+        Some(probed) => kkt::materialize_kkt(prepared.form(), &opts.kkt, &analysis_ctl, probed),
+        None => kkt::analyze_kkt(prepared.form(), &opts.kkt, &analysis_ctl),
+    } {
         Ok(_) if analysis_ctl.is_stopped() => {
             report.fallback_reason = Some("ipm-analysis-deadline".into());
             None

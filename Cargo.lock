@@ -1634,6 +1634,7 @@ dependencies = [
 name = "zlp"
 version = "0.1.0"
 dependencies = [
+ "faer",
  "pprof",
  "rayon",
  "zlp-io",

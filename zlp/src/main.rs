@@ -6,8 +6,9 @@ use zlp::ipm::{
     api::{BarrierStatus, KktError, KktFormulation, Tolerances},
     estimate_simplex_bytes,
     form::{PreparedForm, ProductSum, verify_primal_dual},
-    kkt::{KktProbeSummary, probe_kkt_cost},
-    solve_ipm_with_simplex_budget, solve_simplex_with_dual, solve_simplex_with_stall_policy,
+    kkt::{KktProbeSummary, probe_kkt_plan},
+    solve_ipm_with_probed, solve_ipm_with_simplex_budget, solve_simplex_with_dual,
+    solve_simplex_with_stall_policy,
 };
 use zlp::mps::LpModel;
 use zlp::presolve::{PresolveResult, PresolveStats, PresolveStatus, presolve_with_deadline};
@@ -629,10 +630,12 @@ fn barrier_work_fits(
     cost.estimated_factor_seconds_for_threads(threads) * max_iter.min(30) as f64 <= allowance
 }
 
-/// Continuous physical estimate of IPM+Crossover wall time (seconds) from Step-0
-/// symbolic KKT statistics. Uses a sublinear supernodal Cholesky term
-/// (`flops^0.7 * fnnz^0.3`) to reflect BLAS-3 throughput on dense supernodes, plus
-/// sparse factor traffic, matrix assembly/SpMV, and crossover overhead.
+/// Strict Roofline physical estimate of IPM+Crossover wall time (seconds) from
+/// Step-0 symbolic KKT statistics and host-calibrated hardware rates:
+///   T_IPM = N_it(m, n) * [ omega_aug * (F_flops / (kappa_chol * p^gamma) + F_nnz / kappa_mem)
+///                          + nnz / kappa_asm ] + (m + n + nnz) / kappa_xo
+/// Every constant carries exact physical units (FLOP/s, fnnz/s, nnz/s, elem/s)
+/// measured directly by `zlp --calibrate`.
 fn estimate_ipm_price_secs(
     rows: usize,
     cols: usize,
@@ -646,15 +649,15 @@ fn estimate_ipm_price_secs(
     let nz = nnz.max(1) as f64;
     let fl = cost.estimated_flops.max(1.0);
     let fnnz = (cost.nnz_factor.max(1)) as f64;
-    let dmin = (nz / r).min(nz / c);
+    let max_dim = r.max(c).max(10.0);
+    let n_it = (10.0 + 5.0 * max_dim.log10()).clamp(20.0, 48.0);
     let parallel_scale = (threads.max(1) as f64).powf(hw.parallel_gamma);
     let aug_mult = if cost.selected_augmented { hw.omega_aug } else { 1.0 };
-    let chol_iter = aug_mult
-        * ((fl.powf(0.7) * fnnz.powf(0.3)) / (hw.kappa_chol * parallel_scale)
-            + fnnz / hw.kappa_mem);
-    let asm_iter = (nz * (1.0 + dmin / 4.0)) / hw.kappa_asm;
+    let chol_iter =
+        aug_mult * (fl / (hw.kappa_chol * parallel_scale) + fnnz / hw.kappa_mem);
+    let asm_iter = nz / hw.kappa_asm;
     let crossover = (r + c + nz) / hw.kappa_xo;
-    35.0 * (chol_iter + asm_iter) + crossover
+    n_it * (chol_iter + asm_iter) + crossover
 }
 
 /// Continuous physical estimate of Dual Simplex wall time (seconds) driven by the
@@ -670,9 +673,13 @@ fn estimate_simplex_price_secs(rows: usize, cols: usize, nnz: usize) -> f64 {
     hw.simplex_beta1 * k.powf(1.2) * (1.0 + nz / m).sqrt() + hw.simplex_beta2 * nz
 }
 
-/// Continuous Dual Simplex trial budget (seconds): invest at most 30% of the
-/// expected time savings `max(0, ipm_price - simplex_price)`, smoothly bounded by
-/// `3s` (NormalEquations) or `6s` (Augmented) and 25% of remaining wall time.
+/// Competitive-ratio bounded Dual Simplex trial budget (seconds):
+/// When `simplex_price < 0.90 * ipm_price`, invest up to
+/// `min(1.5 * simplex_price, 0.35 * ipm_price, cap)` (`6s` NE / `10s` Aug),
+/// bounded by 25% of remaining wall time. For ultra-sparse / near-tree matrices
+/// (`avg_deg = nnz / max(m, n) <= 4.0`) already admitted to trial with
+/// `ipm_price >= 1.8s`, ensure a `2.5s` minimum probe floor so fast tree-LU
+/// Dual solves are not truncated at sub-second budgets.
 fn simplex_trial_budget_secs(
     rows: usize,
     cols: usize,
@@ -683,10 +690,16 @@ fn simplex_trial_budget_secs(
 ) -> (f64, f64, f64) {
     let ipm_price = estimate_ipm_price_secs(rows, cols, nnz, cost, threads);
     let simplex_price = estimate_simplex_price_secs(rows, cols, nnz);
-    let savings = (ipm_price - simplex_price).max(0.0);
-    let max_cap = if cost.selected_augmented { 6.0 } else { 3.0 };
+    if simplex_price >= 0.90 * ipm_price {
+        return (ipm_price, simplex_price, 0.0);
+    }
+    let avg_deg = (nnz as f64) / (rows.max(cols).max(1) as f64);
+    let max_cap = if cost.selected_augmented { 10.0 } else { 6.0 };
     let rem_cap = remaining.map_or(max_cap, |d| (d.as_secs_f64() * 0.25).min(max_cap));
-    let budget = (0.30 * savings).min(rem_cap);
+    let mut budget = (1.5 * simplex_price).min(0.35 * ipm_price).min(rem_cap);
+    if avg_deg <= 4.0 && ipm_price >= 1.8 {
+        budget = budget.max(2.5f64.min(rem_cap));
+    }
     (ipm_price, simplex_price, budget)
 }
 
@@ -703,13 +716,18 @@ fn try_auto_barrier(
     let probe = PreparedForm::prepare(lp, scaling, ctl)
         .map_err(|error| ("preparation", error))
         .and_then(|prepared| {
-            probe_kkt_cost(prepared.form(), &opts.kkt, ctl).map_err(|error| ("KKT analysis", error))
+            probe_kkt_plan(prepared.form(), &opts.kkt, ctl)
+                .map(|probed| (prepared, probed))
+                .map_err(|error| ("KKT analysis", error))
         });
     let remaining = ctl
         .deadline
         .map(|end| end.saturating_duration_since(Instant::now()));
     let (reason, memory_limit) = match probe {
-        Ok(cost) if barrier_work_fits(&cost, opts.max_iter, ctl.threads, remaining) => {
+        Ok((prepared, probed))
+            if barrier_work_fits(&probed.summary, opts.max_iter, ctl.threads, remaining) =>
+        {
+            let cost = probed.summary;
             let (ipm_price, simplex_price, trial_budget) = simplex_trial_budget_secs(
                 lp.num_row,
                 lp.num_col,
@@ -718,7 +736,7 @@ fn try_auto_barrier(
                 ctl.threads,
                 remaining,
             );
-            if trial_budget >= 0.4 && !ctl.is_stopped() {
+            if trial_budget >= 0.25 && !ctl.is_stopped() {
                 println!(
                     "Auto: step_zero=simplex_trial ipm_price={ipm_price:.2}s simplex_price={simplex_price:.2}s budget={trial_budget:.2}s"
                 );
@@ -736,7 +754,18 @@ fn try_auto_barrier(
                     deadline: Some(effective_deadline),
                     ..*ctl
                 };
-                let (trial_res, trial_dual) = solve_simplex_with_dual(lp, &trial_opts, &trial_ctl);
+                let trial_stall = StallBailoutOptions {
+                    min_pivots: 1500,
+                    min_secs: 1.5,
+                    relative_objective_tol: 1e-8,
+                    min_refactor_fraction: 0.35,
+                };
+                let (trial_res, trial_dual) = solve_simplex_with_stall_policy(
+                    lp,
+                    &trial_opts,
+                    &trial_ctl,
+                    Some(trial_stall),
+                );
                 if is_terminal(&trial_res) {
                     return (
                         trial_res,
@@ -772,10 +801,10 @@ fn try_auto_barrier(
                 opts.kkt.formulation, cost.nnz_factor, cost.estimated_bytes, cost.estimated_flops
             );
             let probe_time = start.elapsed();
-            // Auto owns the simplex fallback and its remaining pivot and memory
-            // budgets. A zero cold-simplex allowance keeps it outside the driver.
+            // Reuse the already-prepared form and symbolic KKT plan from Step 0
+            // (zero duplicate preparation, AMD ordering, or symbolic factorization).
             let (mut result, mut report) =
-                solve_ipm_with_simplex_budget(lp, &opts, ctl, scaling, 0);
+                solve_ipm_with_probed(lp, prepared, probed, &opts, ctl, scaling, 0);
             report.barrier_time += probe_time;
             if result.status == LpStatus::MaxIterations {
                 // The router checks the actual barrier iterations against the
@@ -784,10 +813,10 @@ fn try_auto_barrier(
             }
             return (result, report);
         }
-        Ok(cost) => (
+        Ok((_, probed)) => (
             format!(
                 "ipm-symbolic-factor-work flops_per_factor={:.0}",
-                cost.estimated_flops
+                probed.summary.estimated_flops
             ),
             false,
         ),

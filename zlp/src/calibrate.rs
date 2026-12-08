@@ -20,21 +20,33 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zlp::mps::LpModel;
 use zlp::simplex::{DualSimplexOptions, SimplexMethod, solve_lp};
 
-/// Reference x86_64 server micro-benchmark baseline used to map measured host
-/// kernel rates onto the verified physical cost-model constants.
-const REF_CHOL_GFLOPS_1T: f64 = 15.0;
-const REF_MEM_BW_GB_S: f64 = 25.0;
-const REF_SPMV_MNNZ_S: f64 = 240.0;
-const REF_AUG_RATIO: f64 = 2.2;
-const REF_SIMPLEX_KPIV_S: f64 = 18.0;
+/// Reference x86_64 server micro-benchmark baseline (measured on Intel Xeon
+/// Gold 6230R @ 2.10 GHz) used to map measured host kernel rates onto the
+/// verified physical cost-model constants.
+const REF_CHOL_GFLOPS_1T: f64 = 45.0;
+const REF_MEM_BW_GB_S: f64 = 24.3;
+const REF_SPMV_MNNZ_S: f64 = 779.0;
+const REF_AUG_RATIO: f64 = 3.05;
+const REF_SIMPLEX_KPIV_S: f64 = 23.4;
 
-/// Verified reference cost-model constants (used when no hardware profile is
-/// loaded, and as the anchor point when scaling by host measurements).
-const REF_KAPPA_CHOL: f64 = 3.0e8;
-const REF_KAPPA_MEM: f64 = 2.5e7;
-const REF_KAPPA_ASM: f64 = 3.0e7;
-const REF_KAPPA_XO: f64 = 2.5e5;
-const REF_OMEGA_AUG: f64 = 4.5;
+/// Strict Roofline sparse efficiency factors mapping host dense/streaming
+/// micro-benchmark rates directly onto physical sparse solver throughputs:
+/// - `EFF_SPARSE_CHOL`: supernodal sparse Cholesky achieves ~10% of dense BLAS-3 peak FLOP/s.
+/// - `EFF_SPARSE_BW`: indirect sparse factor traffic achieves ~1.2% of streaming DRAM f64/s.
+/// - `EFF_KKT_ASM`: KKT numerical assembly + SpMV achieves ~8% of pure CSC SpMV nnz/s.
+/// - `EFF_AUG_PIVOT`: sparse augmented LDL^T pivoting overhead is ~80% of dense LBL^T/LL^T ratio.
+const EFF_SPARSE_CHOL: f64 = 0.10;
+const EFF_SPARSE_BW: f64 = 0.012;
+const EFF_KKT_ASM: f64 = 0.08;
+const EFF_AUG_PIVOT: f64 = 0.80;
+
+/// Verified reference cost-model constants derived from the Xeon Gold 6230R
+/// reference rates above (used when no hardware profile file is loaded).
+const REF_KAPPA_CHOL: f64 = REF_CHOL_GFLOPS_1T * 1.0e9 * EFF_SPARSE_CHOL; // 4.50e9 FLOP/s
+const REF_KAPPA_MEM: f64 = (REF_MEM_BW_GB_S * 1.0e9 / 8.0) * EFF_SPARSE_BW; // 3.645e7 fnnz/s
+const REF_KAPPA_ASM: f64 = REF_SPMV_MNNZ_S * 1.0e6 * EFF_KKT_ASM; // 6.232e7 nnz/s
+const REF_KAPPA_XO: f64 = 1.5e5;
+const REF_OMEGA_AUG: f64 = REF_AUG_RATIO * EFF_AUG_PIVOT; // 2.44x
 const REF_PARALLEL_GAMMA: f64 = 0.45;
 const REF_SIMPLEX_BETA1: f64 = 0.7e-5;
 const REF_SIMPLEX_BETA2: f64 = 4.0e-6;
@@ -135,7 +147,7 @@ impl HardwareProfile {
             kappa_mem: REF_KAPPA_MEM * mem_scale,
             kappa_asm: REF_KAPPA_ASM * spmv_scale,
             kappa_xo: REF_KAPPA_XO * xo_scale,
-            omega_aug: (REF_OMEGA_AUG * aug_scale).clamp(2.5, 9.0),
+            omega_aug: (REF_OMEGA_AUG * aug_scale).clamp(1.4, 6.0),
             parallel_gamma: chol_scaling_gamma.clamp(0.15, 0.90),
             simplex_beta1: REF_SIMPLEX_BETA1 / simplex_scale,
             simplex_beta2: REF_SIMPLEX_BETA2 / (0.5 * simplex_scale + 0.5 * spmv_scale),
@@ -407,7 +419,7 @@ fn bench_cholesky_and_lblt() -> (f64, f64, f64) {
         .map(|c| c.get())
         .unwrap_or(1);
     let gamma = if cpus >= 4 {
-        let np = 1024usize;
+        let np = 1536usize;
         let base_par = Mat::<f64>::from_fn(np, np, |i, j| {
             if i == j {
                 (np as f64) + 1.0
@@ -423,6 +435,14 @@ fn bench_cholesky_and_lblt() -> (f64, f64, f64) {
         let mut mem_par = MemBuffer::new(req_par);
         let mut work_par = base_par.clone();
 
+        // Warmup 1T
+        let _ = dense_llt::cholesky_in_place(
+            work_par.as_mut(),
+            Default::default(),
+            Par::Seq,
+            MemStack::new(&mut mem_1t),
+            params_llt,
+        );
         let mut seq_secs = 0.0f64;
         for _ in 0..3 {
             work_par.copy_from(&base_par);
@@ -439,18 +459,33 @@ fn bench_cholesky_and_lblt() -> (f64, f64, f64) {
         }
 
         let mut par_secs = 0.0f64;
-        for _ in 0..3 {
-            work_par.copy_from(&base_par);
-            let t0 = Instant::now();
-            let _ = dense_llt::cholesky_in_place(
-                work_par.as_mut(),
-                Default::default(),
-                par,
-                MemStack::new(&mut mem_par),
-                params_llt,
-            );
-            par_secs += t0.elapsed().as_secs_f64();
-            black_box(work_par[(np - 1, np - 1)]);
+        if let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(p).build() {
+            pool.install(|| {
+                // Warmup 4T inside the pool so thread wake-up / NUMA faults are excluded.
+                work_par.copy_from(&base_par);
+                let _ = dense_llt::cholesky_in_place(
+                    work_par.as_mut(),
+                    Default::default(),
+                    par,
+                    MemStack::new(&mut mem_par),
+                    params_llt,
+                );
+                for _ in 0..3 {
+                    work_par.copy_from(&base_par);
+                    let t0 = Instant::now();
+                    let _ = dense_llt::cholesky_in_place(
+                        work_par.as_mut(),
+                        Default::default(),
+                        par,
+                        MemStack::new(&mut mem_par),
+                        params_llt,
+                    );
+                    par_secs += t0.elapsed().as_secs_f64();
+                    black_box(work_par[(np - 1, np - 1)]);
+                }
+            });
+        } else {
+            par_secs = seq_secs;
         }
         let speedup = (seq_secs / par_secs.max(1e-9)).max(1.0);
         (speedup.ln() / (p as f64).ln()).clamp(0.15, 0.90)
@@ -473,9 +508,8 @@ fn bench_cholesky_and_lblt() -> (f64, f64, f64) {
     let mut subdiag = Diag::<f64>::zeros(n);
     let mut perm_fwd = vec![0usize; n];
     let mut perm_inv = vec![0usize; n];
-    let mut lblt_iters = 0u64;
-    let mut lblt_secs = 0.0f64;
-    while lblt_secs < 0.10 || lblt_iters < 2 {
+    let mut lblt_samples = Vec::with_capacity(5);
+    for _ in 0..5 {
         work.copy_from(&base_indef);
         let t0 = Instant::now();
         let _ = dense_lblt::cholesky_in_place(
@@ -487,11 +521,11 @@ fn bench_cholesky_and_lblt() -> (f64, f64, f64) {
             MemStack::new(&mut mem_lblt),
             params_lblt,
         );
-        lblt_secs += t0.elapsed().as_secs_f64();
+        lblt_samples.push(t0.elapsed().as_secs_f64());
         black_box(work[(n - 1, n - 1)]);
-        lblt_iters += 1;
     }
-    let t_lblt_1t = lblt_secs / (lblt_iters as f64);
+    lblt_samples.sort_by(|a, b| a.total_cmp(b));
+    let t_lblt_1t = lblt_samples[lblt_samples.len() / 2];
     let aug_ratio = (t_lblt_1t / t_llt_1t.max(1e-9)).clamp(1.0, 10.0);
 
     (chol_gflops_1t, gamma, aug_ratio)

@@ -2851,11 +2851,19 @@ fn select_plan(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<KktPl
 
 /// Run AMD and symbolic cost selection without materializing numeric factors,
 /// assembly workspaces, or the dense Woodbury panel.
-pub fn probe_kkt_cost(
+/// Owned symbolic KKT plan returned by Step-0 probing so the router can reuse
+/// the exact AMD ordering and symbolic factorization without recomputing them.
+pub struct ProbedKkt {
+    pub summary: KktProbeSummary,
+    plan: KktPlan,
+}
+
+/// Probe the ordered KKT pattern and retain the owned symbolic plan for reuse.
+pub fn probe_kkt_plan(
     f: Form<'_>,
     opt: &KktOptions,
     ctl: &Control<'_>,
-) -> Result<KktProbeSummary, KktError> {
+) -> Result<ProbedKkt, KktError> {
     let plan = select_plan(f, opt, ctl)?;
     let (sparse, selected_augmented, estimated_bytes, dense_cols) = match &plan {
         KktPlan::Normal(layout, ne) => {
@@ -2866,13 +2874,39 @@ pub fn probe_kkt_cost(
         KktPlan::Augmented((sparse, _)) => (sparse, true, sparse.required, 0),
     };
     check_stop(ctl)?;
-    Ok(KktProbeSummary {
+    let summary = KktProbeSummary {
         selected_augmented,
         nnz_factor: sparse.fill,
         estimated_flops: sparse.factor_flops,
         estimated_bytes,
         dense_cols,
-    })
+    };
+    Ok(ProbedKkt { summary, plan })
+}
+
+/// Materialize a previously probed symbolic KKT plan without redoing AMD or
+/// symbolic Cholesky analysis.
+pub fn materialize_kkt<'a>(
+    f: Form<'a>,
+    opt: &KktOptions,
+    ctl: &Control<'_>,
+    probed: ProbedKkt,
+) -> Result<Box<dyn NewtonSystem + 'a>, KktError> {
+    check_stop(ctl)?;
+    match probed.plan {
+        KktPlan::Normal(layout, ne) => Ok(Box::new(NormalEquationsKkt::from_plan(
+            f, opt, ctl, layout, ne,
+        )?)),
+        KktPlan::Augmented(as_plan) => Ok(Box::new(AugmentedKkt::from_plan(f, opt, as_plan)?)),
+    }
+}
+
+pub fn probe_kkt_cost(
+    f: Form<'_>,
+    opt: &KktOptions,
+    ctl: &Control<'_>,
+) -> Result<KktProbeSummary, KktError> {
+    Ok(probe_kkt_plan(f, opt, ctl)?.summary)
 }
 
 /// Select and materialize the Newton system using the same cost model as the probe.
