@@ -639,6 +639,7 @@ struct NewtonEquations<'a> {
     p: &'a Interior,
     reg: Reg,
     options: &'a KktOptions,
+    mu: f64,
 }
 
 impl NewtonRhs {
@@ -818,8 +819,16 @@ impl Refinement {
         ctl: &Control<'_>,
     ) -> Result<Duration, KktError> {
         let NewtonEquations {
-            bounds, p, options, ..
+            bounds,
+            p,
+            options,
+            mu,
+            ..
         } = equations;
+        // Adaptive 6-block refinement tolerance: relax to 1e-8 on early high-mu
+        // iterations and tighten smoothly to options.refinement_tol (1e-12) as
+        // mu -> 1e-8, avoiding wasted refinement passes far from optimality.
+        let target_tol = options.refinement_tol.max((mu * 1e-4).min(1e-8));
         let elapsed = rhs.solve(bounds, p, &mut self.rx, d, kkt, ctl)?;
         let mut previous = f64::INFINITY;
         let mut best_omega = f64::INFINITY;
@@ -848,7 +857,7 @@ impl Refinement {
             if pass > 0 {
                 std::mem::swap(d, &mut self.candidate);
             }
-            if omega <= options.refinement_tol || pass == options.max_refinement_steps {
+            if omega <= target_tol || pass == options.max_refinement_steps {
                 break;
             }
             previous = omega;
@@ -1609,6 +1618,7 @@ pub fn run_barrier(
                     p: &p,
                     reg,
                     options: &opts.kkt,
+                    mu: r.mu,
                 },
                 &r,
                 factor_time,
@@ -2540,6 +2550,7 @@ mod tests {
                         dual: 0.0,
                     },
                     options: &KktOptions::default(),
+                    mu: 0.0,
                 },
                 &rhs,
                 &mut d,
@@ -2613,6 +2624,7 @@ mod tests {
                     p: &p,
                     reg,
                     options: &KktOptions::default(),
+                    mu: 0.0,
                 },
                 &rhs,
                 &mut d,
@@ -2839,6 +2851,7 @@ mod tests {
             p: &p,
             reg: Reg::default(),
             options: &KktOptions::default(),
+            mu: 0.0,
         };
         let mut def_seq = NewtonRhs::new(f, &bounds);
         let mut def_par = NewtonRhs::new(f, &bounds);
