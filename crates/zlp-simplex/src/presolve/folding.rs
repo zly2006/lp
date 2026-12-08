@@ -1,7 +1,43 @@
-use super::{INF_THRESH, Instant, exact_product, expired};
+use super::{INF_THRESH, Instant, exact_product, expired, splitmix64};
 use crate::mps::LpModel;
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
+
+struct RowCsr {
+    start: Vec<usize>,
+    col: Vec<u32>,
+    val: Vec<f64>,
+}
+
+impl RowCsr {
+    fn from_model(model: &LpModel, deadline: Option<Instant>) -> Option<Self> {
+        let mut start = vec![0usize; model.num_row + 1];
+        for &r in &model.a_index {
+            start[r + 1] += 1;
+        }
+        for r in 0..model.num_row {
+            start[r + 1] += start[r];
+        }
+        let nnz = model.a_value.len();
+        let mut col = vec![0u32; nnz];
+        let mut val = vec![0.0f64; nnz];
+        let mut cursor = start[..model.num_row].to_vec();
+        for c in 0..model.num_col {
+            if c % 512 == 0 && expired(deadline) {
+                return None;
+            }
+            let c_u32 = c as u32;
+            for k in model.a_start[c]..model.a_start[c + 1] {
+                let r = model.a_index[k];
+                let pos = cursor[r];
+                cursor[r] = pos + 1;
+                col[pos] = c_u32;
+                val[pos] = model.a_value[k];
+            }
+        }
+        Some(Self { start, col, val })
+    }
+}
 
 pub(super) struct FoldedModel {
     pub model: LpModel,
@@ -80,15 +116,7 @@ pub(super) fn fold(model: &LpModel, deadline: Option<Instant>) -> Option<FoldedM
         return None;
     }
 
-    let mut row_entries = vec![Vec::new(); model.num_row];
-    for c in 0..model.num_col {
-        if c % 256 == 0 && expired(deadline) {
-            return None;
-        }
-        for k in model.a_start[c]..model.a_start[c + 1] {
-            row_entries[model.a_index[k]].push((c, model.a_value[k]));
-        }
-    }
+    let row_entries = RowCsr::from_model(model, deadline)?;
 
     let (rows, columns) = refine(model, &row_entries, rows, columns, max_columns, deadline)?;
     build_folded_model(model, &row_entries, rows, columns, deadline)
@@ -96,7 +124,7 @@ pub(super) fn fold(model: &LpModel, deadline: Option<Instant>) -> Option<FoldedM
 
 fn refine(
     model: &LpModel,
-    row_entries: &[Vec<(usize, f64)>],
+    row_entries: &RowCsr,
     rows: Partition,
     columns: Partition,
     max_columns: usize,
@@ -119,6 +147,8 @@ fn refine(
     let mut pending: VecDeque<usize> = (0..groups.len()).collect();
     let mut queued = vec![true; groups.len()];
     let mut signatures = vec![Vec::<u64>::new(); color.len()];
+    let mut sig_hash1 = vec![0u64; color.len()];
+    let mut sig_hash2 = vec![0u64; color.len()];
     let mut touched = Vec::new();
     let mut new_groups = Vec::new();
 
@@ -128,18 +158,23 @@ fn refine(
         }
         queued[splitter] = false;
         let mut add_edge = |node: usize, value: f64| {
+            let bits = value.to_bits();
             if signatures[node].is_empty() {
                 touched.push(node);
             }
-            signatures[node].push(value.to_bits());
+            signatures[node].push(bits);
+            sig_hash1[node] = sig_hash1[node].wrapping_add(splitmix64(bits));
+            sig_hash2[node] ^= splitmix64(bits.rotate_left(17));
         };
         for (i, &node) in groups[splitter].iter().enumerate() {
             if i % 256 == 0 && expired(deadline) {
                 return None;
             }
             if node < model.num_row {
-                for &(column, value) in &row_entries[node] {
-                    add_edge(model.num_row + column, value);
+                let beg = row_entries.start[node];
+                let end = row_entries.start[node + 1];
+                for p in beg..end {
+                    add_edge(model.num_row + row_entries.col[p] as usize, row_entries.val[p]);
                 }
             } else {
                 let c = node - model.num_row;
@@ -148,17 +183,40 @@ fn refine(
                 }
             }
         }
-        for (i, &node) in touched.iter().enumerate() {
-            if i % 256 == 0 && expired(deadline) {
-                return None;
-            }
-            signatures[node].sort_unstable();
-        }
-        touched.sort_unstable_by(|&a, &b| {
-            color[a]
-                .cmp(&color[b])
-                .then_with(|| signatures[a].cmp(&signatures[b]))
+        touched.sort_unstable_by_key(|&node| {
+            (
+                color[node],
+                signatures[node].len(),
+                sig_hash1[node],
+                sig_hash2[node],
+            )
         });
+        // Only sort multiset signatures inside buckets with >1 node that share
+        // (color, len, hash1, hash2), preserving exact multiset equality even
+        // under a hypothetical 128-bit hash collision.
+        let mut bstart = 0;
+        while bstart < touched.len() {
+            let n0 = touched[bstart];
+            let key0 = (color[n0], signatures[n0].len(), sig_hash1[n0], sig_hash2[n0]);
+            let blen = touched[bstart..].partition_point(|&node| {
+                (color[node], signatures[node].len(), sig_hash1[node], sig_hash2[node]) == key0
+            });
+            if blen > 1 {
+                let bucket = &mut touched[bstart..bstart + blen];
+                for (i, &node) in bucket.iter().enumerate() {
+                    if i % 256 == 0 && expired(deadline) {
+                        return None;
+                    }
+                    signatures[node].sort_unstable();
+                }
+                // Check if any hash collision occurred inside the bucket.
+                let first_sig = &signatures[bucket[0]];
+                if bucket[1..].iter().any(|&node| &signatures[node] != first_sig) {
+                    bucket.sort_unstable_by(|&a, &b| signatures[a].cmp(&signatures[b]));
+                }
+            }
+            bstart += blen;
+        }
 
         let mut start = 0;
         while start < touched.len() {
@@ -169,7 +227,12 @@ fn refine(
             let len = touched[start..].partition_point(|&node| color[node] == old);
             let block = &touched[start..start + len];
             start += len;
-            let mut parts = block.chunk_by(|&a, &b| signatures[a] == signatures[b]);
+            let mut parts = block.chunk_by(|&a, &b| {
+                signatures[a].len() == signatures[b].len()
+                    && sig_hash1[a] == sig_hash1[b]
+                    && sig_hash2[a] == sig_hash2[b]
+                    && signatures[a] == signatures[b]
+            });
             // Keep the untouched nodes in the old group. If every node was
             // touched, keep one of the signature groups there instead.
             if block.len() == groups[old].len() {
@@ -221,6 +284,8 @@ fn refine(
         }
         for node in touched.drain(..) {
             signatures[node].clear();
+            sig_hash1[node] = 0;
+            sig_hash2[node] = 0;
         }
     }
 
@@ -232,7 +297,7 @@ fn refine(
 
 fn build_folded_model(
     model: &LpModel,
-    row_entries: &[Vec<(usize, f64)>],
+    row_entries: &RowCsr,
     rows: Partition,
     columns: Partition,
     deadline: Option<Instant>,
@@ -253,7 +318,11 @@ fn build_folded_model(
         }
         entries.clear();
         row.clear();
-        entries.extend(row_entries[r].iter().map(|&(c, a)| (columns.colors[c], a)));
+        let beg = row_entries.start[r];
+        let end = row_entries.start[r + 1];
+        for p in beg..end {
+            entries.push((columns.colors[row_entries.col[p] as usize], row_entries.val[p]));
+        }
         entries.sort_unstable_by_key(|&(group, _)| group);
         for cluster in entries.chunk_by(|a, b| a.0 == b.0) {
             let mut sum = 0.0;
