@@ -3415,7 +3415,11 @@ fn warm_cleanup_with_cert_tol(
                 let primal_feasible_only = result
                     .profile
                     .warm_infeasibilities
-                    .is_some_and(|(p, d)| p == 0 && d > 0);
+                    .is_some_and(|(p, d)| p == 0 && d > 0)
+                    || (result.primal_residual.is_finite()
+                        && result.primal_residual <= opts.primal_tol
+                        && result.dual_residual.is_finite()
+                        && result.dual_residual > opts.dual_tol);
                 if primal_feasible_only {
                     if !promote_method(&mut attempts, SimplexMethod::Primal) {
                         attempts.push_back((SimplexMethod::Primal, scaled));
