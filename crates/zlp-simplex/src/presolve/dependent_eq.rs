@@ -38,6 +38,13 @@ impl Presolver {
         let overdetermined = eq_count > touched_cols;
         let rhs_row = touched_cols;
         let size_new = (touched_cols + 1).max(eq_count);
+        // Speculative sparse LU on huge non-overdetermined equality systems
+        // (e.g. 360k+ cols on wide set-partitioning LPs) can burn 6+ seconds to
+        // remove 0-2 rows, whereas IPM LDLT regularization and Dual Simplex
+        // already handle isolated dependent rows natively.
+        if !overdetermined && size_new > 100_000 {
+            return (LoopOutcome::Continue, false);
+        }
         // Budget-driven admission based on estimated sparse-LU workspace bytes
         // (~160 B/row + ~48 B/nnz) rather than hardcoded row/nnz constants.
         // Strictly overdetermined systems guarantee rank deficiency and earn a
@@ -91,12 +98,18 @@ impl Presolver {
         }
 
         let mut factor = crate::factor::LuFactor::new(size_new);
+        let pass_cap = Instant::now()
+            + std::time::Duration::from_millis(if overdetermined { 1500 } else { 500 });
+        let lu_deadline = Some(match self.deadline {
+            Some(outer) => outer.min(pass_cap),
+            None => pass_cap,
+        });
         let singular = match factor.build_with_deadline(
             &matrix,
             &mut base_index,
             &mut nonbase_index,
             &mut inverse_nonbase,
-            self.deadline,
+            lu_deadline,
         ) {
             Ok(s) => s,
             Err(_) => {

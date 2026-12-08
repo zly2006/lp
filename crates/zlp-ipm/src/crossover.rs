@@ -3317,32 +3317,18 @@ fn warm_cleanup_with_cert_tol(
                 basis,
             };
             // A simplex tolerance can stop pricing before a genuinely
-            // improving one-sided nonbasic reaches its opposite blocker.
-            // Keep the native prices in case certificate roundoff repair fails.
-            let unsupported = solution
-                .basis
-                .nonbase_index
-                .iter()
-                .copied()
-                .filter(|&j| j < lp.num_col)
-                .map(|j| {
-                    let z = solution.col_dual[j];
-                    if (z > 0. && !lower_bound(lp.col_lb[j]).is_finite())
-                        || (z < 0. && !upper_bound(lp.col_ub[j]).is_finite())
-                    {
-                        z.abs()
-                    } else {
-                        0.
-                    }
-                })
-                .fold(0.0_f64, f64::max);
+            // improving one-sided nonbasic (column or row) reaches its opposite
+            // blocker. Keep the native prices in case certificate roundoff
+            // repair fails.
+            let unsupported = max_unsupported_dual(lp, &solution);
             match certify_with_strict_support(lp, &mut solution, strict_tol, cert_tol, ctl) {
                 Ok(()) => return Ok(solution),
-                Err(_) if !primal && !repriced_support && unsupported > 0. => {
+                Err(_) if !repriced_support && unsupported > 0. => {
                     check_control(ctl)?;
                     basis = solution.basis;
                     attempts.clear();
                     attempts.push_back((SimplexMethod::Primal, false));
+                    attempts.push_back((SimplexMethod::Dual, false));
                     opts.dual_tol = opts
                         .dual_tol
                         .min((0.5 * unsupported).max(f64::MIN_POSITIVE));
