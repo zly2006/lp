@@ -819,16 +819,8 @@ impl Refinement {
         ctl: &Control<'_>,
     ) -> Result<Duration, KktError> {
         let NewtonEquations {
-            bounds,
-            p,
-            options,
-            mu,
-            ..
+            bounds, p, options, ..
         } = equations;
-        // Adaptive 6-block refinement tolerance: relax to 1e-8 on early high-mu
-        // iterations and tighten smoothly to options.refinement_tol (1e-12) as
-        // mu -> 1e-8, avoiding wasted refinement passes far from optimality.
-        let target_tol = options.refinement_tol.max((mu * 1e-4).min(1e-8));
         let elapsed = rhs.solve(bounds, p, &mut self.rx, d, kkt, ctl)?;
         let mut previous = f64::INFINITY;
         let mut best_omega = f64::INFINITY;
@@ -857,7 +849,7 @@ impl Refinement {
             if pass > 0 {
                 std::mem::swap(d, &mut self.candidate);
             }
-            if omega <= target_tol || pass == options.max_refinement_steps {
+            if omega <= options.refinement_tol || pass == options.max_refinement_steps {
                 break;
             }
             previous = omega;
@@ -871,10 +863,11 @@ impl Refinement {
             add(&mut c.zl, &d.zl, 1.0);
             add(&mut c.zu, &d.zu, 1.0);
         }
-        // Trigger barrier regularization retry only when 6-block backward error
-        // remains genuinely large (> 1e-6) after outer refinement, avoiding both
-        // premature aborts on 1e-10 directions and unregularized garbage steps.
-        if options.max_refinement_steps > 0 && best_omega > 1e-6 {
+        // Trigger barrier regularization retry when 6-block backward error
+        // remains > 1e-8 after outer refinement: accepts accurate 1e-10..1e-9
+        // directions (s250r10, triptim1) while still regularizing ill-conditioned
+        // steps (bohle, ns1760995) and keeping strict 1e-12 refinement target.
+        if options.max_refinement_steps > 0 && best_omega > 1e-8 {
             return Err(KktError::InaccurateSolve {
                 residual: best_omega,
             });
