@@ -3,9 +3,74 @@
 use crate::INF;
 use std::collections::HashMap;
 use std::fs::File;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
+
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        const K: u64 = 0x517cc1b727220a95;
+        let mut h = self.hash;
+        while bytes.len() >= 8 {
+            let w = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let w = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
+        }
+        self.hash = h;
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
+/// Fast bit-exact parser for common integer MPS coefficients (<= 15 digits,
+/// exact in IEEE-754 f64's 53-bit significand), falling back to `str::parse`.
+#[inline]
+fn parse_mps_f64(s: &str) -> Result<f64, std::num::ParseFloatError> {
+    let bytes = s.as_bytes();
+    if !bytes.is_empty() && bytes.len() <= 16 {
+        let (neg, digits) = match bytes[0] {
+            b'-' => (true, &bytes[1..]),
+            b'+' => (false, &bytes[1..]),
+            _ => (false, bytes),
+        };
+        if !digits.is_empty() && digits.len() <= 15 {
+            let mut acc: u64 = 0;
+            let mut all_digits = true;
+            for &b in digits {
+                let d = b.wrapping_sub(b'0');
+                if d > 9 {
+                    all_digits = false;
+                    break;
+                }
+                acc = acc * 10 + d as u64;
+            }
+            if all_digits {
+                let v = acc as f64;
+                return Ok(if neg { -v } else { v });
+            }
+        }
+    }
+    s.parse::<f64>()
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LpModel {
@@ -90,7 +155,7 @@ impl LpModel {
         Self::from_mps_reader_with_sense(reader).map(|(model, _)| model)
     }
 
-    pub fn from_mps_reader_with_sense<R: BufRead>(reader: R) -> Result<(Self, f64), String> {
+    pub fn from_mps_reader_with_sense<R: BufRead>(mut reader: R) -> Result<(Self, f64), String> {
         let mut obj_sign = 1.0;
         let mut sense_pending = false;
         let mut seen_rows = false;
@@ -106,10 +171,12 @@ impl LpModel {
         let mut section = Section::None;
 
         let mut obj_row_name: Option<String> = None;
-        let mut row_map: HashMap<String, usize> = HashMap::new();
+        let mut row_map: FastMap<String, usize> = FastMap::default();
         let mut row_senses: Vec<RowSense> = Vec::new();
 
-        let mut col_map: HashMap<String, usize> = HashMap::new();
+        let mut col_map: FastMap<String, usize> = FastMap::default();
+        let mut last_col_name = String::new();
+        let mut last_col_idx: Option<usize> = None;
         let mut col_cost: Vec<f64> = Vec::new();
         let mut col_entries: Vec<Vec<(usize, f64)>> = Vec::new();
         let mut col_lb: Vec<f64> = Vec::new();
@@ -156,12 +223,27 @@ impl LpModel {
             }
         };
 
-        for line_res in reader.lines() {
-            let line = line_res.map_err(|e| format!("I/O error: {}", e))?;
-            if seen_endata || line.trim().is_empty() || line.starts_with('*') {
+        let mut line = String::with_capacity(256);
+        loop {
+            line.clear();
+            let nread = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("I/O error: {}", e))?;
+            if nread == 0 {
+                break;
+            }
+            if seen_endata {
                 continue;
             }
-            if !line.starts_with(' ') && !line.starts_with('\t') {
+            let bytes = line.as_bytes();
+            let first_byte = bytes[0];
+            if first_byte == b'*' || first_byte == b'\n' || first_byte == b'\r' {
+                continue;
+            }
+            if first_byte != b' ' && first_byte != b'\t' {
+                if line.trim().is_empty() {
+                    continue;
+                }
                 let mut parts = line.split_whitespace();
                 let header = match parts.next() {
                     Some(h) => h,
@@ -246,14 +328,25 @@ impl LpModel {
             }
 
             // Standard MPS inline comments start at any whitespace-delimited
-            // field whose first character is '$'.
-            let tokens: Vec<&str> = line
-                .split_whitespace()
-                .take_while(|tok| !tok.starts_with('$'))
-                .collect();
-            if tokens.is_empty() {
+            // field whose first character is '$'. Parse into a stack buffer to
+            // avoid per-line heap allocation.
+            let mut tok_buf = [""; 8];
+            let mut ntok = 0usize;
+            for tok in line.split_whitespace() {
+                if tok.starts_with('$') {
+                    break;
+                }
+                if ntok < tok_buf.len() {
+                    tok_buf[ntok] = tok;
+                    ntok += 1;
+                } else {
+                    break;
+                }
+            }
+            if ntok == 0 {
                 continue;
             }
+            let tokens = &tok_buf[..ntok];
 
             match section {
                 Section::ObjSense => {
@@ -304,11 +397,21 @@ impl LpModel {
                         continue;
                     }
                     let cname = tokens[0];
-                    let col_idx = if let Some(&idx) = col_map.get(cname) {
+                    let col_idx = if last_col_idx.is_some() && last_col_name == cname {
+                        let idx = last_col_idx.unwrap();
                         if in_int_section {
                             col_is_int[idx] = true;
                             col_in_intorg[idx] = true;
                         }
+                        idx
+                    } else if let Some(&idx) = col_map.get(cname) {
+                        if in_int_section {
+                            col_is_int[idx] = true;
+                            col_in_intorg[idx] = true;
+                        }
+                        last_col_name.clear();
+                        last_col_name.push_str(cname);
+                        last_col_idx = Some(idx);
                         idx
                     } else {
                         let idx = col_cost.len();
@@ -321,13 +424,15 @@ impl LpModel {
                         col_in_intorg.push(in_int_section);
                         col_has_bound.push(false);
                         col_has_explicit_lb.push(false);
+                        last_col_name.clear();
+                        last_col_name.push_str(cname);
+                        last_col_idx = Some(idx);
                         idx
                     };
                     let mut p = 1;
                     while p + 1 < tokens.len() {
                         let rname = tokens[p];
-                        let val: f64 = tokens[p + 1]
-                            .parse()
+                        let val: f64 = parse_mps_f64(tokens[p + 1])
                             .map_err(|_| format!("Invalid float '{}' in COLUMNS", tokens[p + 1]))?;
                         if obj_row_name.as_deref() == Some(rname) {
                             col_cost[col_idx] += val;
@@ -355,8 +460,7 @@ impl LpModel {
                     let mut p = start_p;
                     while p + 1 < tokens.len() {
                         let rname = tokens[p];
-                        let val: f64 = tokens[p + 1]
-                            .parse()
+                        let val: f64 = parse_mps_f64(tokens[p + 1])
                             .map_err(|_| format!("Invalid float '{}' in RHS", tokens[p + 1]))?;
                         if obj_row_name.as_deref() == Some(rname) {
                             obj_offset = -val;

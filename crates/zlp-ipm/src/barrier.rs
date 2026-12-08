@@ -639,7 +639,6 @@ struct NewtonEquations<'a> {
     p: &'a Interior,
     reg: Reg,
     options: &'a KktOptions,
-    mu: f64,
 }
 
 impl NewtonRhs {
@@ -1611,7 +1610,6 @@ pub fn run_barrier(
                     p: &p,
                     reg,
                     options: &opts.kkt,
-                    mu: r.mu,
                 },
                 &r,
                 factor_time,
@@ -2543,7 +2541,6 @@ mod tests {
                         dual: 0.0,
                     },
                     options: &KktOptions::default(),
-                    mu: 0.0,
                 },
                 &rhs,
                 &mut d,
@@ -2617,7 +2614,6 @@ mod tests {
                     p: &p,
                     reg,
                     options: &KktOptions::default(),
-                    mu: 0.0,
                 },
                 &rhs,
                 &mut d,
@@ -2844,7 +2840,6 @@ mod tests {
             p: &p,
             reg: Reg::default(),
             options: &KktOptions::default(),
-            mu: 0.0,
         };
         let mut def_seq = NewtonRhs::new(f, &bounds);
         let mut def_par = NewtonRhs::new(f, &bounds);
