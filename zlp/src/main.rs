@@ -777,7 +777,7 @@ fn solve_parallel_ipm_maybe_dualize(
                     );
                     let d_eff = eff_flops(&d_sum);
                     let p_eff = eff_flops(&cost);
-                    let admit_dual = (d_eff <= p_eff && d_price <= ipm_price)
+                    let admit_dual = (d_eff <= p_eff && d_price <= 0.85 * ipm_price)
                         || (d_eff < 1.0e9 && d_price < 1.15 * ipm_price);
                     println!(
                         "Dualize(parallel): primal=({}x{}, flops={:.2}G, price={:.1}s) vs dual=({}x{}, flops={:.2}G, price={:.1}s) -> {}",
@@ -1055,7 +1055,7 @@ fn try_auto_barrier(
                     };
                     let d_eff = eff_flops(&d_sum);
                     let p_eff = eff_flops(&cost);
-                    let admit_dual = (d_eff <= p_eff && d_price <= ipm_price)
+                    let admit_dual = (d_eff <= p_eff && d_price <= 0.85 * ipm_price)
                         || (d_eff < 1.0e9 && d_price < 1.15 * ipm_price);
                     println!(
                         "Dualize: primal=({}x{}, flops={:.2}G, price={:.1}s) vs dual=({}x{}, flops={:.2}G, price={:.1}s) -> {}",
