@@ -815,7 +815,12 @@ fn try_auto_barrier(
                 && let Some(dualized) = zlp::dualize::DualizedLp::build(lp)
             {
                 let d_now = Instant::now();
-                let d_cap = Duration::from_secs(5);
+                let d_cap = ctl
+                    .deadline
+                    .map(|end| end.saturating_duration_since(d_now) / 5)
+                    .map_or(Duration::from_secs(15), |share| {
+                        share.clamp(Duration::from_secs(5), Duration::from_secs(15))
+                    });
                 let d_ctl = Control {
                     deadline: Some(ctl.deadline.map_or(d_now + d_cap, |d| d.min(d_now + d_cap))),
                     ..*ctl
