@@ -1,0 +1,10 @@
+[package]
+name = "zlp-pass"
+version = "0.1.0"
+edition = "2024"
+description = "Shared LLVM-style PresolvePass and PassManager infrastructure with deterministic pass gating, cooldown, stats, and env toggles"
+
+[dependencies]
+
+[lints]
+workspace = true

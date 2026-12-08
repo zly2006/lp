@@ -1,0 +1,724 @@
+//! Bound-Flipping Ratio Test (BFRT) for Dual Simplex (replaces ZLPDualRow).
+
+use crate::vector::SparseVec;
+
+pub use zlp_io::INF;
+/// `nonbasic_move` code for a free nonbasic variable (`-INF < x < +INF`),
+/// which is eligible to enter the basis in either direction (`|alpha_move| > pivot_tol`).
+pub const NONBASIC_MOVE_FREE: i8 = 2;
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct RatioCandidate {
+    pub pivot_abs: f64,
+    pub ratio: f64,
+    pub index: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct DualRow {
+    pub ratio_max_drt: f64,
+    pub dual_tol: f64,
+    pub work_data: Vec<RatioCandidate>,
+    /// Stage-1 survivors' `(range, relaxed_ratio)` pairs, computed lazily only for Stage-1 hits.
+    pub work_stage1: Vec<(f64, f64)>,
+    pub work_count: usize,
+    pub work_group: Vec<usize>,
+    pub work_group_max: Vec<(f64, usize)>,
+    pub flip_vars: Vec<usize>,
+    pub work_delta: f64,
+    pub work_theta: f64,
+    pub move_dir: i8,
+}
+
+impl DualRow {
+    pub fn new(num_col: usize) -> Self {
+        Self {
+            ratio_max_drt: 0.99,
+            dual_tol: 1e-7,
+            work_data: Vec::with_capacity(num_col),
+            work_stage1: Vec::with_capacity(num_col),
+            work_count: 0,
+            work_group: Vec::with_capacity(num_col + 1),
+            work_group_max: Vec::with_capacity(num_col),
+            flip_vars: Vec::with_capacity(num_col),
+            work_delta: 0.0,
+            work_theta: 0.0,
+            move_dir: 1,
+        }
+    }
+
+    /// Collect candidate entering nonbasic columns from pivot row `alphar`.
+    pub fn choose_possible(
+        &mut self,
+        alphar: &SparseVec,
+        nonbasic_move: &[i8],
+        work_dual: &[f64],
+        pivot_tol: f64,
+    ) {
+        self.work_data.clear();
+        let mut theta = INF;
+        let move_f = self.move_dir as f64;
+        let td = self.dual_tol;
+
+        let cnt = alphar.count;
+        if cnt == 0 {
+            self.work_count = 0;
+            self.work_theta = theta;
+            return;
+        }
+        let n_nb = nonbasic_move.len();
+        assert!(alphar.index.len() >= cnt);
+        assert!(alphar.array.len() >= n_nb);
+        assert!(work_dual.len() >= n_nb);
+
+        let a_idx = alphar.index.as_slice();
+        let a_arr = alphar.array.as_slice();
+        self.work_data.reserve(cnt);
+        let out_ptr = self.work_data.as_mut_ptr();
+        let mut out_len = 0usize;
+
+        // SAFETY:
+        // - `k < cnt <= a_idx.len()`. Indexing nonbasic_move checks the
+        //   caller's sparse slot before either unchecked value gather.
+        // - Upfront asserts ensure `a_arr`, `nonbasic_move`, and `work_dual` have length `>= n_nb`.
+        // - `work_data` was cleared and reserved for at least `cnt` items, and `out_len <= k < cnt`.
+        unsafe {
+            for k in 0..cnt {
+                let idx = *a_idx.get_unchecked(k);
+                let nb_code = nonbasic_move[idx];
+                if nb_code == 0 {
+                    continue;
+                }
+                let alpha_move = *a_arr.get_unchecked(idx) * move_f;
+                let d = *work_dual.get_unchecked(idx);
+                let (pivot_abs, signed_dual) = if nb_code != NONBASIC_MOVE_FREE {
+                    let s = f64::from(nb_code); // +1.0 or -1.0
+                    (alpha_move * s, d * s)
+                } else {
+                    // The signed step must satisfy both sides of |d - step * alpha| <= td.
+                    (alpha_move.abs(), d * alpha_move.signum())
+                };
+                if pivot_abs > pivot_tol {
+                    let inv_piv = 1.0 / pivot_abs;
+                    let ratio = (signed_dual * inv_piv).max(0.0);
+                    let relaxed_ratio = ((signed_dual + td) * inv_piv).max(0.0);
+                    if relaxed_ratio < theta {
+                        theta = relaxed_ratio;
+                    }
+                    out_ptr.add(out_len).write(RatioCandidate {
+                        pivot_abs,
+                        ratio,
+                        index: idx as u32,
+                    });
+                    out_len += 1;
+                }
+            }
+            self.work_data.set_len(out_len);
+        }
+        self.work_count = out_len;
+        self.work_theta = theta;
+    }
+
+    /// BFRT two-stage partitioning and pivot selection.
+    /// Returns `Some(entering_nonbasic_pos)` or `None` if dual unbounded (primal infeasible).
+    #[allow(clippy::too_many_arguments)]
+    pub fn choose_final(
+        &mut self,
+        alphar: &SparseVec,
+        nonbasic_move: &[i8],
+        nonbase_index: &[usize],
+        work_dual: &[f64],
+        work_lb: &[f64],
+        work_ub: &[f64],
+        tie_priority: &[u32],
+    ) -> Option<usize> {
+        let mut full_count = self.work_count;
+        if full_count == 0 {
+            self.flip_vars.clear();
+            return None;
+        }
+
+        let data = &mut self.work_data[..full_count];
+        let total_delta = self.work_delta;
+        let td = self.dual_tol;
+
+        self.flip_vars.clear();
+        // A single Harris breakpoint has no preceding bounds to flip.
+        if full_count == 1 && self.work_theta < 1e18 && data[0].ratio <= self.work_theta {
+            let slot = data[0].index as usize;
+            self.work_count = 0;
+            self.work_theta = signed_step(work_dual[slot], alphar.array[slot], self.move_dir);
+            return Some(slot);
+        }
+        if self.work_theta < 1e18 {
+            // The first fine group is a subsequence of the first coarse
+            // partition, in original scan order. If it covers the leaving
+            // row, no flips or subsequent Harris thresholds are needed.
+            let mut capacity = 1e-10;
+            let mut strongest = None;
+            let mut largest = 0.0;
+            let mut members = 0;
+            for cand in data.iter().filter(|c| c.ratio <= self.work_theta) {
+                let nb = cand.index as usize;
+                if cand.pivot_abs > largest {
+                    largest = cand.pivot_abs;
+                    strongest = Some(nb);
+                }
+                members += 1;
+                let range = if nonbasic_move[nb] == NONBASIC_MOVE_FREE {
+                    INF
+                } else {
+                    let col = nonbase_index[nb];
+                    (work_ub[col] - work_lb[col]).min(INF)
+                };
+                capacity += cand.pivot_abs * range;
+            }
+            if let Some(mut nb) = strongest
+                && (capacity >= total_delta || members == full_count)
+            {
+                if members > 1 {
+                    let threshold = self.ratio_max_drt * largest;
+                    let mut priority = tie_priority[nonbase_index[nb]];
+                    for c in data
+                        .iter()
+                        .filter(|c| c.ratio <= self.work_theta && c.pivot_abs >= threshold)
+                    {
+                        let slot = c.index as usize;
+                        let p = tie_priority[nonbase_index[slot]];
+                        if p < priority {
+                            nb = slot;
+                            priority = p;
+                        }
+                    }
+                }
+                self.work_count = 0;
+                self.work_theta = signed_step(work_dual[nb], alphar.array[nb], self.move_dir);
+                return Some(nb);
+            }
+        }
+
+        // Stage 1: Coarse BFRT filter (10x theta expansion).
+        // Defer bound-range gathers and relaxed_ratio until a candidate passes Stage 1.
+        let mut work_count = 0usize;
+        let mut total_change = 0.0f64;
+        let mut select_theta = 10.0 * self.work_theta + 1e-7;
+        // The first Harris group was insufficient. Use the second order
+        // statistic of a small sample to cover several more groups without
+        // revisiting the whole row. This only changes the scan index.
+        let mut index_bucket = full_count >= 256;
+        let bucket_limit = if index_bucket {
+            let stride = full_count / 32;
+            let mut first = INF;
+            let mut second = INF;
+            for c in data[stride / 2..].iter().step_by(stride) {
+                second = second.min(first.max(c.ratio));
+                first = first.min(c.ratio);
+            }
+            second.max(self.work_theta)
+        } else {
+            0.0
+        };
+        let mut outside_relaxed = 1e100_f64;
+        self.work_stage1.clear();
+        loop {
+            let mut next_tight = f64::INFINITY;
+            let scan_start = work_count;
+            for i in scan_start..full_count {
+                let cand = data[i];
+                if select_theta >= cand.ratio {
+                    let nb = cand.index as usize;
+                    let range = if nonbasic_move[nb] == NONBASIC_MOVE_FREE {
+                        INF
+                    } else {
+                        let orig = nonbase_index[nb];
+                        (work_ub[orig] - work_lb[orig]).min(INF)
+                    };
+                    // Precompute relaxed_ratio once for Stage 2 (exact whenever cand.ratio > 0).
+                    let relaxed = cand.ratio + td / cand.pivot_abs;
+                    if work_count != i {
+                        data.swap(work_count, i);
+                    }
+                    self.work_stage1.push((range, relaxed));
+                    if index_bucket {
+                        if cand.ratio <= bucket_limit {
+                            // Positions in the coarse partition, in scan order.
+                            self.flip_vars.push(work_count);
+                            index_bucket = self.flip_vars.len() <= full_count / 4;
+                        } else {
+                            outside_relaxed = outside_relaxed.min(relaxed);
+                        }
+                    }
+                    work_count += 1;
+                    total_change += range * cand.pivot_abs;
+                } else {
+                    next_tight = next_tight.min(cand.ratio);
+                }
+            }
+            if total_change >= total_delta || work_count == full_count {
+                break;
+            }
+            // Use the same decade boundaries, skipping passes that admit nothing.
+            select_theta *= 10.0;
+            while select_theta < next_tight && select_theta > 0.0 {
+                select_theta *= 10.0;
+            }
+        }
+        index_bucket &= self.flip_vars.len() < work_count / 2;
+
+        // Stage 2: Fine BFRT grouping, tracking per-group max pivot in one pass (zero divisions).
+        full_count = work_count;
+        work_count = 0;
+        total_change = 1e-10;
+        select_theta = self.work_theta;
+        self.work_group.clear();
+        self.work_group_max.clear();
+        self.work_group.push(0);
+        let mut final_compare = 0.0f64;
+        let stage1 = self.work_stage1.as_mut_slice();
+
+        while select_theta < 1e18 {
+            let mut remain_theta = 1e100f64;
+            let mut group_max = 0.0f64;
+            let mut group_max_idx = 0usize;
+            let prev_remain = remain_theta;
+            let prev_count = work_count;
+
+            let use_bucket = index_bucket && select_theta <= bucket_limit;
+            if use_bucket {
+                remain_theta = outside_relaxed;
+            }
+            let visit = |i: usize| {
+                let cand = data[i];
+                if select_theta >= cand.ratio {
+                    if cand.pivot_abs > group_max {
+                        group_max = cand.pivot_abs;
+                        group_max_idx = work_count;
+                    }
+                    let range = stage1[i].0;
+                    if work_count != i {
+                        data.swap(work_count, i);
+                        stage1.swap(work_count, i);
+                    }
+                    work_count += 1;
+                    total_change += cand.pivot_abs * range;
+                } else {
+                    let relaxed = stage1[i].1;
+                    if remain_theta > relaxed {
+                        remain_theta = relaxed;
+                    }
+                }
+            };
+
+            if use_bucket {
+                // A swap can only move a pending candidate to the visited
+                // source slot. Thus every remaining early candidate still
+                // occupies a listed slot, even after several Harris groups.
+                let slots = &self.flip_vars;
+                let first = slots.partition_point(|&i| i < prev_count);
+                slots[first..].iter().copied().for_each(visit);
+            } else {
+                (prev_count..full_count).for_each(visit);
+            }
+
+            if prev_remain == remain_theta && prev_count == work_count {
+                self.work_count = 0;
+                self.flip_vars.clear();
+                return None;
+            }
+            if group_max > final_compare {
+                final_compare = group_max;
+            }
+            self.work_group.push(work_count);
+            self.work_group_max.push((group_max, group_max_idx));
+            select_theta = remain_theta;
+            if total_change >= total_delta || work_count == full_count {
+                break;
+            }
+        }
+
+        let num_groups = self.work_group.len().saturating_sub(1);
+        if num_groups == 0 {
+            self.work_count = 0;
+            self.flip_vars.clear();
+            return None;
+        }
+
+        final_compare = (0.1 * final_compare).min(1.0);
+        let mut break_group = 0usize;
+        let mut break_index = 0usize;
+        let mut found = false;
+
+        for g in (0..num_groups).rev() {
+            let (this_compare, mut best_idx) = self.work_group_max[g];
+            if this_compare < final_compare {
+                continue;
+            }
+            let thresh = self.ratio_max_drt * this_compare;
+            let start = self.work_group[g];
+            let end = self.work_group[g + 1];
+            let mut best_prio = tie_priority[nonbase_index[data[best_idx].index as usize]];
+            for i in start..end {
+                if data[i].pivot_abs >= thresh {
+                    let p = tie_priority[nonbase_index[data[i].index as usize]];
+                    if p < best_prio {
+                        best_prio = p;
+                        best_idx = i;
+                    }
+                }
+            }
+            break_index = best_idx;
+            break_group = g;
+            found = true;
+            break;
+        }
+
+        if !found {
+            self.work_count = 0;
+            self.flip_vars.clear();
+            return None;
+        }
+
+        let col_in = data[break_index].index as usize;
+        let theta = signed_step(work_dual[col_in], alphar.array[col_in], self.move_dir);
+        self.work_theta = theta;
+
+        self.flip_vars.clear();
+        if theta != 0.0 {
+            let flip_end = self.work_group[break_group];
+            self.flip_vars
+                .extend(data[..flip_end].iter().map(|c| c.index as usize));
+        }
+        self.work_count = self.flip_vars.len();
+        Some(col_in)
+    }
+}
+
+#[inline]
+fn signed_step(dual: f64, alpha: f64, direction: i8) -> f64 {
+    let step = dual / alpha;
+    if step * f64::from(direction) < 0.0 {
+        0.0
+    } else {
+        step
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Sort every coarse survivor by its tight breakpoint. Suffix minima of
+    // relaxed breakpoints give the exact Harris thresholds independently of
+    // the production bucket. Replay swaps only for within-group visit order:
+    // it affects rounded sums, duplicate priorities and the ordered flip list.
+    fn full_sort_reference(
+        row: &DualRow,
+        ranges: &[f64],
+        priorities: &[u32],
+    ) -> (Option<usize>, Vec<usize>) {
+        let mut entries = row.work_data.clone();
+        let mut count = 0;
+        let mut capacity = 0.0;
+        let mut limit = 10.0 * row.work_theta + 1e-7;
+        loop {
+            let scan_start = count;
+            for i in scan_start..entries.len() {
+                let c = entries[i];
+                if c.ratio <= limit {
+                    capacity += c.pivot_abs * ranges[c.index as usize];
+                    entries.swap(count, i);
+                    count += 1;
+                }
+            }
+            if capacity >= row.work_delta || count == entries.len() {
+                break;
+            }
+            limit *= 10.0;
+        }
+        entries.truncate(count);
+        let mut sorted = entries.clone();
+        sorted.sort_by(|a, b| a.ratio.total_cmp(&b.ratio));
+        let mut relaxed = vec![1e100_f64; count + 1];
+        for (i, c) in sorted.iter().enumerate().rev() {
+            relaxed[i] = relaxed[i + 1].min(c.ratio + row.dual_tol / c.pivot_abs);
+        }
+
+        let mut start = 0;
+        let mut groups = Vec::new();
+        let mut largest = 0.0_f64;
+        let mut change = 1e-10;
+        let mut theta = row.work_theta;
+        while start < count && theta < 1e18 {
+            let end = sorted.partition_point(|c| c.ratio <= theta);
+            let mut write = start;
+            for i in start..count {
+                let c = entries[i];
+                if c.ratio <= theta {
+                    change += c.pivot_abs * ranges[c.index as usize];
+                    largest = largest.max(c.pivot_abs);
+                    entries.swap(write, i);
+                    write += 1;
+                }
+            }
+            assert_eq!(write, end);
+            groups.push(start..end);
+            if change >= row.work_delta || end == count {
+                break;
+            }
+            start = end;
+            theta = relaxed[end];
+        }
+
+        for group in groups.into_iter().rev() {
+            let members = &entries[group.clone()];
+            let Some(strongest) = members
+                .iter()
+                .rev()
+                .max_by(|a, b| a.pivot_abs.total_cmp(&b.pivot_abs))
+            else {
+                continue;
+            };
+            if strongest.pivot_abs < (0.1 * largest).min(1.0) {
+                continue;
+            }
+            let mut best = strongest;
+            for c in members {
+                if c.pivot_abs >= row.ratio_max_drt * strongest.pivot_abs
+                    && priorities[c.index as usize] < priorities[best.index as usize]
+                {
+                    best = c;
+                }
+            }
+            let flips = entries[..group.start]
+                .iter()
+                .map(|c| c.index as usize)
+                .collect();
+            return (Some(best.index as usize), flips);
+        }
+        (None, Vec::new())
+    }
+
+    #[test]
+    #[ignore = "local kernel timing"]
+    fn bench_warm_bfrt() {
+        use std::{hint::black_box, time::Instant};
+        for (n, delta, reps) in [(1, 0.5, 400_000), (256, 0.5, 16_000), (256, 13.0, 16_000)] {
+            let mut row = DualRow::new(n);
+            row.work_delta = delta;
+            let mut alpha = SparseVec::new(n);
+            alpha.copy_from_slice(&vec![1.0; n]);
+            let moves = vec![1; n];
+            let dual: Vec<_> = (0..n).map(|i| 1.0 + ((i * 37) % n) as f64 * 0.01).collect();
+            let mapping: Vec<_> = (0..n).collect();
+            let priority: Vec<_> = (0..n as u32).collect();
+            let lb = vec![0.0; n];
+            let ub = vec![1.0; n];
+            let start = Instant::now();
+            for _ in 0..reps {
+                row.choose_possible(black_box(&alpha), &moves, &dual, 1e-8);
+                black_box(row.choose_final(&alpha, &moves, &mapping, &dual, &lb, &ub, &priority));
+            }
+            eprintln!(
+                "BFRT {n} delta {delta}: {:.1} ns",
+                start.elapsed().as_nanos() as f64 / reps as f64
+            );
+        }
+    }
+
+    #[test]
+    fn single_breakpoint_preserves_step_sign_and_large_ratio_guard() {
+        let mut row = DualRow::new(1);
+        let mut alpha = SparseVec::new(1);
+        alpha.copy_from_slice(&[-2.]);
+        row.move_dir = -1;
+        for (dual, expected) in [(4., Some(-2.0_f64)), (-0., Some(0.)), (2e18, None)] {
+            row.flip_vars.push(0);
+            row.choose_possible(&alpha, &[1], &[dual], 1e-8);
+            let entrant = row.choose_final(&alpha, &[1], &[0], &[dual], &[0.], &[INF], &[3]);
+            assert_eq!(entrant, expected.map(|_| 0));
+            if let Some(step) = expected {
+                assert_eq!(row.work_theta.to_bits(), step.to_bits());
+            }
+            assert!(row.flip_vars.is_empty());
+        }
+    }
+
+    #[test]
+    fn first_harris_group_reuses_scratch_after_flips_and_preserves_signed_zero() {
+        let mut row = DualRow::new(3);
+        let mut alpha = SparseVec::new(3);
+        alpha.copy_from_slice(&[1.0, 1.0, 1.0]);
+        let moves = [1; 3];
+        let map = [0, 1, 2];
+        let priority = [2, 1, 0];
+        let lb = [0.0; 3];
+        let ub = [1.0; 3];
+        for (dual, delta, entering, flips) in [
+            ([1.0, 2.0, 3.0], 2.5, 2, &[0, 1][..]),
+            ([2.0, 1.0, 1.0], 0.5, 2, &[][..]),
+            ([-0.0, 2.0, 3.0], 1.0, 0, &[][..]),
+        ] {
+            row.work_delta = delta;
+            row.choose_possible(&alpha, &moves, &dual, 1e-8);
+            assert_eq!(
+                row.choose_final(&alpha, &moves, &map, &dual, &lb, &ub, &priority),
+                Some(entering)
+            );
+            assert_eq!(row.work_theta.to_bits(), dual[entering].to_bits());
+            assert_eq!(row.flip_vars, flips);
+            assert_eq!(row.work_count, flips.len());
+        }
+    }
+
+    #[test]
+    fn bfrt_matches_full_sort_including_flip_order_and_step_bits() {
+        let mut random = 97_u64;
+        let mut draw = || {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random as usize
+        };
+        for trial in 0..160 {
+            let n = [0, 13, 256, 1025][trial % 4];
+            let mut row = DualRow::new(n);
+            row.move_dir = if trial & 4 == 0 { -1 } else { 1 };
+            row.work_delta = [0.0, 2.0, 27.0, 1e8][(trial / 8) % 4];
+            let mut alpha = SparseVec::new(n);
+            let mut moves = vec![1; n];
+            let mut dual = vec![0.0; n];
+            let mut ranges = vec![0.0; n];
+            let mut priorities = vec![0; n];
+            let mapping: Vec<_> = (0..n).rev().collect();
+            let lower = vec![0.0; n];
+            let mut upper = vec![0.0; n];
+            let mut priority_by_col = vec![0; n];
+            for i in 0..n {
+                let pivot = [0.125, 0.99, 1.0, 2.0, 4.0][draw() % 5];
+                let sign = if draw() & 1 == 0 { -1 } else { 1 };
+                moves[i] = match draw() % 37 {
+                    0 => NONBASIC_MOVE_FREE,
+                    1 => 0,
+                    _ => sign,
+                };
+                let ratio = match (trial / 4) % 5 {
+                    0 => 1.0 + (draw() % 4096) as f64 * 1e-6,
+                    1 => 1.0 + (draw() % 5) as f64 * row.dual_tol,
+                    2 => (draw() % 6) as f64 * row.dual_tol - 2e-7,
+                    3 => 10_f64.powi((draw() % 20) as i32 - 12),
+                    _ => {
+                        if draw() & 1 == 0 {
+                            1.0
+                        } else {
+                            1.0 + row.dual_tol
+                        }
+                    }
+                };
+                alpha.array[i] = f64::from(sign * row.move_dir) * pivot;
+                alpha.index[i] = i;
+                dual[i] = f64::from(sign) * ratio * pivot;
+                ranges[i] = if moves[i] == NONBASIC_MOVE_FREE {
+                    INF
+                } else {
+                    (draw() % 5) as f64 * 0.3
+                };
+                priorities[i] = (draw() % 7) as u32;
+                upper[mapping[i]] = ranges[i];
+                priority_by_col[mapping[i]] = priorities[i];
+            }
+            alpha.count = n;
+            for i in (1..n).rev() {
+                alpha.index.swap(i, draw() % (i + 1));
+            }
+
+            row.choose_possible(&alpha, &moves, &dual, 1e-8);
+            let (expected, mut flips) = full_sort_reference(&row, &ranges, &priorities);
+            let expected_theta = expected.map(|i| {
+                let step = dual[i] / alpha.array[i];
+                if step * f64::from(row.move_dir) < 0.0 {
+                    0.0
+                } else {
+                    step
+                }
+            });
+            if expected_theta == Some(0.0) {
+                flips.clear();
+            }
+            let actual = row.choose_final(
+                &alpha,
+                &moves,
+                &mapping,
+                &dual,
+                &lower,
+                &upper,
+                &priority_by_col,
+            );
+            assert_eq!(actual, expected, "trial {trial}");
+            assert_eq!(row.flip_vars, flips, "trial {trial}");
+            assert_eq!(row.work_count, flips.len());
+            if let Some(theta) = expected_theta {
+                assert_eq!(row.work_theta.to_bits(), theta.to_bits(), "trial {trial}");
+            }
+        }
+    }
+
+    #[test]
+    fn early_bucket_exhaustion_preserves_rounded_group_capacity() {
+        // The sampled slots all have ratio 2. Most entries have ratio 4,
+        // so crossing the 2-bucket switches back to the contiguous scan.
+        let n = 512;
+        let mut alpha = SparseVec::new(n);
+        alpha.copy_from_slice(&vec![1.0; n]);
+        let mut dual = vec![4.0; n];
+        for i in (8..n).step_by(16) {
+            dual[i] = 2.0;
+        }
+        dual[50] = 1.0;
+        dual[6] = 3.0;
+        let moves = vec![1; n];
+        let mapping: Vec<_> = (0..n).collect();
+        let priorities: Vec<_> = (0..n as u32).rev().collect();
+        let lower = vec![0.0; n];
+        let upper = vec![0.1; n];
+        let mut row = DualRow::new(n);
+        let mut capacity = 1e-10;
+        for _ in 0..33 {
+            capacity += 0.1;
+        }
+        for (delta, expected_flips) in [(capacity, 1), (f64::next_up(capacity), 33)] {
+            row.work_delta = delta;
+            row.choose_possible(&alpha, &moves, &dual, 1e-8);
+            let (entering, flips) = full_sort_reference(&row, &upper, &priorities);
+            assert_eq!(flips.len(), expected_flips);
+            assert_eq!(
+                row.choose_final(&alpha, &moves, &mapping, &dual, &lower, &upper, &priorities),
+                entering
+            );
+            assert_eq!(row.flip_vars, flips);
+        }
+    }
+
+    #[test]
+    fn free_variable_limits_the_signed_dual_step() {
+        let mut row = DualRow::new(2);
+        row.dual_tol = 1e-7;
+        row.move_dir = 1;
+        row.work_delta = 1.0;
+
+        let mut alpha = SparseVec::new(2);
+        alpha.copy_from_slice(&[1.0, 50.0]);
+        let dual = [-0.9e-7, 2.5e-6];
+        let nb_move = [NONBASIC_MOVE_FREE, 1];
+        let nb_idx = [0, 1];
+        let lb = [-INF, 0.0];
+        let ub = [INF, INF];
+        row.choose_possible(&alpha, &nb_move, &dual, 1e-8);
+
+        assert_eq!(
+            row.choose_final(&alpha, &nb_move, &nb_idx, &dual, &lb, &ub, &[0, 1]),
+            Some(0)
+        );
+        assert_eq!(row.work_theta, 0.0);
+    }
+}

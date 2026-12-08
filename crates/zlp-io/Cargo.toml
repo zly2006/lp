@@ -1,0 +1,10 @@
+[package]
+name = "zlp-io"
+version = "0.1.0"
+edition = "2024"
+description = "LP model representation and MPS I/O (.mps, .mps.gz)"
+
+[dependencies]
+
+[lints]
+workspace = true

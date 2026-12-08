@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/zlp-io",
+    "crates/zlp-pass",
+    "crates/zlp-simplex",
+    "crates/zlp-ipm",
+    "zlp",
+]
+
+[workspace.lints.clippy]
+# Numerical LP solver kernels favor explicit index loops, `% N == 0`,
+# NaN-safe negated float comparisons, and multi-parameter math routines.
+manual_is_multiple_of = "allow"
+needless_range_loop = "allow"
+too_many_arguments = "allow"
+collapsible_if = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+type_complexity = "allow"
+chunks_exact_to_as_chunks = "allow"
+result_unit_err = "allow"
+manual_isolate_lowest_one = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.dev-rel]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true

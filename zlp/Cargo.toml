@@ -1,0 +1,22 @@
+[package]
+name = "zlp"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+flamegraph = ["dep:pprof"]
+
+[[bin]]
+name = "zlp"
+path = "src/main.rs"
+
+[dependencies]
+zlp-io = { path = "../crates/zlp-io" }
+zlp-simplex = { path = "../crates/zlp-simplex" }
+zlp-ipm = { path = "../crates/zlp-ipm" }
+rayon = "1.12.0"
+pprof = { version = "0.15.0", features = ["flamegraph"], optional = true }
+
+[lints]
+workspace = true
