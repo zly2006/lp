@@ -24,30 +24,38 @@ use zlp::simplex::{DualSimplexOptions, SimplexMethod, solve_lp};
 /// Gold 6230R @ 2.10 GHz) used to map measured host kernel rates onto the
 /// verified physical cost-model constants.
 const REF_CHOL_GFLOPS_1T: f64 = 45.0;
+const REF_CHOL_GFLOPS_SMALL: f64 = 18.0;
 const REF_MEM_BW_GB_S: f64 = 24.3;
+const REF_RAND_GATHER_MELEMS_S: f64 = 10.0;
 const REF_SPMV_MNNZ_S: f64 = 779.0;
 const REF_AUG_RATIO: f64 = 3.05;
 const REF_SIMPLEX_KPIV_S: f64 = 23.4;
 
 /// Strict Roofline sparse efficiency factors mapping host dense/streaming
 /// micro-benchmark rates directly onto physical sparse solver throughputs:
-/// - `EFF_SPARSE_CHOL`: supernodal sparse Cholesky achieves ~10% of dense BLAS-3 peak FLOP/s.
+/// - `EFF_SPARSE_CHOL`: narrow/mid-front supernodal sparse Cholesky floor (~10% of dense peak).
+/// - `EFF_SPARSE_CHOL_PEAK`: wide-front BLAS-3 supernode saturation ceiling (~55% of dense peak).
 /// - `EFF_SPARSE_BW`: indirect sparse factor traffic achieves ~1.2% of streaming DRAM f64/s.
+/// - `EFF_SPARSE_RAND`: simplicial random-gather traffic achieves ~12% of 16 MiB indexed gather rate.
 /// - `EFF_KKT_ASM`: KKT numerical assembly + SpMV achieves ~8% of pure CSC SpMV nnz/s.
 /// - `EFF_AUG_PIVOT`: sparse augmented LDL^T pivoting overhead is ~80% of dense LBL^T/LL^T ratio.
 const EFF_SPARSE_CHOL: f64 = 0.10;
+const EFF_SPARSE_CHOL_PEAK: f64 = 0.55;
 const EFF_SPARSE_BW: f64 = 0.012;
+const EFF_SPARSE_RAND: f64 = 1.0;
 const EFF_KKT_ASM: f64 = 0.08;
 const EFF_AUG_PIVOT: f64 = 0.80;
 
 /// Verified reference cost-model constants derived from the Xeon Gold 6230R
 /// reference rates above (used when no hardware profile file is loaded).
 const REF_KAPPA_CHOL: f64 = REF_CHOL_GFLOPS_1T * 1.0e9 * EFF_SPARSE_CHOL; // 4.50e9 FLOP/s
+const REF_KAPPA_CHOL_PEAK: f64 = REF_CHOL_GFLOPS_1T * 1.0e9 * EFF_SPARSE_CHOL_PEAK; // 2.475e10 FLOP/s
 const REF_KAPPA_MEM: f64 = (REF_MEM_BW_GB_S * 1.0e9 / 8.0) * EFF_SPARSE_BW; // 3.645e7 fnnz/s
+const REF_KAPPA_MEM_RAND: f64 = REF_RAND_GATHER_MELEMS_S * 1.0e6 * EFF_SPARSE_RAND; // 1.00e7 fnnz/s
 const REF_KAPPA_ASM: f64 = REF_SPMV_MNNZ_S * 1.0e6 * EFF_KKT_ASM; // 6.232e7 nnz/s
 const REF_KAPPA_XO: f64 = 1.5e5;
 const REF_OMEGA_AUG: f64 = REF_AUG_RATIO * EFF_AUG_PIVOT; // 2.44x
-const REF_PARALLEL_GAMMA: f64 = 0.45;
+const REF_PARALLEL_GAMMA: f64 = 0.55;
 const REF_SIMPLEX_BETA1: f64 = 0.7e-5;
 const REF_SIMPLEX_BETA2: f64 = 4.0e-6;
 
@@ -60,14 +68,18 @@ pub struct HardwareProfile {
     pub calibrated_at_unix: u64,
     // Measured host micro-benchmark rates (physical units)
     pub chol_gflops_1t: f64,
+    pub chol_gflops_small: f64,
     pub chol_scaling_gamma: f64,
     pub mem_bw_gb_s: f64,
+    pub rand_gather_melems_s: f64,
     pub spmv_mnnz_s: f64,
     pub aug_kernel_ratio: f64,
     pub simplex_kpiv_s: f64,
     // Derived physical routing constants
     pub kappa_chol: f64,
+    pub kappa_chol_peak: f64,
     pub kappa_mem: f64,
+    pub kappa_mem_rand: f64,
     pub kappa_asm: f64,
     pub kappa_xo: f64,
     pub omega_aug: f64,
@@ -80,7 +92,7 @@ impl HardwareProfile {
     /// Conservative x86_64 reference profile matching the verified baseline.
     pub fn default_reference() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: 2,
             arch: std::env::consts::ARCH.to_string(),
             os: std::env::consts::OS.to_string(),
             logical_cpus: std::thread::available_parallelism()
@@ -88,13 +100,17 @@ impl HardwareProfile {
                 .unwrap_or(1),
             calibrated_at_unix: 0,
             chol_gflops_1t: REF_CHOL_GFLOPS_1T,
+            chol_gflops_small: REF_CHOL_GFLOPS_SMALL,
             chol_scaling_gamma: REF_PARALLEL_GAMMA,
             mem_bw_gb_s: REF_MEM_BW_GB_S,
+            rand_gather_melems_s: REF_RAND_GATHER_MELEMS_S,
             spmv_mnnz_s: REF_SPMV_MNNZ_S,
             aug_kernel_ratio: REF_AUG_RATIO,
             simplex_kpiv_s: REF_SIMPLEX_KPIV_S,
             kappa_chol: REF_KAPPA_CHOL,
+            kappa_chol_peak: REF_KAPPA_CHOL_PEAK,
             kappa_mem: REF_KAPPA_MEM,
+            kappa_mem_rand: REF_KAPPA_MEM_RAND,
             kappa_asm: REF_KAPPA_ASM,
             kappa_xo: REF_KAPPA_XO,
             omega_aug: REF_OMEGA_AUG,
@@ -109,16 +125,22 @@ impl HardwareProfile {
     /// Every constant scales proportionally with its corresponding physical
     /// Roofline or kernel throughput ratio (clamped to safe bounds so transient
     /// OS jitter during calibration cannot produce degenerate routing).
+    #[allow(clippy::too_many_arguments)]
     pub fn from_measurements(
         chol_gflops_1t: f64,
+        chol_gflops_small: f64,
         chol_scaling_gamma: f64,
         mem_bw_gb_s: f64,
+        rand_gather_melems_s: f64,
         spmv_mnnz_s: f64,
         aug_kernel_ratio: f64,
         simplex_kpiv_s: f64,
     ) -> Self {
         let chol_scale = (chol_gflops_1t / REF_CHOL_GFLOPS_1T).clamp(0.15, 8.0);
+        let small_ratio = (chol_gflops_small / chol_gflops_1t.max(1e-6)).clamp(0.10, 1.0);
+        let eta_min = (0.25 * small_ratio).clamp(0.08, 0.16);
         let mem_scale = (mem_bw_gb_s / REF_MEM_BW_GB_S).clamp(0.15, 8.0);
+        let rand_scale = (rand_gather_melems_s / REF_RAND_GATHER_MELEMS_S).clamp(0.15, 8.0);
         let spmv_scale = (spmv_mnnz_s / REF_SPMV_MNNZ_S).clamp(0.15, 8.0);
         let simplex_scale = (simplex_kpiv_s / REF_SIMPLEX_KPIV_S).clamp(0.15, 8.0);
         let aug_scale = (aug_kernel_ratio / REF_AUG_RATIO).clamp(0.55, 2.0);
@@ -129,8 +151,13 @@ impl HardwareProfile {
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
+        let kappa_chol = REF_CHOL_GFLOPS_1T * 1.0e9 * chol_scale * eta_min;
+        let kappa_chol_peak = (REF_KAPPA_CHOL_PEAK * chol_scale).max(kappa_chol * 2.0);
+        let kappa_mem = REF_KAPPA_MEM * mem_scale;
+        let kappa_mem_rand = (REF_KAPPA_MEM_RAND * rand_scale).min(kappa_mem);
+
         Self {
-            schema_version: 1,
+            schema_version: 2,
             arch: std::env::consts::ARCH.to_string(),
             os: std::env::consts::OS.to_string(),
             logical_cpus: std::thread::available_parallelism()
@@ -138,13 +165,17 @@ impl HardwareProfile {
                 .unwrap_or(1),
             calibrated_at_unix: now,
             chol_gflops_1t,
+            chol_gflops_small,
             chol_scaling_gamma: chol_scaling_gamma.clamp(0.15, 0.90),
             mem_bw_gb_s,
+            rand_gather_melems_s,
             spmv_mnnz_s,
             aug_kernel_ratio,
             simplex_kpiv_s,
-            kappa_chol: REF_KAPPA_CHOL * chol_scale,
-            kappa_mem: REF_KAPPA_MEM * mem_scale,
+            kappa_chol,
+            kappa_chol_peak,
+            kappa_mem,
+            kappa_mem_rand,
             kappa_asm: REF_KAPPA_ASM * spmv_scale,
             kappa_xo: REF_KAPPA_XO * xo_scale,
             omega_aug: (REF_OMEGA_AUG * aug_scale).clamp(1.4, 6.0),
@@ -219,13 +250,17 @@ impl HardwareProfile {
                 "  \"logical_cpus\": {},\n",
                 "  \"calibrated_at_unix\": {},\n",
                 "  \"chol_gflops_1t\": {:.4},\n",
+                "  \"chol_gflops_small\": {:.4},\n",
                 "  \"chol_scaling_gamma\": {:.4},\n",
                 "  \"mem_bw_gb_s\": {:.4},\n",
+                "  \"rand_gather_melems_s\": {:.4},\n",
                 "  \"spmv_mnnz_s\": {:.4},\n",
                 "  \"aug_kernel_ratio\": {:.4},\n",
                 "  \"simplex_kpiv_s\": {:.4},\n",
                 "  \"kappa_chol\": {:.6e},\n",
+                "  \"kappa_chol_peak\": {:.6e},\n",
                 "  \"kappa_mem\": {:.6e},\n",
+                "  \"kappa_mem_rand\": {:.6e},\n",
                 "  \"kappa_asm\": {:.6e},\n",
                 "  \"kappa_xo\": {:.6e},\n",
                 "  \"omega_aug\": {:.4},\n",
@@ -240,13 +275,17 @@ impl HardwareProfile {
             self.logical_cpus,
             self.calibrated_at_unix,
             self.chol_gflops_1t,
+            self.chol_gflops_small,
             self.chol_scaling_gamma,
             self.mem_bw_gb_s,
+            self.rand_gather_melems_s,
             self.spmv_mnnz_s,
             self.aug_kernel_ratio,
             self.simplex_kpiv_s,
             self.kappa_chol,
+            self.kappa_chol_peak,
             self.kappa_mem,
+            self.kappa_mem_rand,
             self.kappa_asm,
             self.kappa_xo,
             self.omega_aug,
@@ -259,6 +298,8 @@ impl HardwareProfile {
     pub fn from_json_str(s: &str) -> Result<Self, String> {
         let mut p = Self::default_reference();
         let mut seen_any = false;
+        let mut seen_chol_peak = false;
+        let mut seen_mem_rand = false;
         for line in s.lines() {
             let trimmed = line.trim().trim_end_matches(',');
             let Some((raw_k, raw_v)) = trimmed.split_once(':') else {
@@ -298,8 +339,10 @@ impl HardwareProfile {
                     p.chol_gflops_1t = parse_f64(val)?;
                     seen_any = true;
                 }
+                "chol_gflops_small" => p.chol_gflops_small = parse_f64(val)?,
                 "chol_scaling_gamma" => p.chol_scaling_gamma = parse_f64(val)?,
                 "mem_bw_gb_s" => p.mem_bw_gb_s = parse_f64(val)?,
+                "rand_gather_melems_s" => p.rand_gather_melems_s = parse_f64(val)?,
                 "spmv_mnnz_s" => p.spmv_mnnz_s = parse_f64(val)?,
                 "aug_kernel_ratio" => p.aug_kernel_ratio = parse_f64(val)?,
                 "simplex_kpiv_s" => p.simplex_kpiv_s = parse_f64(val)?,
@@ -307,7 +350,15 @@ impl HardwareProfile {
                     p.kappa_chol = parse_f64(val)?;
                     seen_any = true;
                 }
+                "kappa_chol_peak" => {
+                    p.kappa_chol_peak = parse_f64(val)?;
+                    seen_chol_peak = true;
+                }
                 "kappa_mem" => p.kappa_mem = parse_f64(val)?,
+                "kappa_mem_rand" => {
+                    p.kappa_mem_rand = parse_f64(val)?;
+                    seen_mem_rand = true;
+                }
                 "kappa_asm" => p.kappa_asm = parse_f64(val)?,
                 "kappa_xo" => p.kappa_xo = parse_f64(val)?,
                 "omega_aug" => p.omega_aug = parse_f64(val)?,
@@ -320,6 +371,13 @@ impl HardwareProfile {
         if !seen_any {
             return Err("Hardware profile JSON contained no recognized fields".into());
         }
+        // Backward compatibility with v1 hardware profiles:
+        if !seen_chol_peak {
+            p.kappa_chol_peak = p.kappa_chol * (EFF_SPARSE_CHOL_PEAK / EFF_SPARSE_CHOL);
+        }
+        if !seen_mem_rand {
+            p.kappa_mem_rand = p.kappa_mem * 0.30;
+        }
         Ok(p)
     }
 
@@ -330,20 +388,26 @@ impl HardwareProfile {
             self.arch, self.os, self.logical_cpus
         );
         println!("Measured Physical Kernel Rates:");
-        println!("  Dense Cholesky (1T)      : {:7.2} GFLOP/s", self.chol_gflops_1t);
+        println!("  Dense Cholesky 512 (1T)  : {:7.2} GFLOP/s", self.chol_gflops_1t);
+        println!("  Dense Cholesky  64 (1T)  : {:7.2} GFLOP/s", self.chol_gflops_small);
         println!("  Multi-thread Scaling γ   : {:7.3}", self.chol_scaling_gamma);
         println!("  Streaming Memory BW      : {:7.2} GB/s", self.mem_bw_gb_s);
+        println!("  Random Gather (64 MiB)   : {:7.2} Melems/s", self.rand_gather_melems_s);
         println!("  Sparse CSC SpMV / Asm    : {:7.2} Mnnz/s", self.spmv_mnnz_s);
         println!("  Indefinite/SPD Factor    : {:7.2}x", self.aug_kernel_ratio);
         println!("  Dual Simplex Throughput  : {:7.2} kpivots/s", self.simplex_kpiv_s);
         println!("Derived Step-0 Physical Routing Constants:");
         println!(
-            "  kappa_chol={:.3e}  kappa_mem={:.3e}  kappa_asm={:.3e}  kappa_xo={:.3e}",
-            self.kappa_chol, self.kappa_mem, self.kappa_asm, self.kappa_xo
+            "  kappa_chol={:.3e}..{:.3e}  kappa_mem={:.3e} (rand={:.3e})",
+            self.kappa_chol, self.kappa_chol_peak, self.kappa_mem, self.kappa_mem_rand
         );
         println!(
-            "  omega_aug={:.2}  gamma={:.3}  beta1={:.3e}  beta2={:.3e}",
-            self.omega_aug, self.parallel_gamma, self.simplex_beta1, self.simplex_beta2
+            "  kappa_asm={:.3e}  kappa_xo={:.3e}  omega_aug={:.2}  gamma={:.3}",
+            self.kappa_asm, self.kappa_xo, self.omega_aug, self.parallel_gamma
+        );
+        println!(
+            "  beta1={:.3e}  beta2={:.3e}",
+            self.simplex_beta1, self.simplex_beta2
         );
         if let Some(p) = saved_path {
             println!("Saved hardware profile to: {}", p.display());
@@ -354,14 +418,18 @@ impl HardwareProfile {
 /// Run the full ~1.5s built-in CPU-Z-style hardware calibration suite.
 pub fn run_calibration() -> (HardwareProfile, f64) {
     let total_start = Instant::now();
-    let (chol_gflops_1t, chol_scaling_gamma, aug_kernel_ratio) = bench_cholesky_and_lblt();
+    let (chol_gflops_1t, chol_gflops_small, chol_scaling_gamma, aug_kernel_ratio) =
+        bench_cholesky_and_lblt();
     let mem_bw_gb_s = bench_memory_bandwidth();
+    let rand_gather_melems_s = bench_random_gather();
     let spmv_mnnz_s = bench_sparse_spmv();
     let simplex_kpiv_s = bench_dual_simplex();
     let profile = HardwareProfile::from_measurements(
         chol_gflops_1t,
+        chol_gflops_small,
         chol_scaling_gamma,
         mem_bw_gb_s,
+        rand_gather_melems_s,
         spmv_mnnz_s,
         aug_kernel_ratio,
         simplex_kpiv_s,
@@ -369,7 +437,7 @@ pub fn run_calibration() -> (HardwareProfile, f64) {
     (profile, total_start.elapsed().as_secs_f64())
 }
 
-fn bench_cholesky_and_lblt() -> (f64, f64, f64) {
+fn bench_cholesky_and_lblt() -> (f64, f64, f64, f64) {
     let n = 512usize;
     let base_spd = Mat::<f64>::from_fn(n, n, |i, j| {
         if i == j {
@@ -413,6 +481,37 @@ fn bench_cholesky_and_lblt() -> (f64, f64, f64) {
     }
     let t_llt_1t = total_factor_secs / (iters as f64);
     let chol_gflops_1t = (flops_per_llt / t_llt_1t) / 1e9;
+
+    // Small-panel dense Cholesky (64x64) measuring narrow-front L1/L2 efficiency.
+    let ns = 64usize;
+    let base_small = Mat::<f64>::from_fn(ns, ns, |i, j| {
+        if i == j {
+            (ns as f64) + 1.0
+        } else {
+            1.0 / (1.0 + i.abs_diff(j) as f64)
+        }
+    });
+    let flops_small = (ns as f64).powi(3) / 3.0;
+    let req_small = dense_llt::cholesky_in_place_scratch::<f64>(ns, Par::Seq, params_llt);
+    let mut mem_small = MemBuffer::new(req_small);
+    let mut work_small = base_small.clone();
+    let mut small_iters = 0u64;
+    let mut small_secs = 0.0f64;
+    while small_secs < 0.04 || small_iters < 50 {
+        work_small.copy_from(&base_small);
+        let t0 = Instant::now();
+        let _ = dense_llt::cholesky_in_place(
+            work_small.as_mut(),
+            Default::default(),
+            Par::Seq,
+            MemStack::new(&mut mem_small),
+            params_llt,
+        );
+        small_secs += t0.elapsed().as_secs_f64();
+        black_box(work_small[(ns - 1, ns - 1)]);
+        small_iters += 1;
+    }
+    let chol_gflops_small = ((flops_small * (small_iters as f64)) / small_secs.max(1e-9)) / 1e9;
 
     // Multi-thread scaling exponent (1T vs 4T on 1024x1024 so thread dispatch overhead is negligible)
     let cpus = std::thread::available_parallelism()
@@ -528,7 +627,38 @@ fn bench_cholesky_and_lblt() -> (f64, f64, f64) {
     let t_lblt_1t = lblt_samples[lblt_samples.len() / 2];
     let aug_ratio = (t_lblt_1t / t_llt_1t.max(1e-9)).clamp(1.0, 10.0);
 
-    (chol_gflops_1t, gamma, aug_ratio)
+    (chol_gflops_1t, chol_gflops_small, gamma, aug_ratio)
+}
+
+fn bench_random_gather() -> f64 {
+    // 64 MiB f64 table (exceeding both Xeon 35.75 MiB L3 and Apple 24 MiB SLC)
+    // with light data-dependent indexing to measure true DRAM random-gather rate
+    // typical of simplicial sparse Cholesky (I_front < 30).
+    let table_len = 8 * 1024 * 1024usize;
+    let mask = table_len - 1;
+    let data: Vec<f64> = (0..table_len).map(|i| ((i % 1021) as f64) * 1e-3 + 1.0).collect();
+    let idx_len = 256 * 1024usize;
+    let mut idx = Vec::with_capacity(idx_len);
+    let mut state = 0xA076_1D64_78BD_642Fu64;
+    for _ in 0..idx_len {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        idx.push(((state >> 20) as usize) & mask);
+    }
+    let t0 = Instant::now();
+    let mut sweeps = 0u64;
+    let mut acc = 0.0f64;
+    let mut dep = 0usize;
+    while t0.elapsed() < Duration::from_millis(80) || sweeps < 4 {
+        for &k in &idx {
+            let v = data[(k ^ dep) & mask];
+            acc += v;
+            dep = (v.to_bits() as usize) & 0xFF;
+        }
+        black_box(acc);
+        sweeps += 1;
+    }
+    let secs = t0.elapsed().as_secs_f64().max(1e-9);
+    ((idx_len as f64) * (sweeps as f64)) / secs / 1e6
 }
 
 fn bench_memory_bandwidth() -> f64 {
@@ -665,11 +795,13 @@ mod tests {
 
     #[test]
     fn json_roundtrip_preserves_profile() {
-        let p = HardwareProfile::from_measurements(22.5, 0.58, 48.0, 310.0, 2.4, 24.0);
+        let p = HardwareProfile::from_measurements(22.5, 9.0, 0.58, 48.0, 95.0, 310.0, 2.4, 24.0);
         let json = p.to_json_string();
         let parsed = HardwareProfile::from_json_str(&json).unwrap();
-        assert_eq!(parsed.schema_version, 1);
+        assert_eq!(parsed.schema_version, 2);
         assert!((parsed.kappa_chol - p.kappa_chol).abs() / p.kappa_chol < 1e-4);
+        assert!((parsed.kappa_chol_peak - p.kappa_chol_peak).abs() / p.kappa_chol_peak < 1e-4);
+        assert!((parsed.kappa_mem_rand - p.kappa_mem_rand).abs() / p.kappa_mem_rand < 1e-4);
         assert!((parsed.simplex_beta1 - p.simplex_beta1).abs() / p.simplex_beta1 < 1e-4);
         assert!((parsed.omega_aug - p.omega_aug).abs() < 1e-3);
     }
@@ -678,14 +810,18 @@ mod tests {
     fn reference_measurements_match_verified_constants() {
         let p = HardwareProfile::from_measurements(
             REF_CHOL_GFLOPS_1T,
+            REF_CHOL_GFLOPS_SMALL,
             REF_PARALLEL_GAMMA,
             REF_MEM_BW_GB_S,
+            REF_RAND_GATHER_MELEMS_S,
             REF_SPMV_MNNZ_S,
             REF_AUG_RATIO,
             REF_SIMPLEX_KPIV_S,
         );
         assert!((p.kappa_chol - REF_KAPPA_CHOL).abs() < 1e-3);
+        assert!((p.kappa_chol_peak - REF_KAPPA_CHOL_PEAK).abs() < 1e-3);
         assert!((p.kappa_mem - REF_KAPPA_MEM).abs() < 1e-3);
+        assert!((p.kappa_mem_rand - REF_KAPPA_MEM_RAND).abs() < 1e-3);
         assert!((p.kappa_asm - REF_KAPPA_ASM).abs() < 1e-3);
         assert!((p.kappa_xo - REF_KAPPA_XO).abs() < 1e-3);
         assert!((p.omega_aug - REF_OMEGA_AUG).abs() < 1e-6);

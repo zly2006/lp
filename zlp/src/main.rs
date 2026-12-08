@@ -629,12 +629,15 @@ fn barrier_work_fits(
     cost.estimated_factor_seconds_for_threads(threads) * max_iter.min(30) as f64 <= allowance
 }
 
-/// Strict Roofline physical estimate of IPM+Crossover wall time (seconds) from
+/// Strict Roofline v2 physical estimate of IPM+Crossover wall time (seconds) from
 /// Step-0 symbolic KKT statistics and host-calibrated hardware rates:
-///   T_IPM = N_it(m, n) * [ omega_aug * (F_flops / (kappa_chol * p^gamma) + F_nnz / kappa_mem)
+///   I_front = F_flops / (8 * F_nnz)
+///   kappa_chol_eff(I) = kappa_chol + (kappa_chol_peak - kappa_chol) * I / (I + 150)
+///   kappa_mem_eff(I)  = kappa_mem_rand + (kappa_mem - kappa_mem_rand) * I / (I + 30)
+///   gamma_eff(I)      = gamma * I / (I + 80)
+///   T_IPM = N_it(m, n) * [ omega_aug * (F_flops / (kappa_chol_eff * p^gamma_eff) + F_nnz / kappa_mem_eff)
 ///                          + nnz / kappa_asm ] + (m + n + nnz) / kappa_xo
-/// Every constant carries exact physical units (FLOP/s, fnnz/s, nnz/s, elem/s)
-/// measured directly by `zlp --calibrate`.
+/// Every constant carries exact physical units measured directly by `zlp --calibrate`.
 fn estimate_ipm_price_secs(
     rows: usize,
     cols: usize,
@@ -648,19 +651,26 @@ fn estimate_ipm_price_secs(
     let nz = nnz.max(1) as f64;
     let fl = cost.estimated_flops.max(1.0);
     let fnnz = (cost.nnz_factor.max(1)) as f64;
+    let i_front = fl / (8.0 * fnnz);
     let max_dim = r.max(c).max(10.0);
     let n_it = (10.0 + 5.0 * max_dim.log10()).clamp(20.0, 48.0);
-    let parallel_scale = (threads.max(1) as f64).powf(hw.parallel_gamma);
+    let eff_kappa_chol =
+        hw.kappa_chol + (hw.kappa_chol_peak - hw.kappa_chol) * (i_front / (i_front + 150.0));
+    let eff_kappa_mem =
+        hw.kappa_mem_rand + (hw.kappa_mem - hw.kappa_mem_rand) * (i_front / (i_front + 30.0));
+    let eff_gamma = hw.parallel_gamma * (i_front / (i_front + 80.0));
+    let parallel_scale = (threads.max(1) as f64).powf(eff_gamma);
     let aug_mult = if cost.selected_augmented { hw.omega_aug } else { 1.0 };
     let k = cost.dense_cols as f64;
     let border_iter = if k > 0.0 {
-        (k * fnnz) / hw.kappa_mem
-            + (k * k * k / 3.0 + k * k * r) / (hw.kappa_chol * parallel_scale)
+        (k * fnnz) / eff_kappa_mem
+            + (k * k * k / 3.0 + k * k * r) / (eff_kappa_chol * parallel_scale)
     } else {
         0.0
     };
-    let chol_iter =
-        aug_mult * (fl / (hw.kappa_chol * parallel_scale) + fnnz / hw.kappa_mem) + border_iter;
+    let chol_iter = aug_mult
+        * (fl / (eff_kappa_chol * parallel_scale) + fnnz / eff_kappa_mem)
+        + border_iter;
     let asm_iter = nz / hw.kappa_asm;
     let crossover = (r + c + nz) / hw.kappa_xo;
     n_it * (chol_iter + asm_iter) + crossover
@@ -686,21 +696,20 @@ fn estimate_simplex_price_secs(rows: usize, cols: usize, nnz: usize) -> f64 {
 /// (`avg_deg = nnz / max(m, n) <= 4.0`) already admitted to trial with
 /// `ipm_price >= 1.8s`, ensure a `2.5s` minimum probe floor so fast tree-LU
 /// Dual solves are not truncated at sub-second budgets.
-fn simplex_trial_budget_secs(
+fn simplex_trial_budget_from_prices(
     rows: usize,
     cols: usize,
     nnz: usize,
-    cost: &KktProbeSummary,
-    threads: usize,
+    ipm_price: f64,
+    selected_augmented: bool,
     remaining: Option<Duration>,
 ) -> (f64, f64, f64) {
-    let ipm_price = estimate_ipm_price_secs(rows, cols, nnz, cost, threads);
     let simplex_price = estimate_simplex_price_secs(rows, cols, nnz);
     if simplex_price >= 0.90 * ipm_price {
         return (ipm_price, simplex_price, 0.0);
     }
     let avg_deg = (nnz as f64) / (rows.max(cols).max(1) as f64);
-    let max_cap = if cost.selected_augmented { 10.0 } else { 6.0 };
+    let max_cap = if selected_augmented { 10.0 } else { 6.0 };
     let rem_cap = remaining.map_or(max_cap, |d| (d.as_secs_f64() * 0.25).min(max_cap));
     let mut budget = (1.5 * simplex_price).min(0.35 * ipm_price).min(rem_cap);
     if avg_deg <= 4.0 && ipm_price >= 1.8 {
@@ -944,78 +953,23 @@ fn try_auto_barrier(
             if barrier_work_fits(&probed.summary, opts.max_iter, ctl.threads, remaining) =>
         {
             let cost = probed.summary;
-            let (ipm_price, simplex_price, trial_budget) = simplex_trial_budget_secs(
+            let primal_ipm_price = estimate_ipm_price_secs(
                 lp.num_row,
                 lp.num_col,
                 lp.a_value.len(),
                 &cost,
                 ctl.threads,
-                remaining,
             );
-            if trial_budget >= 0.25 && !ctl.is_stopped() {
-                println!(
-                    "Auto: step_zero=simplex_trial ipm_price={ipm_price:.2}s simplex_price={simplex_price:.2}s budget={trial_budget:.2}s"
-                );
-                let trial_start = Instant::now();
-                let trial_deadline = trial_start + Duration::from_secs_f64(trial_budget);
-                let effective_deadline = ctl
-                    .deadline
-                    .map_or(trial_deadline, |end| end.min(trial_deadline));
-                let trial_opts = DualSimplexOptions {
-                    method: SimplexMethod::Dual,
-                    deadline: Some(effective_deadline),
-                    ..*simplex_opts
-                };
-                let trial_ctl = Control {
-                    deadline: Some(effective_deadline),
-                    ..*ctl
-                };
-                let trial_stall = StallBailoutOptions {
-                    min_pivots: 1500,
-                    min_secs: 1.5,
-                    relative_objective_tol: 1e-8,
-                    min_refactor_fraction: 0.35,
-                };
-                let (trial_res, trial_dual) = solve_simplex_with_stall_policy(
-                    lp,
-                    &trial_opts,
-                    &trial_ctl,
-                    Some(trial_stall),
-                );
-                if is_terminal(&trial_res) {
-                    return (
-                        trial_res,
-                        IpmReport {
-                            barrier_time: start.elapsed(),
-                            fallback_row_dual: trial_dual,
-                            ..Default::default()
-                        },
-                    );
-                }
-                println!(
-                    "Auto: step_zero=simplex_trial_handoff status={:?} elapsed={:.2}s",
-                    trial_res.status,
-                    trial_start.elapsed().as_secs_f64()
-                );
-                if ctl.is_stopped() {
-                    return (
-                        terminal_result(LpStatus::TimeLimit),
-                        IpmReport {
-                            barrier_time: start.elapsed(),
-                            ..Default::default()
-                        },
-                    );
-                }
-            }
-            // For tall-and-narrow LPs (m >= 2n, m >= 2000) that have already committed
-            // to IPM (past any primal Dual-Simplex trial), compare the Step-0 symbolic
-            // KKT cost of the dualized LP against the already-probed primal KKT and
-            // run whichever has lower Roofline factor cost, reusing its probed plan
-            // with zero duplicate symbolic factorization.
+            // Pre-Trial Dualize Pricing (#4): for tall-and-narrow LPs (m >= 2n, m >= 2000),
+            // probe the lightweight dualized KKT cost BEFORE pricing the Simplex trial budget
+            // so `simplex_trial` competes against min(T_IPM^primal, T_IPM^dual) rather than
+            // an inflated primal KKT estimate, and reuse the winning probed plan directly.
             let min_dualize_ratio = env::var("ZLP_DUALIZE_RATIO")
                 .ok()
                 .and_then(|s| s.parse::<f64>().ok())
                 .unwrap_or(2.0);
+            let mut dual_plan = None;
+            let mut primal_plan = Some((prepared, probed));
             if min_dualize_ratio > 0.0
                 && lp.num_row >= 2_000
                 && lp.num_col > 0
@@ -1027,8 +981,8 @@ fn try_auto_barrier(
                 let d_cap = ctl
                     .deadline
                     .map(|end| end.saturating_duration_since(d_now) / 5)
-                    .map_or(Duration::from_secs(15), |share| {
-                        share.clamp(Duration::from_secs(5), Duration::from_secs(15))
+                    .map_or(Duration::from_secs(10), |share| {
+                        share.clamp(Duration::from_secs(3), Duration::from_secs(10))
                     });
                 let d_ctl = Control {
                     deadline: Some(ctl.deadline.map_or(d_now + d_cap, |d| d.min(d_now + d_cap))),
@@ -1055,14 +1009,14 @@ fn try_auto_barrier(
                     };
                     let d_eff = eff_flops(&d_sum);
                     let p_eff = eff_flops(&cost);
-                    let admit_dual = (d_eff <= p_eff && d_price <= 0.85 * ipm_price)
-                        || (d_eff < 1.0e9 && d_price < 1.15 * ipm_price);
+                    let admit_dual = (d_eff <= p_eff && d_price <= 0.85 * primal_ipm_price)
+                        || (d_eff < 1.0e9 && d_price < 1.15 * primal_ipm_price);
                     println!(
                         "Dualize: primal=({}x{}, flops={:.2}G, price={:.1}s) vs dual=({}x{}, flops={:.2}G, price={:.1}s) -> {}",
                         lp.num_row,
                         lp.num_col,
                         p_eff / 1e9,
-                        ipm_price,
+                        primal_ipm_price,
                         dualized.dual_model.num_row,
                         dualized.dual_model.num_col,
                         d_eff / 1e9,
@@ -1070,61 +1024,152 @@ fn try_auto_barrier(
                         if admit_dual { "ADMITTED" } else { "REJECTED" },
                     );
                     if admit_dual {
-                        drop((prepared, probed));
-                        opts.kkt.formulation = if d_sum.selected_augmented {
-                            KktFormulation::Augmented
-                        } else {
-                            KktFormulation::NormalEquations
-                        };
-                        println!(
-                            "Auto: step_zero=admitted formulation={:?} factor_nnz={} estimated_bytes={} flops_per_factor={:.0}",
-                            opts.kkt.formulation,
-                            d_sum.nnz_factor,
-                            d_sum.estimated_bytes,
-                            d_sum.estimated_flops
-                        );
-                        let probe_time = start.elapsed();
-                        let (mut d_result, mut d_report) = solve_ipm_with_probed(
-                            &dualized.dual_model,
-                            d_prepared,
-                            d_probed,
-                            &opts,
-                            ctl,
-                            scaling,
-                            0,
-                        );
-                        d_report.barrier_time += probe_time;
-                        if d_result.status == LpStatus::Optimal
-                            && let Some(pi_d) = d_report
-                                .basic_solution
-                                .take()
-                                .map(|b| b.row_dual)
-                                .or_else(|| d_report.fallback_row_dual.take())
-                            && let Some((x, y, obj)) = dualized.recover_primal_dual(
-                                &d_result.col_value,
-                                &pi_d,
-                                d_result.objective,
-                            )
-                        {
-                            d_result.col_value = x;
-                            d_result.objective = obj;
-                            d_report.fallback_row_dual = Some(y);
-                            return (d_result, d_report);
-                        }
-                        if d_result.status == LpStatus::TimeLimit || ctl.is_stopped() {
-                            return (d_result, d_report);
-                        }
-                        // Non-optimal dual status (e.g. Infeasible/Unbounded/NumericalError):
-                        // fall back cleanly to primal simplex recovery via NumericalError.
-                        d_result.status = LpStatus::NumericalError;
-                        d_report.basic_solution = None;
-                        d_report.fallback_row_dual = None;
-                        d_report.fallback_reason =
-                            Some(format!("dualized-ipm-status-{:?}", d_result.status));
-                        return (d_result, d_report);
+                        primal_plan = None;
+                        dual_plan = Some((dualized, d_prepared, d_probed, d_sum, d_price));
                     }
                 }
             }
+
+            let (eff_ipm_price, eff_aug) = match &dual_plan {
+                Some((_, _, _, d_sum, d_price)) => (*d_price, d_sum.selected_augmented),
+                None => (primal_ipm_price, cost.selected_augmented),
+            };
+            let remaining_now = ctl
+                .deadline
+                .map(|end| end.saturating_duration_since(Instant::now()));
+            let (ipm_price, simplex_price, trial_budget) = simplex_trial_budget_from_prices(
+                lp.num_row,
+                lp.num_col,
+                lp.a_value.len(),
+                eff_ipm_price,
+                eff_aug,
+                remaining_now,
+            );
+            if trial_budget >= 0.25 && !ctl.is_stopped() {
+                println!(
+                    "Auto: step_zero=simplex_trial ipm_price={ipm_price:.2}s simplex_price={simplex_price:.2}s budget={trial_budget:.2}s"
+                );
+                let trial_start = Instant::now();
+                let trial_deadline = trial_start + Duration::from_secs_f64(trial_budget);
+                let effective_deadline = ctl
+                    .deadline
+                    .map_or(trial_deadline, |end| end.min(trial_deadline));
+                let trial_opts = DualSimplexOptions {
+                    method: SimplexMethod::Dual,
+                    deadline: Some(effective_deadline),
+                    ..*simplex_opts
+                };
+                let trial_ctl = Control {
+                    deadline: Some(effective_deadline),
+                    ..*ctl
+                };
+                let k_core = lp.num_row.min(lp.num_col) as f64;
+                let avg_deg = (lp.a_value.len() as f64) / (lp.num_row.max(lp.num_col).max(1) as f64);
+                let est_pivots = k_core * (0.45 + 0.12 * avg_deg.sqrt()).min(1.8);
+                let trial_stall = StallBailoutOptions {
+                    min_pivots: 1500,
+                    min_secs: 1.5,
+                    relative_objective_tol: 1e-8,
+                    min_refactor_fraction: 0.35,
+                    online_ipm_price_secs: ipm_price,
+                    online_est_pivots: est_pivots,
+                };
+                let (trial_res, trial_dual) = solve_simplex_with_stall_policy(
+                    lp,
+                    &trial_opts,
+                    &trial_ctl,
+                    Some(trial_stall),
+                );
+                if is_terminal(&trial_res) {
+                    println!(
+                        "Auto: step_zero=simplex_trial_solved elapsed={:.2}s online_simplex={:.2}s btran_dens={:.4} iters={}",
+                        trial_start.elapsed().as_secs_f64(),
+                        trial_res.profile.online_calibrated_secs,
+                        trial_res.profile.observed_btran_density,
+                        trial_res.iterations,
+                    );
+                    return (
+                        trial_res,
+                        IpmReport {
+                            barrier_time: start.elapsed(),
+                            fallback_row_dual: trial_dual,
+                            ..Default::default()
+                        },
+                    );
+                }
+                println!(
+                    "Auto: step_zero=simplex_trial_handoff status={:?} elapsed={:.2}s online_simplex={:.2}s btran_dens={:.4} iters={}",
+                    trial_res.status,
+                    trial_start.elapsed().as_secs_f64(),
+                    trial_res.profile.online_calibrated_secs,
+                    trial_res.profile.observed_btran_density,
+                    trial_res.iterations,
+                );
+                if ctl.is_stopped() {
+                    return (
+                        terminal_result(LpStatus::TimeLimit),
+                        IpmReport {
+                            barrier_time: start.elapsed(),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+
+            if let Some((dualized, d_prepared, d_probed, d_sum, _)) = dual_plan {
+                opts.kkt.formulation = if d_sum.selected_augmented {
+                    KktFormulation::Augmented
+                } else {
+                    KktFormulation::NormalEquations
+                };
+                println!(
+                    "Auto: step_zero=admitted formulation={:?} factor_nnz={} estimated_bytes={} flops_per_factor={:.0}",
+                    opts.kkt.formulation,
+                    d_sum.nnz_factor,
+                    d_sum.estimated_bytes,
+                    d_sum.estimated_flops
+                );
+                let probe_time = start.elapsed();
+                let (mut d_result, mut d_report) = solve_ipm_with_probed(
+                    &dualized.dual_model,
+                    d_prepared,
+                    d_probed,
+                    &opts,
+                    ctl,
+                    scaling,
+                    0,
+                );
+                d_report.barrier_time += probe_time;
+                if d_result.status == LpStatus::Optimal
+                    && let Some(pi_d) = d_report
+                        .basic_solution
+                        .take()
+                        .map(|b| b.row_dual)
+                        .or_else(|| d_report.fallback_row_dual.take())
+                    && let Some((x, y, obj)) = dualized.recover_primal_dual(
+                        &d_result.col_value,
+                        &pi_d,
+                        d_result.objective,
+                    )
+                {
+                    d_result.col_value = x;
+                    d_result.objective = obj;
+                    d_report.fallback_row_dual = Some(y);
+                    return (d_result, d_report);
+                }
+                if d_result.status == LpStatus::TimeLimit || ctl.is_stopped() {
+                    return (d_result, d_report);
+                }
+                // Non-optimal dual status (e.g. Infeasible/Unbounded/NumericalError):
+                // fall back cleanly to primal simplex recovery via NumericalError.
+                d_result.status = LpStatus::NumericalError;
+                d_report.basic_solution = None;
+                d_report.fallback_row_dual = None;
+                d_report.fallback_reason =
+                    Some(format!("dualized-ipm-status-{:?}", d_result.status));
+                return (d_result, d_report);
+            }
+            let (prepared, probed) = primal_plan.expect("primal plan retained when dual not admitted");
             opts.kkt.formulation = if cost.selected_augmented {
                 KktFormulation::Augmented
             } else {

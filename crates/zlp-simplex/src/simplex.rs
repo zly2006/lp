@@ -667,6 +667,12 @@ pub struct SimplexProfile {
     pub dual_rhs_secs: f64,
     pub update_secs: f64,
     pub refactor_count: usize,
+    /// Exponentially smoothed BTRAN density observed during Dual Simplex.
+    #[serde(default)]
+    pub observed_btran_density: f64,
+    /// Online-calibrated Simplex wall-time estimate (seconds) from early pivot throughput.
+    #[serde(default)]
+    pub online_calibrated_secs: f64,
 }
 
 impl SimplexProfile {
@@ -706,6 +712,12 @@ pub struct StallBailoutOptions {
     pub relative_objective_tol: f64,
     /// Minimum fraction of window wall time spent in LU rebuilds (0 to 1).
     pub min_refactor_fraction: f64,
+    /// Competing Step-0 IPM price (seconds) for online hyper-sparse Simplex bailout (0 = disabled).
+    #[serde(default)]
+    pub online_ipm_price_secs: f64,
+    /// Estimated total pivots for online throughput calibration (0 = disabled).
+    #[serde(default)]
+    pub online_est_pivots: f64,
 }
 
 impl Default for StallBailoutOptions {
@@ -715,6 +727,8 @@ impl Default for StallBailoutOptions {
             min_secs: 1.0,
             relative_objective_tol: 1e-9,
             min_refactor_fraction: 0.5,
+            online_ipm_price_secs: 0.0,
+            online_est_pivots: 0.0,
         }
     }
 }
@@ -2255,6 +2269,37 @@ fn solve_attempt_inner(
             break;
         }
 
+        // Online hyper-sparse Simplex micro-probe (#5): once past initial LU setup
+        // (>= 250 pivots and >= 0.15s), measure real observed pivot throughput R_obs
+        // and BTRAN density to calibrate total Simplex wall time online, and bail out
+        // early if a non-hypersparse LP is projecting >1.8x slower than Step-0 IPM.
+        if policy.online_est_pivots > 0.0
+            && iterations >= 250
+            && (iterations & 127) == 0
+            && stall_bailout.is_some()
+        {
+            let elapsed = t_all.elapsed().as_secs_f64();
+            if elapsed >= 0.15 {
+                let pivot_secs = (elapsed - prof.setup_secs).max(0.02);
+                let rate = (iterations as f64) / pivot_secs;
+                let est_total = prof.setup_secs + policy.online_est_pivots / rate.max(1e-3);
+                if prof.online_calibrated_secs == 0.0 {
+                    prof.online_calibrated_secs = est_total;
+                    prof.observed_btran_density = history_density_btran;
+                }
+                if policy.online_ipm_price_secs > 0.0
+                    && elapsed >= 0.30
+                    && history_density_btran > 0.03
+                    && est_total > 1.8 * policy.online_ipm_price_secs
+                {
+                    prof.online_calibrated_secs = est_total;
+                    prof.observed_btran_density = history_density_btran;
+                    prof.stall_bailout = true;
+                    break;
+                }
+            }
+        }
+
         // 2. BTRAN for pivot row: B^T rho = e_{row_out}, also saving U^-T e_p for FT update.
         let t1 = sample_time.then(Instant::now);
         rho_vec.set_unit(row_out);
@@ -2817,6 +2862,12 @@ fn solve_attempt_inner(
         start.basis.nonbasic_move = nonbasic_move;
     }
     prof.total_secs = t_all.elapsed().as_secs_f64();
+    prof.observed_btran_density = history_density_btran;
+    if prof.online_calibrated_secs == 0.0 && policy.online_est_pivots > 0.0 && iterations >= 10 {
+        let pivot_secs = (prof.total_secs - prof.setup_secs).max(0.005);
+        let rate = (iterations as f64) / pivot_secs;
+        prof.online_calibrated_secs = prof.setup_secs + policy.online_est_pivots / rate.max(1e-3);
+    }
     (
         SolveResult {
             status,
