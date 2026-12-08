@@ -15,6 +15,7 @@ path = "src/main.rs"
 zlp-io = { path = "../crates/zlp-io" }
 zlp-simplex = { path = "../crates/zlp-simplex" }
 zlp-ipm = { path = "../crates/zlp-ipm" }
+faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg", "rayon"] }
 rayon = "1.12.0"
 pprof = { version = "0.15.0", features = ["flamegraph"], optional = true }
 

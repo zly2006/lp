@@ -1,3 +1,6 @@
+mod calibrate;
+
+use calibrate::HardwareProfile;
 use zlp::ipm::{
     Control, IpmOptions, IpmReport,
     api::{BarrierStatus, KktError, KktFormulation, Tolerances},
@@ -14,10 +17,16 @@ use zlp::simplex::{
 use std::env;
 use std::process;
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
+
+static ACTIVE_HW_PROFILE: OnceLock<HardwareProfile> = OnceLock::new();
+
+fn active_hw_profile() -> &'static HardwareProfile {
+    ACTIVE_HW_PROFILE.get_or_init(HardwareProfile::default_reference)
+}
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -631,18 +640,20 @@ fn estimate_ipm_price_secs(
     cost: &KktProbeSummary,
     threads: usize,
 ) -> f64 {
+    let hw = active_hw_profile();
     let r = rows.max(1) as f64;
     let c = cols.max(1) as f64;
     let nz = nnz.max(1) as f64;
     let fl = cost.estimated_flops.max(1.0);
     let fnnz = (cost.nnz_factor.max(1)) as f64;
     let dmin = (nz / r).min(nz / c);
-    let parallel_scale = (threads.max(1) as f64).powf(0.45);
-    let aug_mult = if cost.selected_augmented { 4.5 } else { 1.0 };
-    let chol_iter =
-        aug_mult * ((fl.powf(0.7) * fnnz.powf(0.3)) / (3.0e8 * parallel_scale) + fnnz / 2.5e7);
-    let asm_iter = (nz * (1.0 + dmin / 4.0)) / 3.0e7;
-    let crossover = (r + c + nz) / 2.5e5;
+    let parallel_scale = (threads.max(1) as f64).powf(hw.parallel_gamma);
+    let aug_mult = if cost.selected_augmented { hw.omega_aug } else { 1.0 };
+    let chol_iter = aug_mult
+        * ((fl.powf(0.7) * fnnz.powf(0.3)) / (hw.kappa_chol * parallel_scale)
+            + fnnz / hw.kappa_mem);
+    let asm_iter = (nz * (1.0 + dmin / 4.0)) / hw.kappa_asm;
+    let crossover = (r + c + nz) / hw.kappa_xo;
     35.0 * (chol_iter + asm_iter) + crossover
 }
 
@@ -652,10 +663,11 @@ fn estimate_ipm_price_secs(
 /// scan cost so medium-to-large sparse LP relaxations receive a bounded trial
 /// while million-nonzero IPM models avoid wasted trial budget.
 fn estimate_simplex_price_secs(rows: usize, cols: usize, nnz: usize) -> f64 {
+    let hw = active_hw_profile();
     let k = rows.min(cols) as f64;
     let m = rows.max(cols).max(1) as f64;
     let nz = nnz as f64;
-    0.7e-5 * k.powf(1.2) * (1.0 + nz / m).sqrt() + 4.0e-6 * nz
+    hw.simplex_beta1 * k.powf(1.2) * (1.0 + nz / m).sqrt() + hw.simplex_beta2 * nz
 }
 
 /// Continuous Dual Simplex trial budget (seconds): invest at most 30% of the
@@ -1159,13 +1171,70 @@ fn solve_model_with_method_and_threads(
     (res, Some(pre.stats), pre_secs, post_secs)
 }
 
+fn print_usage() {
+    println!(
+        concat!(
+            "Usage:\n",
+            "  zlp <mps-file> [--method auto|dual|primal|ipm|concurrent] [--threads N]\n",
+            "                 [--nopresolve] [--noscale] [--maxiter|--max-iter N]\n",
+            "                 [--time-limit|--tl <secs>] [--hw-profile <path>]\n",
+            "  zlp --calibrate [--save] [--save-hw-profile <path>]\n",
+            "\n",
+            "Hardware calibration:\n",
+            "  --calibrate                 Run built-in ~1.5s hardware micro-benchmarks\n",
+            "  --save                      Save calibrated profile to ~/.config/zlp/hw_profile.json\n",
+            "  --save-hw-profile <path>    Save calibrated profile to a custom JSON path\n",
+            "  --hw-profile <path>         Load hardware profile (or set ZLP_HW_PROFILE)\n"
+        )
+    );
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!(
-            "Usage: zlp <mps-file> [--method dual|primal|auto|ipm|concurrent] [--threads N] [--nopresolve] [--noscale] [--maxiter|--max-iter N] [--time-limit|--tl <secs>]"
-        );
+        print_usage();
         process::exit(1);
+    }
+    if matches!(args[1].as_str(), "--help" | "-h") {
+        print_usage();
+        return;
+    }
+    if args[1] == "--calibrate" {
+        let mut save_path: Option<std::path::PathBuf> = None;
+        let mut j = 2;
+        while j < args.len() {
+            match args[j].as_str() {
+                "--save" => {
+                    save_path = HardwareProfile::default_path();
+                    if save_path.is_none() {
+                        eprintln!("Cannot determine default path ($HOME is unset); pass --save-hw-profile <path>");
+                        process::exit(1);
+                    }
+                }
+                "--save-hw-profile" => {
+                    let Some(p) = args.get(j + 1) else {
+                        eprintln!("--save-hw-profile requires a file path");
+                        process::exit(1);
+                    };
+                    save_path = Some(std::path::PathBuf::from(p));
+                    j += 1;
+                }
+                other => {
+                    eprintln!("Unknown calibration option '{other}'");
+                    process::exit(1);
+                }
+            }
+            j += 1;
+        }
+        let (profile, elapsed) = calibrate::run_calibration();
+        if let Some(ref p) = save_path {
+            if let Err(err) = profile.save_to_file(p) {
+                eprintln!("{err}");
+                process::exit(1);
+            }
+        }
+        profile.print_report(elapsed, save_path.as_deref());
+        return;
     }
     let path = &args[1];
     let mut opts = DualSimplexOptions {
@@ -1177,6 +1246,7 @@ fn main() {
     let mut enable_presolve = true;
     let mut time_limit = None;
     let mut max_iter = None;
+    let mut hw_profile_path: Option<String> = None;
     let mut flamegraph_path: Option<String> = None;
     let mut flamegraph_hz: i32 = 199;
     let mut i = 2;
@@ -1184,6 +1254,14 @@ fn main() {
         match args[i].as_str() {
             "--nopresolve" => enable_presolve = false,
             "--noscale" => opts.enable_scaling = false,
+            "--hw-profile" => {
+                let Some(p) = args.get(i + 1) else {
+                    eprintln!("--hw-profile requires a file path");
+                    process::exit(1);
+                };
+                hw_profile_path = Some(p.clone());
+                i += 1;
+            }
             "--threads" => {
                 threads = parse_threads(args.get(i + 1).map(String::as_str)).unwrap_or_else(
                     |message| {
@@ -1248,6 +1326,12 @@ fn main() {
         }
         i += 1;
     }
+    let (hw_profile, _hw_source) =
+        HardwareProfile::resolve(hw_profile_path.as_deref()).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            process::exit(1);
+        });
+    let _ = ACTIVE_HW_PROFILE.set(hw_profile);
     opts.max_iter = iteration_limit(max_iter, time_limit);
     let t_read = Instant::now();
     let (orig, obj_sign) = LpModel::from_mps_file_with_sense(path).unwrap_or_else(|e| {

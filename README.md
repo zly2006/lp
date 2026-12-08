@@ -47,6 +47,12 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release --bin zlp
 ./target/release/zlp path/to/model.mps --method dual --time-limit 120
 ./target/release/zlp path/to/model.mps --method ipm --threads 4 --time-limit 3600
 
+# Calibrate host hardware (~1.5s micro-benchmark) and save profile to ~/.config/zlp/hw_profile.json
+./target/release/zlp --calibrate --save
+
+# Or load a specific hardware profile explicitly (otherwise auto-loaded from ~/.config/zlp/hw_profile.json)
+./target/release/zlp path/to/model.mps --hw-profile path/to/hw_profile.json
+
 # View all options
 ./target/release/zlp --help
 ```
