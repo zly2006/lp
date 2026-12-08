@@ -370,12 +370,11 @@ fn solve_auto_parallel(
                             ..Default::default()
                         };
                         let (res, report) = run_in_thread_pool(n_threads, || {
-                            solve_ipm_with_simplex_budget(
+                            solve_parallel_ipm_maybe_dualize(
                                 lp,
                                 &ipm_opts,
                                 &wctl,
                                 opts.enable_scaling,
-                                0,
                             )
                         });
                         eprintln!(
@@ -712,6 +711,151 @@ fn simplex_trial_budget_secs(
 
 /// Probe both formulations under the barrier grant. The driver can then build
 /// only the selected one. Both passes share the caller's absolute deadline.
+fn solve_parallel_ipm_maybe_dualize(
+    lp: &LpModel,
+    ipm_opts: &IpmOptions,
+    ctl: &Control<'_>,
+    scaling: bool,
+) -> (SolveResult, IpmReport) {
+    let min_dualize_ratio = env::var("ZLP_DUALIZE_RATIO")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(2.0);
+    if min_dualize_ratio > 0.0
+        && lp.num_row >= 2_000
+        && lp.num_col > 0
+        && (lp.num_row as f64) >= min_dualize_ratio * (lp.num_col as f64)
+        && !ctl.is_stopped()
+    {
+        let start = Instant::now();
+        let cap = ctl
+            .deadline
+            .map(|end| end.saturating_duration_since(start) / 5)
+            .map_or(Duration::from_secs(15), |share| {
+                share.clamp(Duration::from_secs(5), Duration::from_secs(15))
+            });
+        let probe_ctl = Control {
+            deadline: Some(ctl.deadline.map_or(start + cap, |d| d.min(start + cap))),
+            ..*ctl
+        };
+        if let Ok((prepared, probed)) =
+            PreparedForm::prepare(lp, scaling, &probe_ctl).and_then(|prep| {
+                probe_kkt_plan(prep.form(), &ipm_opts.kkt, &probe_ctl).map(|p| (prep, p))
+            })
+        {
+            let cost = probed.summary;
+            let ipm_price = estimate_ipm_price_secs(
+                lp.num_row,
+                lp.num_col,
+                lp.a_value.len(),
+                &cost,
+                ctl.threads,
+            );
+            let eff_flops = |s: &KktProbeSummary| -> f64 {
+                let k = s.dense_cols as f64;
+                s.estimated_flops + 4.0 * k * (s.nnz_factor as f64) + k * k * k / 3.0
+            };
+            if !ctl.is_stopped()
+                && let Some(dualized) = zlp::dualize::DualizedLp::build(lp)
+            {
+                let d_now = Instant::now();
+                let d_ctl = Control {
+                    deadline: Some(ctl.deadline.map_or(d_now + cap, |d| d.min(d_now + cap))),
+                    ..*ctl
+                };
+                if let Ok((d_prepared, d_probed)) =
+                    PreparedForm::prepare(&dualized.dual_model, scaling, &d_ctl).and_then(|prep| {
+                        probe_kkt_plan(prep.form(), &ipm_opts.kkt, &d_ctl).map(|p| (prep, p))
+                    })
+                {
+                    let d_sum = d_probed.summary;
+                    let d_price = estimate_ipm_price_secs(
+                        dualized.dual_model.num_row,
+                        dualized.dual_model.num_col,
+                        dualized.dual_model.a_value.len(),
+                        &d_sum,
+                        ctl.threads,
+                    );
+                    let d_eff = eff_flops(&d_sum);
+                    let p_eff = eff_flops(&cost);
+                    let admit_dual = (d_eff <= p_eff && d_price <= ipm_price)
+                        || (d_eff < 1.0e9 && d_price < 1.15 * ipm_price);
+                    println!(
+                        "Dualize(parallel): primal=({}x{}, flops={:.2}G, price={:.1}s) vs dual=({}x{}, flops={:.2}G, price={:.1}s) -> {}",
+                        lp.num_row,
+                        lp.num_col,
+                        p_eff / 1e9,
+                        ipm_price,
+                        dualized.dual_model.num_row,
+                        dualized.dual_model.num_col,
+                        d_eff / 1e9,
+                        d_price,
+                        if admit_dual { "ADMITTED" } else { "REJECTED" },
+                    );
+                    if admit_dual {
+                        drop((prepared, probed));
+                        let mut d_opts = ipm_opts.clone();
+                        d_opts.kkt.formulation = if d_sum.selected_augmented {
+                            KktFormulation::Augmented
+                        } else {
+                            KktFormulation::NormalEquations
+                        };
+                        let probe_time = start.elapsed();
+                        let (mut d_result, mut d_report) = solve_ipm_with_probed(
+                            &dualized.dual_model,
+                            d_prepared,
+                            d_probed,
+                            &d_opts,
+                            ctl,
+                            scaling,
+                            0,
+                        );
+                        d_report.barrier_time += probe_time;
+                        if d_result.status == LpStatus::Optimal
+                            && let Some(pi_d) = d_report
+                                .basic_solution
+                                .take()
+                                .map(|b| b.row_dual)
+                                .or_else(|| d_report.fallback_row_dual.take())
+                            && let Some((x, y, obj)) = dualized.recover_primal_dual(
+                                &d_result.col_value,
+                                &pi_d,
+                                d_result.objective,
+                            )
+                        {
+                            d_result.col_value = x;
+                            d_result.objective = obj;
+                            d_report.fallback_row_dual = Some(y);
+                            return (d_result, d_report);
+                        }
+                        if d_result.status == LpStatus::TimeLimit || ctl.is_stopped() {
+                            return (d_result, d_report);
+                        }
+                        d_result.status = LpStatus::NumericalError;
+                        d_report.basic_solution = None;
+                        d_report.fallback_row_dual = None;
+                        d_report.fallback_reason =
+                            Some(format!("dualized-parallel-ipm-status-{:?}", d_result.status));
+                        return (d_result, d_report);
+                    }
+                }
+            }
+            let mut p_opts = ipm_opts.clone();
+            p_opts.kkt.formulation = if cost.selected_augmented {
+                KktFormulation::Augmented
+            } else {
+                KktFormulation::NormalEquations
+            };
+            let probe_time = start.elapsed();
+            let (res, mut report) =
+                solve_ipm_with_probed(lp, prepared, probed, &p_opts, ctl, scaling, 0);
+            report.barrier_time += probe_time;
+            return (res, report);
+        }
+    }
+    solve_ipm_with_simplex_budget(lp, ipm_opts, ctl, scaling, 0)
+}
+
 fn try_auto_barrier(
     lp: &LpModel,
     simplex_opts: &DualSimplexOptions,
