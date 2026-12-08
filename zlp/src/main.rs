@@ -738,11 +738,10 @@ fn solve_parallel_ipm_maybe_dualize(
             deadline: Some(ctl.deadline.map_or(start + cap, |d| d.min(start + cap))),
             ..*ctl
         };
-        if let Ok((prepared, probed)) =
-            PreparedForm::prepare(lp, scaling, &probe_ctl).and_then(|prep| {
-                probe_kkt_plan(prep.form(), &ipm_opts.kkt, &probe_ctl).map(|p| (prep, p))
-            })
-        {
+        let primal_probe = PreparedForm::prepare(lp, scaling, &probe_ctl).and_then(|prep| {
+            probe_kkt_plan(prep.form(), &ipm_opts.kkt, &probe_ctl).map(|p| (prep, p))
+        });
+        if let Ok((prepared, probed)) = primal_probe {
             let cost = probed.summary;
             let ipm_price = estimate_ipm_price_secs(
                 lp.num_row,
@@ -851,6 +850,72 @@ fn solve_parallel_ipm_maybe_dualize(
                 solve_ipm_with_probed(lp, prepared, probed, &p_opts, ctl, scaling, 0);
             report.barrier_time += probe_time;
             return (res, report);
+        } else if !ctl.is_stopped()
+            && let Some(dualized) = zlp::dualize::DualizedLp::build(lp)
+        {
+            // Primal symbolic analysis alone exceeded the probe cap on a tall LP;
+            // if the smaller dualized model analyzes cleanly within cap, solve it.
+            let d_now = Instant::now();
+            let d_ctl = Control {
+                deadline: Some(ctl.deadline.map_or(d_now + cap, |d| d.min(d_now + cap))),
+                ..*ctl
+            };
+            if let Ok((d_prepared, d_probed)) =
+                PreparedForm::prepare(&dualized.dual_model, scaling, &d_ctl).and_then(|prep| {
+                    probe_kkt_plan(prep.form(), &ipm_opts.kkt, &d_ctl).map(|p| (prep, p))
+                })
+            {
+                let d_sum = d_probed.summary;
+                let mut d_opts = ipm_opts.clone();
+                d_opts.kkt.formulation = if d_sum.selected_augmented {
+                    KktFormulation::Augmented
+                } else {
+                    KktFormulation::NormalEquations
+                };
+                println!(
+                    "Dualize(parallel): primal_probe_timeout -> dual=({}x{}, flops={:.2}G) -> ADMITTED",
+                    dualized.dual_model.num_row,
+                    dualized.dual_model.num_col,
+                    d_sum.estimated_flops / 1e9,
+                );
+                let probe_time = start.elapsed();
+                let (mut d_result, mut d_report) = solve_ipm_with_probed(
+                    &dualized.dual_model,
+                    d_prepared,
+                    d_probed,
+                    &d_opts,
+                    ctl,
+                    scaling,
+                    0,
+                );
+                d_report.barrier_time += probe_time;
+                if d_result.status == LpStatus::Optimal
+                    && let Some(pi_d) = d_report
+                        .basic_solution
+                        .take()
+                        .map(|b| b.row_dual)
+                        .or_else(|| d_report.fallback_row_dual.take())
+                    && let Some((x, y, obj)) = dualized.recover_primal_dual(
+                        &d_result.col_value,
+                        &pi_d,
+                        d_result.objective,
+                    )
+                {
+                    d_result.col_value = x;
+                    d_result.objective = obj;
+                    d_report.fallback_row_dual = Some(y);
+                    return (d_result, d_report);
+                }
+                if d_result.status == LpStatus::TimeLimit || ctl.is_stopped() {
+                    return (d_result, d_report);
+                }
+                d_result.status = LpStatus::NumericalError;
+                d_report.basic_solution = None;
+                d_report.fallback_row_dual = None;
+                d_report.fallback_reason =
+                    Some(format!("dualized-parallel-ipm-status-{:?}", d_result.status));
+                return (d_result, d_report);
+            }
         }
     }
     solve_ipm_with_simplex_budget(lp, ipm_opts, ctl, scaling, 0)
