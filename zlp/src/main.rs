@@ -593,11 +593,12 @@ fn solve_ipm(
     ctl: &Control<'_>,
     auto: bool,
 ) -> (SolveResult, IpmReport) {
-    let ipm_opts = IpmOptions {
+    let mut ipm_opts = IpmOptions {
         max_iter: opts.max_iter.min(200),
         tol: tolerances(opts),
         ..Default::default()
     };
+    ipm_opts.kkt.augmented_cost_multiplier = active_hw_profile().omega_aug.clamp(1.0, 2.0);
     let (res, report) = if auto {
         try_auto_barrier(lp, opts, ipm_opts, ctl, opts.enable_scaling)
     } else {

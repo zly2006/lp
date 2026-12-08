@@ -270,6 +270,10 @@ pub struct KktOptions {
     pub enable_woodbury: bool,
     pub max_refinement_steps: usize,
     pub refinement_tol: f64,
+    /// Measured wall-time cost multiplier of indefinite Augmented LDL^T
+    /// relative to SPD Normal Equations LL^T (defaults to 1.0; CLI passes
+    /// host-calibrated `omega_aug` from `zlp --calibrate`).
+    pub augmented_cost_multiplier: f64,
 }
 
 impl Default for KktOptions {
@@ -279,6 +283,7 @@ impl Default for KktOptions {
             enable_woodbury: true,
             max_refinement_steps: 3,
             refinement_tol: 1e-12,
+            augmented_cost_multiplier: 1.0,
         }
     }
 }

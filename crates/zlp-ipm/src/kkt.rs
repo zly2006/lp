@@ -2809,7 +2809,17 @@ fn select_plan(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<KktPl
             return Ok(KktPlan::Normal(layout, ne));
         }
     };
-    let aug_work = aug.0.augmented_work();
+    // Weight indefinite Augmented LDL^T work by the configured hardware
+    // indefinite/SPD kernel cost multiplier (default 1.0; CLI supplies
+    // host-calibrated `omega_aug` from `zlp --calibrate`).
+    let aug_mult = if opt.augmented_cost_multiplier.is_finite()
+        && opt.augmented_cost_multiplier > 0.0
+    {
+        opt.augmented_cost_multiplier
+    } else {
+        1.0
+    };
+    let aug_work = aug.0.augmented_work() * aug_mult;
     if layout.lower_bound(f.num_rows()) > aug_work {
         return Ok(KktPlan::Augmented(aug));
     }

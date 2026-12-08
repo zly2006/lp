@@ -1422,15 +1422,17 @@ impl Crossover {
             let pivot_tol = PUSH_PIVOT_LEVELS[pivot_level];
             let count = pending.len();
             let mut deferred = Vec::new();
-            for (p, j) in pending {
-                check_control(ctl)?;
-                if push_ctl.is_stopped() {
-                    if std::env::var_os("ZLP_CROSSOVER_PROFILE").is_some() {
-                        eprintln!(
-                            "crossover dual_push: budget exhausted; handing off to warm simplex"
-                        );
+            for (step_idx, (p, j)) in pending.into_iter().enumerate() {
+                if (step_idx & 63) == 0 {
+                    check_control(ctl)?;
+                    if push_ctl.is_stopped() {
+                        if std::env::var_os("ZLP_CROSSOVER_PROFILE").is_some() {
+                            eprintln!(
+                                "crossover dual_push: budget exhausted; handing off to warm simplex"
+                            );
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
                 }
                 if self.base[p] != j || self.z[j] == 0.0 {
                     continue;
