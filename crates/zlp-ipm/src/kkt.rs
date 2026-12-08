@@ -1632,6 +1632,8 @@ pub struct NormalEquationsKkt<'a> {
     pattern: AssemblyPattern,
     dest: CompactDest,
     lanes: Vec<AssemblyLane>,
+    col_major_cols: Vec<u32>,
+    col_major_gram: Vec<f64>,
     diagonal_base: Vec<f64>,
     diag: Vec<f64>,
     reg: Reg,
@@ -1928,10 +1930,27 @@ impl<'a> NormalEquationsKkt<'a> {
         let NormalLayout {
             dense,
             border_req,
+            assembly_and_border,
             threads,
             ..
         } = layout;
         let m = f.num_rows();
+        let (col_major_cols, col_major_gram) = if m > 0
+            && m <= 4_096
+            && assembly_and_border >= 10_000_000.0
+            && m * m * 8 <= ctl.max_bytes / 16
+        {
+            let mut excluded = dense.iter().copied().peekable();
+            let mut cols = Vec::with_capacity(f.structural.cols.saturating_sub(dense.len()));
+            for j in 0..f.structural.cols {
+                if excluded.next_if_eq(&j).is_none() && f.structural.start[j] < f.structural.start[j + 1] {
+                    cols.push(j as u32);
+                }
+            }
+            (cols, vec![0.0_f64; m * m])
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let k = dense.len();
         let mut inverse = vec![0; if k == 0 { 0 } else { m }];
         if k != 0 {
@@ -1971,6 +1990,8 @@ impl<'a> NormalEquationsKkt<'a> {
             pattern,
             dest,
             lanes,
+            col_major_cols,
+            col_major_gram,
             diagonal_base: vec![0.0; m],
             diag: vec![0.0; f.num_vars()],
             reg: Reg::default(),
@@ -1999,7 +2020,46 @@ impl<'a> NormalEquationsKkt<'a> {
         let pattern = &self.pattern;
         let rows = &self.rows;
         let dest = &self.dest;
-        if let [lane] = self.lanes.as_mut_slice() {
+        if !self.col_major_gram.is_empty() && ctl.threads <= 1 {
+            let m = pattern.dim;
+            let gram = &mut self.col_major_gram;
+            gram.fill(0.0);
+            for (step, &j_u32) in self.col_major_cols.iter().enumerate() {
+                if (step & 255) == 0 {
+                    check_stop(ctl)?;
+                }
+                let j = j_u32 as usize;
+                let dj = d[j];
+                let beg = a.start[j];
+                let end = a.start[j + 1];
+                let rows_j = &a.row[beg..end];
+                let vals_j = &a.value[beg..end];
+                let len = rows_j.len();
+                for p in 0..len {
+                    let rp = rows_j[p] as usize;
+                    let scale = vals_j[p] * dj;
+                    let dst = &mut gram[rp * m..rp * m + m];
+                    let mut q = p;
+                    while q + 4 <= len {
+                        dst[rows_j[q] as usize] += scale * vals_j[q];
+                        dst[rows_j[q + 1] as usize] += scale * vals_j[q + 1];
+                        dst[rows_j[q + 2] as usize] += scale * vals_j[q + 2];
+                        dst[rows_j[q + 3] as usize] += scale * vals_j[q + 3];
+                        q += 4;
+                    }
+                    while q < len {
+                        dst[rows_j[q] as usize] += scale * vals_j[q];
+                        q += 1;
+                    }
+                }
+            }
+            for i in 0..m {
+                let row_slice = &gram[i * m..i * m + m];
+                for p in pattern.ptr[i]..pattern.ptr[i + 1] {
+                    values[dest.get(p)] = row_slice[pattern.row[p] as usize];
+                }
+            }
+        } else if let [lane] = self.lanes.as_mut_slice() {
             rows.assemble_columns(
                 a,
                 d,
