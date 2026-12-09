@@ -7,7 +7,7 @@
 ## Key Features
 
 - **Hardware-Calibrated Step-0 Strict Roofline Routing & Bounded Dual Simplex Trial**:
-  - Built-in CPU-Z-style host micro-benchmark (`zlp --calibrate --save`, `< 1.5s`) measures dense Cholesky GFLOP/s, streaming memory bandwidth, sparse SpMV throughput, and Dual Simplex pivot rate, calibrating the Step-0 symbolic KKT Roofline model to any x86\_64 or ARM64 host.
+  - Built-in CPU-Z-style host micro-benchmark (`zlp --calibrate --save`, `< 1.5s`) measures dual-scale dense Cholesky (`64×64` & `512×512`) GFLOP/s, `1536×1536` multi-thread scaling $\gamma$, streaming DRAM bandwidth, `64 MiB` dependent random-gather latency, sparse SpMV throughput, and Dual Simplex pivot rate, calibrating the Step-0 Roofline v2 model (with supernode saturation, front-width-aware scaling, pre-trial dualization pricing, and online hyper-sparse Simplex micro-probing) to any x86\_64 or ARM64 host.
   - Allocates a bounded Dual Simplex trial budget with **Asymmetric Bailout** to IPM+Crossover, plus Step-0 KKT-gated **exact LP dualization** for tall models ($m \ge 2n$) across both single-thread and multi-thread concurrent portfolio paths.
 - **Pure-LP Presolve & Lossless Symmetry Folding**:
   - Deterministic LLVM-style `PassManager` (`crates/zlp-pass`) with cooldown gating and per-pass telemetry.
@@ -78,9 +78,9 @@ Evaluated on homogeneous x86\_64 nodes with strict single-node isolation against
     <tr>
       <td rowspan="4"><a href="https://plato.asu.edu/ftp/lpopt.html"><strong>Mittelmann LP49</strong></a><br/>(<em>N</em> = 49, 3600 s)</td>
       <td><strong><code>zlp</code> (ours, 1T)</strong></td>
-      <td align="right"><strong>32 / 49 (0 Bad)</strong></td>
-      <td align="right"><strong>400.18 s</strong></td>
-      <td align="right"><strong>352.39 s</strong></td>
+      <td align="right"><strong>33 / 49 (0 Bad)</strong></td>
+      <td align="right"><strong>361.31 s</strong></td>
+      <td align="right"><strong>318.20 s</strong></td>
       <td align="right"><strong>1.00×</strong></td>
     </tr>
     <tr>
@@ -88,21 +88,21 @@ Evaluated on homogeneous x86\_64 nodes with strict single-node isolation against
       <td align="right">33 / 49 (1 Bad)</td>
       <td align="right">672.81 s</td>
       <td align="right">646.56 s</td>
-      <td align="right">1.68×</td>
+      <td align="right">1.86×</td>
     </tr>
     <tr>
       <td><code>HiGHS (ae2dc9e) choose</code></td>
       <td align="right">28 / 49</td>
       <td align="right">1320.55 s</td>
       <td align="right">1305.17 s</td>
-      <td align="right">3.30×</td>
+      <td align="right">3.65×</td>
     </tr>
     <tr>
       <td><code>CPLEX 20.1 (1T)</code></td>
       <td align="right">30 / 49</td>
       <td align="right">505.82 s</td>
       <td align="right">452.13 s</td>
-      <td align="right">1.26×</td>
+      <td align="right">1.40×</td>
     </tr>
     <tr>
       <td rowspan="5"><a href="https://miplib.zib.de/tag_benchmark.html"><strong>MIPLIB 2017 Benchmark-240 LP Relaxation</strong></a><br/>(<em>N</em> = 240, 120 s)</td>
@@ -143,10 +143,10 @@ Evaluated on homogeneous x86\_64 nodes with strict single-node isolation against
     <tr>
       <td rowspan="4"><a href="https://miplib.zib.de/tag_collection.html"><strong>Large-Scale LP Collection</strong></a><sup>*</sup><br/>(<em>N</em> = 1,197, 120 s)</td>
       <td><strong><code>zlp</code> (ours, 1T)</strong></td>
-      <td align="right"><strong>1,102 / 1,197 (0 Bad)</strong></td>
-      <td align="right"><strong>6.01 s</strong></td>
-      <td align="right"><strong>2.63 s</strong></td>
-      <td align="right"><strong>1.38×</strong></td>
+      <td align="right"><strong>1,103 / 1,197 (0 Bad)</strong></td>
+      <td align="right"><strong>5.96 s</strong></td>
+      <td align="right"><strong>2.61 s</strong></td>
+      <td align="right"><strong>1.37×</strong></td>
     </tr>
     <tr>
       <td><code>HiGHS (ae2dc9e) ipm</code></td>
