@@ -389,6 +389,47 @@ pub(super) fn multiplier_bound_with_residuals(
     bound.is_finite().then_some(bound)
 }
 
+/// Certify a lower bound over an arbitrary column box without implied bounds,
+/// recording exact outward reduced-cost intervals `(lo, hi)` for EVERY column
+/// (including columns fixed at 0). Used by global dual-proof conflict learning.
+pub(super) fn multiplier_bound_with_all_residuals(
+    matrix: CertMatrix<'_>,
+    cost: &[f64],
+    offset: f64,
+    bounds: Bounds<'_>,
+    multipliers: &[f64],
+    rc_intervals: &mut Vec<(f64, f64)>,
+) -> Option<f64> {
+    let num_col = matrix.num_col();
+    rc_intervals.clear();
+    rc_intervals.reserve(num_col);
+    let mut bound = offset;
+    for col in 0..num_col {
+        let lb = bounds.col_lower[col];
+        let ub = bounds.col_upper[col];
+        let c = cost.get(col).copied().unwrap_or(0.0);
+        let (rows, vals) = matrix.col_slices(col);
+        let (lo, hi) = {
+            let (lo, hi) = residual_interval_fast(rows, vals, multipliers, c);
+            if contribution(lo, hi, lb, ub).is_some() {
+                (lo, hi)
+            } else {
+                residual_interval_exact(rows, vals, multipliers, (c, c))
+            }
+        };
+        let contrib = contribution(lo, hi, lb, ub)?;
+        rc_intervals.push((lo, hi));
+        bound = add_down(bound, contrib);
+    }
+    for (row, &y) in multipliers.iter().enumerate() {
+        if y != 0.0 {
+            let (lb, ub) = bounds.get(num_col + row);
+            bound = add_down(bound, contribution(-y, -y, lb, ub)?);
+        }
+    }
+    bound.is_finite().then_some(bound)
+}
+
 #[inline]
 fn residual_interval_fast(rows: &[u32], vals: &[f64], pi: &[f64], c: f64) -> (f64, f64) {
     let mut sum = c;

@@ -7,8 +7,8 @@ pub(crate) use certificate::certifies_infeasibility;
 pub use certificate::certifies_primal_ray;
 
 use self::certificate::{
-    Bounds, CertMatrix, CertificateBounds, multiplier_bound, multiplier_bound_with_residuals,
-    repair_unbounded_residuals,
+    Bounds, CertMatrix, CertificateBounds, multiplier_bound, multiplier_bound_with_all_residuals,
+    multiplier_bound_with_residuals, repair_unbounded_residuals,
 };
 use crate::dual_rhs::DualRhs;
 use crate::dual_row::{DualRow, INF, NONBASIC_MOVE_FREE};
@@ -3005,6 +3005,46 @@ impl IncrementalDualSimplex {
             self.obj_offset,
             self.original_bounds(),
             self.implied_bounds.as_ref(),
+            &self.cert_pi,
+            out,
+        );
+        if bound.is_none() {
+            out.clear();
+        }
+        bound
+    }
+
+    /// Certify a lower bound over an arbitrary column box `[col_lb, col_ub]`
+    /// using the latest dual witness `cert_pi`, and write exact outward
+    /// reduced-cost intervals `(rc_lo, rc_hi)` for all `num_col` structural
+    /// columns into `out` (never skipping columns fixed at 0 and never using
+    /// node-implied bounds).
+    pub fn certified_dual_proof_over_box(
+        &self,
+        col_lb: &[f64],
+        col_ub: &[f64],
+        out: &mut Vec<(f64, f64)>,
+    ) -> Option<f64> {
+        if self.matrix_dirty
+            || self.constant_cost
+            || self.cert_pi.len() != self.num_row
+            || col_lb.len() != self.num_col
+            || col_ub.len() != self.num_col
+        {
+            out.clear();
+            return None;
+        }
+        let bounds = Bounds {
+            col_lower: col_lb,
+            col_upper: col_ub,
+            row_lower: &self.unscaled_row_lb,
+            row_upper: &self.unscaled_row_ub,
+        };
+        let bound = multiplier_bound_with_all_residuals(
+            self.cert_matrix(),
+            &self.unscaled_col_cost,
+            self.obj_offset,
+            bounds,
             &self.cert_pi,
             out,
         );
