@@ -101,6 +101,12 @@ pub struct DualRhs {
     rng_state: u64,
 }
 
+#[inline(always)]
+fn row_infeas(value: f64, lower: f64, upper: f64, eps: f64) -> f64 {
+    let viol = (lower - value).max(value - upper);
+    if viol > eps { viol * viol } else { 0.0 }
+}
+
 /// Scan in row order. Block pricing keeps the first maximum, while dense
 /// circular pricing keeps the last. A clean quartet needs no weight loads.
 #[inline]
@@ -113,7 +119,7 @@ fn scan_merits<const KEEP_LAST: bool>(
 ) {
     let mut scan = |offset: usize, values: &[f64], weights: &[f64]| {
         for (i, (&inf, &weight)) in values.iter().zip(weights).enumerate() {
-            if inf > eps2 {
+            if inf > eps2 && inf >= best.0 * (weight * (1.0 - 1e-14)) {
                 let merit = inf / weight;
                 if merit > best.0 || (KEEP_LAST && merit == best.0) {
                     *best = (merit, Some(start + offset + i));
@@ -219,19 +225,16 @@ impl DualRhs {
         work_ub: &[f64],
     ) {
         let eps = self.primal_tol;
-        for r in 0..self.num_row {
-            let v = basic_primal[r];
-            let col = base_index[r];
-            let lb = work_lb[col];
-            let ub = work_ub[col];
-            let diff = if v < lb - eps {
-                lb - v
-            } else if v > ub + eps {
-                v - ub
-            } else {
-                0.0
-            };
-            self.work_infeas[r] = diff * diff;
+        let n = self.num_row;
+        let n_vars = work_lb.len().min(work_ub.len());
+        let work_lb = &work_lb[..n_vars];
+        let work_ub = &work_ub[..n_vars];
+        for ((dst, &v), &col) in self.work_infeas[..n]
+            .iter_mut()
+            .zip(&basic_primal[..n])
+            .zip(&base_index[..n])
+        {
+            *dst = row_infeas(v, work_lb[col], work_ub[col], eps);
         }
     }
 
@@ -266,67 +269,92 @@ impl DualRhs {
         work_lb: &[f64],
         work_ub: &[f64],
     ) {
+        let rows = &changed.index[..changed.count];
+        if rows.is_empty() {
+            return;
+        }
+        let n = self.num_row;
         let eps = self.primal_tol;
         let eps2 = eps * eps;
-        let rows = &changed.index[..changed.count];
-        let mut refresh = |r: usize| {
-            let value = basic_primal[r];
-            let col = base_index[r];
-            let lower = work_lb[col];
-            let upper = work_ub[col];
-            let diff = if value < lower - eps {
-                lower - value
-            } else if value > upper + eps {
-                value - upper
-            } else {
-                0.0
-            };
-            let inf = diff * diff;
-            self.work_infeas[r] = inf;
-            inf
-        };
+        let basic_primal = &basic_primal[..n];
+        let base_index = &base_index[..n];
+        let work_infeas = &mut self.work_infeas[..n];
+        let n_vars = work_lb.len().min(work_ub.len());
+        let work_lb = &work_lb[..n_vars];
+        let work_ub = &work_ub[..n_vars];
+
         if self.use_blocks {
-            for &r in rows {
-                let inf = refresh(r);
-                let b = r >> BLOCK_SHIFT;
-                if self.block_dirty[b] != 0 {
-                    continue;
-                }
+            let num_blocks = n.div_ceil(BLOCK_SIZE);
+            let block_dirty = &mut self.block_dirty[..num_blocks];
+            let block_best = &mut self.block_best[..num_blocks];
+            if rows.len() <= 16 {
                 // With a tiny FTRAN, update the cached winner directly. Only
                 // a declining winner needs a rescan to find its successor.
-                if rows.len() <= 16 {
-                    let merit = if inf > eps2 {
-                        inf / self.work_weight[r]
-                    } else {
-                        0.0
-                    };
-                    let best = self.block_max[b];
-                    let winner = self.block_best[b];
-                    if merit > best || (merit == best && merit > 0.0 && (r as u32) <= winner) {
-                        self.block_max[b] = merit;
-                        self.block_best[b] = r as u32;
+                let work_weight = &self.work_weight[..n];
+                let block_max = &mut self.block_max[..num_blocks];
+                for &r in rows {
+                    let value = basic_primal[r];
+                    let col = base_index[r];
+                    let inf = row_infeas(value, work_lb[col], work_ub[col], eps);
+                    work_infeas[r] = inf;
+                    let b = r >> BLOCK_SHIFT;
+                    if block_dirty[b] != 0 {
                         continue;
                     }
-                    if winner != r as u32 {
+                    let r32 = r as u32;
+                    let winner = block_best[b];
+                    if inf > eps2 {
+                        let best = block_max[b];
+                        let w = work_weight[r];
+                        if winner != r32 && inf < best * (w * (1.0 - 1e-14)) {
+                            continue;
+                        }
+                        let merit = inf / w;
+                        if merit > best || (merit == best && r32 <= winner) {
+                            block_max[b] = merit;
+                            block_best[b] = r32;
+                            continue;
+                        }
+                        if winner != r32 {
+                            continue;
+                        }
+                    } else if winner != r32 {
                         continue;
                     }
-                } else if inf <= eps2 && self.block_best[b] != r as u32 {
-                    continue;
+                    block_dirty[b] = 1;
+                    self.dirty_blocks.push(b as u32);
                 }
-                self.block_dirty[b] = 1;
-                self.dirty_blocks.push(b as u32);
+            } else {
+                for &r in rows {
+                    let value = basic_primal[r];
+                    let col = base_index[r];
+                    let inf = row_infeas(value, work_lb[col], work_ub[col], eps);
+                    work_infeas[r] = inf;
+                    let b = r >> BLOCK_SHIFT;
+                    if block_dirty[b] == 0 && (inf > eps2 || block_best[b] == r as u32) {
+                        block_dirty[b] = 1;
+                        self.dirty_blocks.push(b as u32);
+                    }
+                }
             }
         } else if UPDATE_LIST && self.scan_method == ScanMethod::Hyper {
+            let work_mark = &mut self.work_mark[..n];
             for &r in rows {
-                if refresh(r) > eps2 && self.work_mark[r] == 0 {
-                    self.work_mark[r] = 1;
+                let value = basic_primal[r];
+                let col = base_index[r];
+                let inf = row_infeas(value, work_lb[col], work_ub[col], eps);
+                work_infeas[r] = inf;
+                if inf > eps2 && work_mark[r] == 0 {
+                    work_mark[r] = 1;
                     self.work_index.push(r);
                 }
             }
             self.work_count = self.work_index.len();
         } else {
             for &r in rows {
-                refresh(r);
+                let value = basic_primal[r];
+                let col = base_index[r];
+                work_infeas[r] = row_infeas(value, work_lb[col], work_ub[col], eps);
             }
         }
     }
@@ -400,11 +428,16 @@ impl DualRhs {
 
     /// Incrementally update candidate structure for rows touched by `changed`.
     pub fn update_list(&mut self, changed: &SparseVec) {
+        let rows = &changed.index[..changed.count];
+        if rows.is_empty() {
+            return;
+        }
         if self.use_blocks {
-            for k in 0..changed.count {
-                let b = changed.index[k] >> BLOCK_SHIFT;
-                if self.block_dirty[b] == 0 {
-                    self.block_dirty[b] = 1;
+            let block_dirty = &mut self.block_dirty[..self.num_row.div_ceil(BLOCK_SIZE)];
+            for &r in rows {
+                let b = r >> BLOCK_SHIFT;
+                if block_dirty[b] == 0 {
+                    block_dirty[b] = 1;
                     self.dirty_blocks.push(b as u32);
                 }
             }
@@ -414,10 +447,12 @@ impl DualRhs {
             return;
         }
         let eps2 = self.primal_tol * self.primal_tol;
-        for k in 0..changed.count {
-            let r = changed.index[k];
-            if self.work_mark[r] == 0 && self.work_infeas[r] > eps2 {
-                self.work_mark[r] = 1;
+        let n = self.num_row;
+        let work_mark = &mut self.work_mark[..n];
+        let work_infeas = &self.work_infeas[..n];
+        for &r in rows {
+            if work_mark[r] == 0 && work_infeas[r] > eps2 {
+                work_mark[r] = 1;
                 self.work_index.push(r);
             }
         }
@@ -491,23 +526,31 @@ impl DualRhs {
                 let mut best_merit = 0.0;
                 let mut best_order = 0;
                 // retain only starts moving entries after the first stale row.
+                let work_infeas = &self.work_infeas[..self.num_row];
+                let work_weight = &self.work_weight[..self.num_row];
+                let work_mark = &mut self.work_mark[..self.num_row];
+                let mut best_index = None;
                 self.work_index.retain(|&r| {
-                    let inf = self.work_infeas[r];
+                    let inf = work_infeas[r];
                     if inf > eps2 {
-                        let merit = inf / self.work_weight[r];
-                        // Unsigned wrap orders [start, n) before [0, start).
-                        let rank = r.wrapping_sub(start);
-                        if merit > best_merit || (merit == best_merit && rank >= best_order) {
-                            best_merit = merit;
-                            best_order = rank;
-                            self.best_index = Some(r);
+                        let w = work_weight[r];
+                        if inf >= best_merit * (w * (1.0 - 1e-14)) {
+                            let merit = inf / w;
+                            // Unsigned wrap orders [start, n) before [0, start).
+                            let rank = r.wrapping_sub(start);
+                            if merit > best_merit || (merit == best_merit && rank >= best_order) {
+                                best_merit = merit;
+                                best_order = rank;
+                                best_index = Some(r);
+                            }
                         }
                         true
                     } else {
-                        self.work_mark[r] = 0;
+                        work_mark[r] = 0;
                         false
                     }
                 });
+                self.best_index = best_index;
                 self.work_count = self.work_index.len();
                 return self.best_index;
             }

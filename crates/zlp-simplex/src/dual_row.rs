@@ -11,7 +11,7 @@ pub const NONBASIC_MOVE_FREE: i8 = 2;
 #[repr(C)]
 pub struct RatioCandidate {
     pub pivot_abs: f64,
-    pub ratio: f64,
+    pub signed_dual: f64,
     pub index: u32,
 }
 
@@ -20,8 +20,8 @@ pub struct DualRow {
     pub ratio_max_drt: f64,
     pub dual_tol: f64,
     pub work_data: Vec<RatioCandidate>,
-    /// Stage-1 survivors' `(range, relaxed_ratio)` pairs, computed lazily only for Stage-1 hits.
-    pub work_stage1: Vec<(f64, f64)>,
+    /// Stage-1 survivors' bound ranges, computed lazily only for Stage-1 hits.
+    pub work_stage1: Vec<f64>,
     pub work_count: usize,
     pub work_group: Vec<usize>,
     pub work_group_max: Vec<(f64, usize)>,
@@ -56,9 +56,8 @@ impl DualRow {
         work_dual: &[f64],
         pivot_tol: f64,
     ) {
-        self.work_data.clear();
         let mut theta = INF;
-        let move_f = self.move_dir as f64;
+        let move_f = f64::from(self.move_dir);
         let td = self.dual_tol;
 
         let cnt = alphar.count;
@@ -68,53 +67,39 @@ impl DualRow {
             return;
         }
         let n_nb = nonbasic_move.len();
-        assert!(alphar.index.len() >= cnt);
-        assert!(alphar.array.len() >= n_nb);
-        assert!(work_dual.len() >= n_nb);
-
-        let a_idx = alphar.index.as_slice();
-        let a_arr = alphar.array.as_slice();
-        self.work_data.reserve(cnt);
-        let out_ptr = self.work_data.as_mut_ptr();
+        let a_idx = &alphar.index[..cnt];
+        let a_arr = &alphar.array[..n_nb];
+        let work_dual = &work_dual[..n_nb];
+        if self.work_data.len() < cnt {
+            self.work_data.resize(cnt, RatioCandidate::default());
+        }
+        let out = &mut self.work_data[..cnt];
         let mut out_len = 0usize;
+        let tol = pivot_tol.max(0.0);
 
-        // SAFETY:
-        // - `k < cnt <= a_idx.len()`. Indexing nonbasic_move checks the
-        //   caller's sparse slot before either unchecked value gather.
-        // - Upfront asserts ensure `a_arr`, `nonbasic_move`, and `work_dual` have length `>= n_nb`.
-        // - `work_data` was cleared and reserved for at least `cnt` items, and `out_len <= k < cnt`.
-        unsafe {
-            for k in 0..cnt {
-                let idx = *a_idx.get_unchecked(k);
-                let nb_code = nonbasic_move[idx];
-                if nb_code == 0 {
-                    continue;
-                }
-                let alpha_move = *a_arr.get_unchecked(idx) * move_f;
-                let d = *work_dual.get_unchecked(idx);
-                let (pivot_abs, signed_dual) = if nb_code != NONBASIC_MOVE_FREE {
-                    let s = f64::from(nb_code); // +1.0 or -1.0
-                    (alpha_move * s, d * s)
-                } else {
-                    // The signed step must satisfy both sides of |d - step * alpha| <= td.
-                    (alpha_move.abs(), d * alpha_move.signum())
-                };
-                if pivot_abs > pivot_tol {
-                    let inv_piv = 1.0 / pivot_abs;
-                    let ratio = (signed_dual * inv_piv).max(0.0);
-                    let relaxed_ratio = ((signed_dual + td) * inv_piv).max(0.0);
-                    if relaxed_ratio < theta {
-                        theta = relaxed_ratio;
-                    }
-                    out_ptr.add(out_len).write(RatioCandidate {
-                        pivot_abs,
-                        ratio,
-                        index: idx as u32,
-                    });
-                    out_len += 1;
-                }
+        for &idx in a_idx {
+            let nb_code = nonbasic_move[idx];
+            let a_val = a_arr[idx];
+            let (pivot_abs, signed_dual) = if nb_code != NONBASIC_MOVE_FREE {
+                let s = f64::from(nb_code); // -1.0, 0.0, or +1.0
+                let s_move = s * move_f;
+                (a_val * s_move, work_dual[idx] * s)
+            } else {
+                // The signed step must satisfy both sides of |d - step * alpha| <= td.
+                let alpha_move = a_val * move_f;
+                (alpha_move.abs(), work_dual[idx] * alpha_move.signum())
+            };
+            let keep = pivot_abs > tol;
+            let relax = signed_dual + td;
+            if keep && relax < theta * pivot_abs {
+                theta = if relax <= 0.0 { 0.0 } else { relax / pivot_abs };
             }
-            self.work_data.set_len(out_len);
+            out[out_len] = RatioCandidate {
+                pivot_abs,
+                signed_dual,
+                index: idx as u32,
+            };
+            out_len += usize::from(keep);
         }
         self.work_count = out_len;
         self.work_theta = theta;
@@ -145,7 +130,10 @@ impl DualRow {
 
         self.flip_vars.clear();
         // A single Harris breakpoint has no preceding bounds to flip.
-        if full_count == 1 && self.work_theta < 1e18 && data[0].ratio <= self.work_theta {
+        if full_count == 1
+            && self.work_theta < 1e18
+            && data[0].signed_dual <= self.work_theta * data[0].pivot_abs
+        {
             let slot = data[0].index as usize;
             self.work_count = 0;
             self.work_theta = signed_step(work_dual[slot], alphar.array[slot], self.move_dir);
@@ -155,24 +143,62 @@ impl DualRow {
             // The first fine group is a subsequence of the first coarse
             // partition, in original scan order. If it covers the leaving
             // row, no flips or subsequent Harris thresholds are needed.
+            let theta = self.work_theta;
+            let ratio_max = self.ratio_max_drt;
             let mut capacity = 1e-10;
             let mut strongest = None;
             let mut largest = 0.0;
-            let mut members = 0;
-            for cand in data.iter().filter(|c| c.ratio <= self.work_theta) {
+            let mut largest_thresh = 0.0;
+            let mut members = 0usize;
+            self.work_group.clear();
+            let mut visit_first_group = |pos: usize, cand: &RatioCandidate| {
                 let nb = cand.index as usize;
                 if cand.pivot_abs > largest {
                     largest = cand.pivot_abs;
+                    largest_thresh = ratio_max * largest;
                     strongest = Some(nb);
+                    self.work_group.push(pos);
+                } else if cand.pivot_abs >= largest_thresh {
+                    self.work_group.push(pos);
                 }
                 members += 1;
-                let range = if nonbasic_move[nb] == NONBASIC_MOVE_FREE {
-                    INF
-                } else {
-                    let col = nonbase_index[nb];
-                    (work_ub[col] - work_lb[col]).min(INF)
-                };
-                capacity += cand.pivot_abs * range;
+                if capacity < total_delta {
+                    let range = if nonbasic_move[nb] == NONBASIC_MOVE_FREE {
+                        INF
+                    } else {
+                        let col = nonbase_index[nb];
+                        (work_ub[col] - work_lb[col]).min(INF)
+                    };
+                    capacity += cand.pivot_abs * range;
+                }
+            };
+            let (chunks, tail) = data.as_chunks::<4>();
+            for (chunk_idx, chunk) in chunks.iter().enumerate() {
+                let m0 = chunk[0].signed_dual <= theta * chunk[0].pivot_abs;
+                let m1 = chunk[1].signed_dual <= theta * chunk[1].pivot_abs;
+                let m2 = chunk[2].signed_dual <= theta * chunk[2].pivot_abs;
+                let m3 = chunk[3].signed_dual <= theta * chunk[3].pivot_abs;
+                if m0 | m1 | m2 | m3 {
+                    let base = chunk_idx * 4;
+                    if m0 {
+                        visit_first_group(base, &chunk[0]);
+                    }
+                    if m1 {
+                        visit_first_group(base + 1, &chunk[1]);
+                    }
+                    if m2 {
+                        visit_first_group(base + 2, &chunk[2]);
+                    }
+                    if m3 {
+                        visit_first_group(base + 3, &chunk[3]);
+                    }
+                }
+            }
+            let tail_base = chunks.len() * 4;
+            for (offset, cand) in tail.iter().enumerate() {
+                if cand.signed_dual <= theta * cand.pivot_abs {
+                    visit_first_group(tail_base + offset, cand);
+                }
             }
             if let Some(mut nb) = strongest
                 && (capacity >= total_delta || members == full_count)
@@ -180,15 +206,15 @@ impl DualRow {
                 if members > 1 {
                     let threshold = self.ratio_max_drt * largest;
                     let mut priority = tie_priority[nonbase_index[nb]];
-                    for c in data
-                        .iter()
-                        .filter(|c| c.ratio <= self.work_theta && c.pivot_abs >= threshold)
-                    {
-                        let slot = c.index as usize;
-                        let p = tie_priority[nonbase_index[slot]];
-                        if p < priority {
-                            nb = slot;
-                            priority = p;
+                    for &pos in &self.work_group {
+                        let c = data[pos];
+                        if c.pivot_abs >= threshold {
+                            let slot = c.index as usize;
+                            let p = tie_priority[nonbase_index[slot]];
+                            if p < priority {
+                                nb = slot;
+                                priority = p;
+                            }
                         }
                     }
                 }
@@ -199,7 +225,7 @@ impl DualRow {
         }
 
         // Stage 1: Coarse BFRT filter (10x theta expansion).
-        // Defer bound-range gathers and relaxed_ratio until a candidate passes Stage 1.
+        // Defer bound-range gathers until a candidate passes Stage 1.
         let mut work_count = 0usize;
         let mut total_change = 0.0f64;
         let mut select_theta = 10.0 * self.work_theta + 1e-7;
@@ -212,8 +238,9 @@ impl DualRow {
             let mut first = INF;
             let mut second = INF;
             for c in data[stride / 2..].iter().step_by(stride) {
-                second = second.min(first.max(c.ratio));
-                first = first.min(c.ratio);
+                let r = (c.signed_dual / c.pivot_abs).max(0.0);
+                second = second.min(first.max(r));
+                first = first.min(r);
             }
             second.max(self.work_theta)
         } else {
@@ -226,7 +253,7 @@ impl DualRow {
             let scan_start = work_count;
             for i in scan_start..full_count {
                 let cand = data[i];
-                if select_theta >= cand.ratio {
+                if cand.signed_dual <= select_theta * cand.pivot_abs {
                     let nb = cand.index as usize;
                     let range = if nonbasic_move[nb] == NONBASIC_MOVE_FREE {
                         INF
@@ -234,25 +261,26 @@ impl DualRow {
                         let orig = nonbase_index[nb];
                         (work_ub[orig] - work_lb[orig]).min(INF)
                     };
-                    // Precompute relaxed_ratio once for Stage 2 (exact whenever cand.ratio > 0).
-                    let relaxed = cand.ratio + td / cand.pivot_abs;
                     if work_count != i {
                         data.swap(work_count, i);
                     }
-                    self.work_stage1.push((range, relaxed));
+                    self.work_stage1.push(range);
                     if index_bucket {
-                        if cand.ratio <= bucket_limit {
+                        if cand.signed_dual <= bucket_limit * cand.pivot_abs {
                             // Positions in the coarse partition, in scan order.
                             self.flip_vars.push(work_count);
                             index_bucket = self.flip_vars.len() <= full_count / 4;
                         } else {
-                            outside_relaxed = outside_relaxed.min(relaxed);
+                            let relax = cand.signed_dual + td;
+                            if relax < outside_relaxed * cand.pivot_abs {
+                                outside_relaxed = relax / cand.pivot_abs;
+                            }
                         }
                     }
                     work_count += 1;
                     total_change += range * cand.pivot_abs;
-                } else {
-                    next_tight = next_tight.min(cand.ratio);
+                } else if cand.signed_dual < next_tight * cand.pivot_abs {
+                    next_tight = (cand.signed_dual / cand.pivot_abs).max(0.0);
                 }
             }
             if total_change >= total_delta || work_count == full_count {
@@ -266,7 +294,7 @@ impl DualRow {
         }
         index_bucket &= self.flip_vars.len() < work_count / 2;
 
-        // Stage 2: Fine BFRT grouping, tracking per-group max pivot in one pass (zero divisions).
+        // Stage 2: Fine BFRT grouping, tracking per-group max pivot in one pass.
         full_count = work_count;
         work_count = 0;
         total_change = 1e-10;
@@ -290,12 +318,12 @@ impl DualRow {
             }
             let visit = |i: usize| {
                 let cand = data[i];
-                if select_theta >= cand.ratio {
+                if cand.signed_dual <= select_theta * cand.pivot_abs {
                     if cand.pivot_abs > group_max {
                         group_max = cand.pivot_abs;
                         group_max_idx = work_count;
                     }
-                    let range = stage1[i].0;
+                    let range = stage1[i];
                     if work_count != i {
                         data.swap(work_count, i);
                         stage1.swap(work_count, i);
@@ -303,9 +331,9 @@ impl DualRow {
                     work_count += 1;
                     total_change += cand.pivot_abs * range;
                 } else {
-                    let relaxed = stage1[i].1;
-                    if remain_theta > relaxed {
-                        remain_theta = relaxed;
+                    let relax = cand.signed_dual + td;
+                    if relax < remain_theta * cand.pivot_abs {
+                        remain_theta = relax / cand.pivot_abs;
                     }
                 }
             };
@@ -417,7 +445,7 @@ mod tests {
         ranges: &[f64],
         priorities: &[u32],
     ) -> (Option<usize>, Vec<usize>) {
-        let mut entries = row.work_data.clone();
+        let mut entries = row.work_data[..row.work_count].to_vec();
         let mut count = 0;
         let mut capacity = 0.0;
         let mut limit = 10.0 * row.work_theta + 1e-7;
@@ -425,7 +453,7 @@ mod tests {
             let scan_start = count;
             for i in scan_start..entries.len() {
                 let c = entries[i];
-                if c.ratio <= limit {
+                if c.signed_dual <= limit * c.pivot_abs {
                     capacity += c.pivot_abs * ranges[c.index as usize];
                     entries.swap(count, i);
                     count += 1;
@@ -438,10 +466,14 @@ mod tests {
         }
         entries.truncate(count);
         let mut sorted = entries.clone();
-        sorted.sort_by(|a, b| a.ratio.total_cmp(&b.ratio));
+        sorted.sort_by(|a, b| {
+            let ra = (a.signed_dual / a.pivot_abs).max(0.0);
+            let rb = (b.signed_dual / b.pivot_abs).max(0.0);
+            ra.total_cmp(&rb)
+        });
         let mut relaxed = vec![1e100_f64; count + 1];
         for (i, c) in sorted.iter().enumerate().rev() {
-            relaxed[i] = relaxed[i + 1].min(c.ratio + row.dual_tol / c.pivot_abs);
+            relaxed[i] = relaxed[i + 1].min((c.signed_dual + row.dual_tol) / c.pivot_abs);
         }
 
         let mut start = 0;
@@ -450,11 +482,11 @@ mod tests {
         let mut change = 1e-10;
         let mut theta = row.work_theta;
         while start < count && theta < 1e18 {
-            let end = sorted.partition_point(|c| c.ratio <= theta);
+            let end = sorted.partition_point(|c| c.signed_dual <= theta * c.pivot_abs);
             let mut write = start;
             for i in start..count {
                 let c = entries[i];
-                if c.ratio <= theta {
+                if c.signed_dual <= theta * c.pivot_abs {
                     change += c.pivot_abs * ranges[c.index as usize];
                     largest = largest.max(c.pivot_abs);
                     entries.swap(write, i);
