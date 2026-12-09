@@ -378,6 +378,24 @@ impl SparseMatrix {
         }
     }
 
+    /// Estimate whether dense scatter + linear compaction is cheaper than
+    /// sparse `touch_mark` tracking for `input^T * A_N`.
+    #[inline]
+    pub fn should_collect_dense(&self, input: &SparseVec) -> bool {
+        let thresh = (self.num_row + self.num_col).div_ceil(3);
+        let mut work = input.count;
+        if work >= thresh {
+            return true;
+        }
+        for &r in &input.index[..input.count] {
+            work += self.ar_ncount[r];
+            if work >= thresh {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Compute `result = input^T * A_N` (pivot row for dual simplex).
     /// Structural columns contribute `A_j`, logical/slack columns `num_col + r` contribute `+e_r`,
     /// matching ZLP's `A * x_struct + I * x_logical = 0`.
@@ -430,10 +448,11 @@ impl SparseMatrix {
                     cnt += 8;
                 } else {
                     for (j, v) in chunk.iter_mut().enumerate() {
-                        if v.abs() > TINY {
-                            res_idx[cnt] = first + j;
-                            cnt += 1;
-                        } else if *v != 0.0 {
+                        let val = *v;
+                        let keep = val.abs() > TINY;
+                        res_idx[cnt] = first + j;
+                        cnt += usize::from(keep);
+                        if !keep && val != 0.0 {
                             *v = 0.0;
                         }
                     }
@@ -441,10 +460,11 @@ impl SparseMatrix {
             }
             let tail_first = chunks.len() * 8;
             for (j, v) in rem.iter_mut().enumerate() {
-                if v.abs() > TINY {
-                    res_idx[cnt] = tail_first + j;
-                    cnt += 1;
-                } else if *v != 0.0 {
+                let val = *v;
+                let keep = val.abs() > TINY;
+                res_idx[cnt] = tail_first + j;
+                cnt += usize::from(keep);
+                if !keep && val != 0.0 {
                     *v = 0.0;
                 }
             }
@@ -543,6 +563,56 @@ impl SparseMatrix {
                 for (&col, &a) in idx_rem.iter().zip(val_rem) {
                     res_arr[col as usize] += mult * a;
                 }
+            } else if touched + columns.len() < num_col {
+                // Branchless encounter-order tracking: `touched < num_col` holds
+                // for every element in this row, so `res_idx[touched]` is always
+                // in bounds and overwritten by the next unseen column.
+                let (idx_chunks, idx_rem) = columns.as_chunks::<4>();
+                let (val_chunks, val_rem) = coefficients.as_chunks::<4>();
+                for (ic, vc) in idx_chunks.iter().zip(val_chunks) {
+                    let c0 = ic[0] as usize;
+                    let c1 = ic[1] as usize;
+                    let c2 = ic[2] as usize;
+                    let c3 = ic[3] as usize;
+
+                    let b0 = 1u64 << (c0 & 63);
+                    let w0 = mark[c0 >> 6];
+                    mark[c0 >> 6] = w0 | b0;
+                    res_idx[touched] = c0;
+                    touched += usize::from((w0 & b0) == 0);
+
+                    let b1 = 1u64 << (c1 & 63);
+                    let w1 = mark[c1 >> 6];
+                    mark[c1 >> 6] = w1 | b1;
+                    res_idx[touched] = c1;
+                    touched += usize::from((w1 & b1) == 0);
+
+                    let b2 = 1u64 << (c2 & 63);
+                    let w2 = mark[c2 >> 6];
+                    mark[c2 >> 6] = w2 | b2;
+                    res_idx[touched] = c2;
+                    touched += usize::from((w2 & b2) == 0);
+
+                    let b3 = 1u64 << (c3 & 63);
+                    let w3 = mark[c3 >> 6];
+                    mark[c3 >> 6] = w3 | b3;
+                    res_idx[touched] = c3;
+                    touched += usize::from((w3 & b3) == 0);
+
+                    res_arr[c0] += mult * vc[0];
+                    res_arr[c1] += mult * vc[1];
+                    res_arr[c2] += mult * vc[2];
+                    res_arr[c3] += mult * vc[3];
+                }
+                for (&col, &a) in idx_rem.iter().zip(val_rem) {
+                    let nb_col = col as usize;
+                    let bit = 1u64 << (nb_col & 63);
+                    let word = mark[nb_col >> 6];
+                    mark[nb_col >> 6] = word | bit;
+                    res_idx[touched] = nb_col;
+                    touched += usize::from((word & bit) == 0);
+                    res_arr[nb_col] += mult * a;
+                }
             } else {
                 let (idx_chunks, idx_rem) = columns.as_chunks::<4>();
                 let (val_chunks, val_rem) = coefficients.as_chunks::<4>();
@@ -612,17 +682,29 @@ impl SparseMatrix {
 
         let touched_idx = &mut res_idx[..touched];
         let mut cnt = 0usize;
-        for k in 0..touched {
-            let c = touched_idx[k];
-            mark[c >> 6] = 0;
-            let v = res_arr[c];
-            if v.abs() > TINY {
-                if cnt != k {
+        if touched >= mark.len() * 4 {
+            mark.fill(0);
+            for k in 0..touched {
+                let c = touched_idx[k];
+                let v = res_arr[c];
+                if v.abs() > TINY {
                     touched_idx[cnt] = c;
+                    cnt += 1;
+                } else {
+                    res_arr[c] = 0.0;
                 }
-                cnt += 1;
-            } else {
-                res_arr[c] = 0.0;
+            }
+        } else {
+            for k in 0..touched {
+                let c = touched_idx[k];
+                mark[c >> 6] = 0;
+                let v = res_arr[c];
+                if v.abs() > TINY {
+                    touched_idx[cnt] = c;
+                    cnt += 1;
+                } else {
+                    res_arr[c] = 0.0;
+                }
             }
         }
         result.count = cnt;
@@ -658,7 +740,15 @@ impl SparseMatrix {
         if col < self.num_col {
             let s = self.a_start[col];
             let e = self.a_start[col + 1];
-            for (&r, &v) in self.a_index[s..e].iter().zip(&self.a_value[s..e]) {
+            let (idx_chunks, idx_rem) = self.a_index[s..e].as_chunks::<4>();
+            let (val_chunks, val_rem) = self.a_value[s..e].as_chunks::<4>();
+            for (ic, vc) in idx_chunks.iter().zip(val_chunks) {
+                acc[ic[0] as usize] += scale * vc[0];
+                acc[ic[1] as usize] += scale * vc[1];
+                acc[ic[2] as usize] += scale * vc[2];
+                acc[ic[3] as usize] += scale * vc[3];
+            }
+            for (&r, &v) in idx_rem.iter().zip(val_rem) {
                 acc[r as usize] += scale * v;
             }
         } else {

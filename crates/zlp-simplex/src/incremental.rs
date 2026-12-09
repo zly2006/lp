@@ -838,7 +838,9 @@ impl IncrementalDualSimplex {
                 self.restore_original_problem();
             }
             if was_phase1_or_perturbed || self.nonbasic_move != snap.nonbasic_move {
-                self.nonbasics_aligned = false;
+                let cleanup_dual_tol = self.cleanup_dual_tol();
+                let mut still_aligned =
+                    !was_phase1_or_perturbed && self.original_dual_cached && self.nonbasics_aligned;
                 for (block, moves) in snap.nonbasic_move.chunks(32).enumerate() {
                     let start = block * 32;
                     let slots = start..start + moves.len();
@@ -852,10 +854,21 @@ impl IncrementalDualSimplex {
                         continue;
                     }
                     self.nonbasic_move[slots.clone()].copy_from_slice(moves);
-                    if self.align_nonbasic_range(slots) {
+                    if self.align_nonbasic_range(slots.clone()) {
                         self.primal_valid = false;
                     }
+                    if still_aligned {
+                        for i in slots {
+                            let mv = self.nonbasic_move[i];
+                            let d = self.work_dual[i];
+                            if dual_infeasibility(mv, d) > cleanup_dual_tol {
+                                still_aligned = false;
+                                break;
+                            }
+                        }
+                    }
                 }
+                self.nonbasics_aligned = still_aligned;
             }
             self.dual_valid = self.original_dual_cached;
             return Ok(());
@@ -1451,15 +1464,43 @@ impl IncrementalDualSimplex {
     }
 
     fn solve_basic_values(&mut self) {
-        self.dense_buf.fill(0.0);
-        for (i, &col) in self.nonbase_index.iter().enumerate() {
-            let v = self.nonbasic_val[i];
+        let arr = &mut self.aq_vec.array[..self.num_row];
+        arr.fill(0.0);
+        for (&col, &v) in self.nonbase_index.iter().zip(&self.nonbasic_val) {
             if v.abs() > TINY {
-                self.matrix.axpy_col(col, -v, &mut self.dense_buf);
+                self.matrix.axpy_col(col, -v, arr);
             }
         }
-        self.aq_vec.copy_from_slice(&self.dense_buf);
-        self.factor.ftran(&mut self.aq_vec, 1.0);
+        let idx = &mut self.aq_vec.index[..self.num_row];
+        let mut cnt = 0usize;
+        let (chunks, rem) = arr.as_chunks_mut::<8>();
+        for (group, chunk) in chunks.iter_mut().enumerate() {
+            if chunk.iter().fold(0u64, |acc, v| acc | v.to_bits()) == 0 {
+                continue;
+            }
+            let base = group * 8;
+            for (j, v) in chunk.iter_mut().enumerate() {
+                if v.abs() > TINY {
+                    idx[cnt] = base + j;
+                    cnt += 1;
+                } else if *v != 0.0 {
+                    *v = 0.0;
+                }
+            }
+        }
+        let tail_base = chunks.len() * 8;
+        for (j, v) in rem.iter_mut().enumerate() {
+            if v.abs() > TINY {
+                idx[cnt] = tail_base + j;
+                cnt += 1;
+            } else if *v != 0.0 {
+                *v = 0.0;
+            }
+        }
+        self.aq_vec.count = cnt;
+        self.aq_vec.packed = false;
+        let expected_density = self.aq_vec.density().max(self.history_density_ftran);
+        self.factor.ftran(&mut self.aq_vec, expected_density);
     }
 
     fn recompute_primal(&mut self) {
@@ -1489,46 +1530,67 @@ impl IncrementalDualSimplex {
     }
 
     fn align_nonbasics_to_dual(&mut self) -> f64 {
+        let num_col = self.num_col;
+        let dual_tol = self.dual_tol;
+        let neg_half_inf = -INF * 0.5;
+        let pos_half_inf = INF * 0.5;
+        let nonbase = &self.nonbase_index[..num_col];
+        let work_lb = &self.work_lb;
+        let work_ub = &self.work_ub;
+        let work_dual = &self.work_dual[..num_col];
+        let nonbasic_val = &mut self.nonbasic_val[..num_col];
+        let nonbasic_move = &mut self.nonbasic_move[..num_col];
+
         let mut violation = 0.0_f64;
-        for i in 0..self.num_col {
-            let col = self.nonbase_index[i];
-            let lb = self.work_lb[col];
-            let ub = self.work_ub[col];
-            let d = self.work_dual[i];
-            let old_val = self.nonbasic_val[i];
+        let mut primal_changed = false;
+        for i in 0..num_col {
+            let col = nonbase[i];
+            let lb = work_lb[col];
+            let ub = work_ub[col];
+            let d = work_dual[i];
+            let old_val = nonbasic_val[i];
+            let old_move = nonbasic_move[i];
 
-            if (lb - ub).abs() <= 1e-12 {
-                self.nonbasic_move[i] = 0;
-                self.nonbasic_val[i] = lb;
-            } else if lb > -INF * 0.5 && ub < INF * 0.5 {
-                let eff_tol = self.dual_tol.min(1e-7 / (ub - lb).max(1.0));
-                if d > eff_tol {
-                    self.nonbasic_move[i] = 1;
-                    self.nonbasic_val[i] = lb;
-                } else if d < -eff_tol {
-                    self.nonbasic_move[i] = -1;
-                    self.nonbasic_val[i] = ub;
-                } else if self.nonbasic_move[i] == -1 {
-                    self.nonbasic_val[i] = ub;
+            let (new_move, new_val) = if (lb - ub).abs() <= 1e-12 {
+                (0i8, lb)
+            } else if lb > neg_half_inf && ub < pos_half_inf {
+                // Avoid division for the common cases where |d| > dual_tol or span <= 1.
+                if d > dual_tol {
+                    (1, lb)
+                } else if d < -dual_tol {
+                    (-1, ub)
                 } else {
-                    self.nonbasic_move[i] = 1;
-                    self.nonbasic_val[i] = lb;
+                    let span = ub - lb;
+                    let eff_tol = if span <= 1.0 {
+                        dual_tol
+                    } else {
+                        dual_tol.min(1e-7 / span)
+                    };
+                    if d > eff_tol {
+                        (1, lb)
+                    } else if d < -eff_tol || old_move == -1 {
+                        (-1, ub)
+                    } else {
+                        (1, lb)
+                    }
                 }
-            } else if lb > -INF * 0.5 {
-                self.nonbasic_move[i] = 1;
-                self.nonbasic_val[i] = lb;
-            } else if ub < INF * 0.5 {
-                self.nonbasic_move[i] = -1;
-                self.nonbasic_val[i] = ub;
+            } else if lb > neg_half_inf {
+                (1, lb)
+            } else if ub < pos_half_inf {
+                (-1, ub)
             } else {
-                self.nonbasic_move[i] = NONBASIC_MOVE_FREE;
-                self.nonbasic_val[i] = 0.0;
-            }
+                (NONBASIC_MOVE_FREE, 0.0)
+            };
 
-            violation = violation.max(dual_infeasibility(self.nonbasic_move[i], d));
-            if self.nonbasic_val[i] != old_val {
-                self.primal_valid = false;
+            nonbasic_move[i] = new_move;
+            nonbasic_val[i] = new_val;
+            violation = violation.max(dual_infeasibility(new_move, d));
+            if new_val != old_val {
+                primal_changed = true;
             }
+        }
+        if primal_changed {
+            self.primal_valid = false;
         }
 
         self.nonbasics_aligned = self.original_dual_cached && violation <= self.cleanup_dual_tol();
@@ -1785,11 +1847,12 @@ impl IncrementalDualSimplex {
 
     fn collect_pivot_row(&mut self, row: usize) {
         self.collect_inverse_row(row);
+        let force_dense = self.matrix.should_collect_dense(&self.rho_vec);
         self.matrix.collect_nonbasic_row(
             &self.rho_vec,
             &self.inverse_nonbase,
             &mut self.alphar,
-            false,
+            force_dense,
         );
     }
 
@@ -1886,15 +1949,57 @@ impl IncrementalDualSimplex {
         self.nonbasics_aligned = false;
         let alpha = self.aq_vec.array[row];
         if theta != 0.0 {
-            for &i in &self.alphar.index[..self.alphar.count] {
-                self.work_dual[i] -= theta * self.alphar.array[i];
+            let num_col = self.num_col;
+            let work_dual = &mut self.work_dual[..num_col];
+            let alphar_arr = &self.alphar.array[..num_col];
+            if self.alphar.count * 2 >= num_col {
+                for (d, &a) in work_dual.iter_mut().zip(alphar_arr) {
+                    *d -= theta * a;
+                }
+            } else {
+                let (chunks, rem) = self.alphar.index[..self.alphar.count].as_chunks::<4>();
+                for c in chunks {
+                    let i0 = c[0];
+                    let i1 = c[1];
+                    let i2 = c[2];
+                    let i3 = c[3];
+                    work_dual[i0] -= theta * alphar_arr[i0];
+                    work_dual[i1] -= theta * alphar_arr[i1];
+                    work_dual[i2] -= theta * alphar_arr[i2];
+                    work_dual[i3] -= theta * alphar_arr[i3];
+                }
+                for &i in rem {
+                    work_dual[i] -= theta * alphar_arr[i];
+                }
             }
         }
         self.work_dual[nb] = -theta;
 
         let step = (self.basic_primal[row] - bound) / alpha;
-        for &r in &self.aq_vec.index[..self.aq_vec.count] {
-            self.basic_primal[r] -= step * self.aq_vec.array[r];
+        {
+            let num_row = self.num_row;
+            let basic_primal = &mut self.basic_primal[..num_row];
+            let aq_arr = &self.aq_vec.array[..num_row];
+            if self.aq_vec.count * 2 >= num_row {
+                for (p, &a) in basic_primal.iter_mut().zip(aq_arr) {
+                    *p -= step * a;
+                }
+            } else {
+                let (chunks, rem) = self.aq_vec.index[..self.aq_vec.count].as_chunks::<4>();
+                for c in chunks {
+                    let r0 = c[0];
+                    let r1 = c[1];
+                    let r2 = c[2];
+                    let r3 = c[3];
+                    basic_primal[r0] -= step * aq_arr[r0];
+                    basic_primal[r1] -= step * aq_arr[r1];
+                    basic_primal[r2] -= step * aq_arr[r2];
+                    basic_primal[r3] -= step * aq_arr[r3];
+                }
+                for &r in rem {
+                    basic_primal[r] -= step * aq_arr[r];
+                }
+            }
         }
         self.basic_primal[row] = self.nonbasic_val[nb] + step;
 
@@ -3187,8 +3292,15 @@ fn compute_dual(
     pi: &mut SparseVec,
 ) {
     compute_multipliers(factor, base_index, work_cost, pi);
-    for (i, &col) in nonbase_index.iter().enumerate() {
-        work_dual[i] = work_cost[col] - column_dot(matrix, col, &pi.array);
+    if pi.count == 0 {
+        for (dst, &col) in work_dual.iter_mut().zip(nonbase_index) {
+            *dst = work_cost[col];
+        }
+        return;
+    }
+    let pi_arr = &pi.array[..matrix.num_row];
+    for (dst, &col) in work_dual.iter_mut().zip(nonbase_index) {
+        *dst = work_cost[col] - column_dot(matrix, col, pi_arr);
     }
 }
 
@@ -3219,9 +3331,20 @@ fn column_dot(matrix: &SparseMatrix, col: usize, vector: &[f64]) -> f64 {
     if col >= matrix.num_col {
         return vector[col - matrix.num_col];
     }
-    let mut dot = 0.0;
-    for k in matrix.a_start[col]..matrix.a_start[col + 1] {
-        dot += matrix.a_value[k] * vector[matrix.a_index[k] as usize];
+    let start = matrix.a_start[col];
+    let end = matrix.a_start[col + 1];
+    let (idx_chunks, idx_rem) = matrix.a_index[start..end].as_chunks::<4>();
+    let (val_chunks, val_rem) = matrix.a_value[start..end].as_chunks::<4>();
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+    for (ic, vc) in idx_chunks.iter().zip(val_chunks) {
+        s0 += vc[0] * vector[ic[0] as usize];
+        s1 += vc[1] * vector[ic[1] as usize];
+        s2 += vc[2] * vector[ic[2] as usize];
+        s3 += vc[3] * vector[ic[3] as usize];
+    }
+    let mut dot = (s0 + s1) + (s2 + s3);
+    for (&r, &v) in idx_rem.iter().zip(val_rem) {
+        dot += v * vector[r as usize];
     }
     dot
 }
