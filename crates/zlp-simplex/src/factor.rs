@@ -76,8 +76,9 @@ pub struct LuFactor {
     pub u_pivot_lookup: Vec<u32>,
     pub u_pivot_value: Vec<f64>,
     u_pivot_inv: Vec<f64>,
-    l_nonempty: Vec<u32>,
-    lr_nonempty: Vec<u32>,
+    u_meta: Vec<UPivMeta>,
+    l_nonempty: Vec<TriangularSpan>,
+    lr_nonempty: Vec<TriangularSpan>,
     u_col_nontrivial: Vec<u32>,
     u_col_stale: usize,
     // FT can add an edge to any earlier UR row. Keep its traversal in pivot order.
@@ -168,6 +169,23 @@ impl DeadlineClock {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TriangularSpan {
+    pivot: u32,
+    start: u32,
+    end: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct UPivMeta {
+    pivot: i32,
+    u_start: u32,
+    u_end: u32,
+    ur_start: u32,
+    ur_end: u32,
+    inv: f64,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SolveMode {
     HyperSparse,
@@ -176,56 +194,77 @@ enum SolveMode {
 }
 
 // FT appends and removals can toggle any UR row. Group 64 adjacent pivot
-// steps in one word so dense sweeps stream bits, while an almost-identity
-// factor still visits only nonempty groups.
+// steps in one word and 64 words in one summary word (4096 steps/u64) so
+// dense sweeps stream bits in L1 cache with zero heap pointer chasing, while
+// an almost-identity factor still visits only nonempty groups.
 #[derive(Clone, Debug, Default)]
 struct PivotRows {
     words: Vec<u64>,
-    nonempty: BTreeSet<usize>,
+    summary: Vec<u64>,
 }
 
 impl PivotRows {
     fn clear(&mut self) {
         self.words.clear();
-        self.nonempty.clear();
+        self.summary.clear();
     }
 
+    #[inline]
     fn insert(&mut self, step: usize) {
-        let block = step / 64;
+        let block = step >> 6;
         if block >= self.words.len() {
             self.words.resize(block + 1, 0);
+            let sblock = block >> 6;
+            if sblock >= self.summary.len() {
+                self.summary.resize(sblock + 1, 0);
+            }
         }
         let word = &mut self.words[block];
         if *word == 0 {
-            self.nonempty.insert(block);
+            self.summary[block >> 6] |= 1u64 << (block & 63);
         }
-        *word |= 1 << (step % 64);
+        *word |= 1u64 << (step & 63);
     }
 
+    #[inline]
     fn remove(&mut self, step: usize) {
-        let block = step / 64;
+        let block = step >> 6;
         if let Some(word) = self.words.get_mut(block) {
             if *word != 0 {
-                *word &= !(1 << (step % 64));
+                *word &= !(1u64 << (step & 63));
                 if *word == 0 {
-                    self.nonempty.remove(&block);
+                    self.summary[block >> 6] &= !(1u64 << (block & 63));
                 }
             }
         }
     }
 
     fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        self.nonempty.iter().flat_map(|&block| {
-            let mut word = self.words[block];
-            std::iter::from_fn(move || {
-                if word == 0 {
-                    return None;
-                }
-                let step = block * 64 + word.trailing_zeros() as usize;
-                word &= word - 1;
-                Some(step)
+        self.summary
+            .iter()
+            .enumerate()
+            .flat_map(move |(sblock, &sword_init)| {
+                let mut sword = sword_init;
+                std::iter::from_fn(move || {
+                    if sword == 0 {
+                        return None;
+                    }
+                    let b = sword.trailing_zeros() as usize;
+                    sword &= sword - 1;
+                    Some((sblock << 6) + b)
+                })
             })
-        })
+            .flat_map(move |block| {
+                let mut word = self.words[block];
+                std::iter::from_fn(move || {
+                    if word == 0 {
+                        return None;
+                    }
+                    let step = (block << 6) + word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    Some(step)
+                })
+            })
     }
 }
 
@@ -368,27 +407,61 @@ impl TriangularReach {
                 self.postorder.sort_unstable_by_key(order);
             }
         }
-        rhs.count = 0;
-        for pivot in self.postorder.iter().rev() {
-            let row = pivot.row as usize;
-            rhs.marks[row] = 0;
-            let k = pivot.step as usize;
-            let mut x = rhs.array[row];
-            if x != 0.0
-                && let Some(inv) = diagonal_inv
-            {
-                x *= inv[k];
-                rhs.array[row] = x;
-            }
-            if x != 0.0 {
-                rhs.index[rhs.count] = row;
-                rhs.count += 1;
-                let edges = file.start[k]..file.end[k];
-                for (&target, &coeff) in file.index[edges.clone()].iter().zip(&file.value[edges]) {
-                    rhs.array[target as usize] -= x * coeff;
+        let m = rhs.array.len();
+        assert!(rhs.index.len() >= m && rhs.marks.len() >= m);
+        assert_eq!(file.index.len(), file.value.len());
+        let arr = rhs.array.as_mut_slice();
+        let idx = rhs.index.as_mut_slice();
+        let marks = rhs.marks.as_mut_slice();
+        let f_start = file.start;
+        let f_end = file.end;
+        let f_index = file.index;
+        let f_value = file.value;
+        let mut count = 0usize;
+        // SAFETY: All pivot rows and edge targets are `< m`, `k < f_start.len().min(f_end.len())`,
+        // `f_end[k] <= f_index.len() == f_value.len()`, and each row in `postorder` is distinct so `count <= m`.
+        unsafe {
+            if let Some(inv) = diagonal_inv {
+                for pivot in self.postorder.iter().rev() {
+                    let row = pivot.row as usize;
+                    *marks.get_unchecked_mut(row) = 0;
+                    let k = pivot.step as usize;
+                    let val = *arr.get_unchecked(row);
+                    if val != 0.0 {
+                        let x = val * *inv.get_unchecked(k);
+                        *arr.get_unchecked_mut(row) = x;
+                        if x != 0.0 {
+                            *idx.get_unchecked_mut(count) = row;
+                            count += 1;
+                            let start = *f_start.get_unchecked(k);
+                            let end = *f_end.get_unchecked(k);
+                            for t in start..end {
+                                let target = *f_index.get_unchecked(t) as usize;
+                                *arr.get_unchecked_mut(target) -= x * *f_value.get_unchecked(t);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for pivot in self.postorder.iter().rev() {
+                    let row = pivot.row as usize;
+                    *marks.get_unchecked_mut(row) = 0;
+                    let x = *arr.get_unchecked(row);
+                    if x != 0.0 {
+                        *idx.get_unchecked_mut(count) = row;
+                        count += 1;
+                        let k = pivot.step as usize;
+                        let start = *f_start.get_unchecked(k);
+                        let end = *f_end.get_unchecked(k);
+                        for t in start..end {
+                            let target = *f_index.get_unchecked(t) as usize;
+                            *arr.get_unchecked_mut(target) -= x * *f_value.get_unchecked(t);
+                        }
+                    }
                 }
             }
         }
+        rhs.count = count;
         true
     }
 }
@@ -547,6 +620,7 @@ impl LuFactor {
             u_pivot_lookup: vec![0; num_row],
             u_pivot_value: Vec::with_capacity(num_row + 128),
             u_pivot_inv: Vec::with_capacity(num_row + 128),
+            u_meta: Vec::with_capacity(num_row + 128),
             l_nonempty: Vec::new(),
             lr_nonempty: Vec::new(),
             u_col_nontrivial: Vec::new(),
@@ -568,7 +642,7 @@ impl LuFactor {
             relative_pivot_tol: PIVOT_REL_TOL,
             abs_pivot_tol: PIVOT_ABS_TOL,
             hyper_current_density: if num_row >= 10_000 { 0.075 } else { 0.05 },
-            hyper_history_density: if num_row >= 10_000 { 0.08 } else { 0.05 },
+            hyper_history_density: 0.10,
             dense_vector_density: 0.10,
             half_sparsity_density: 0.2,
             reach: TriangularReach::default(),
@@ -680,6 +754,7 @@ impl LuFactor {
             self.u_pivot_index.clear();
             self.u_pivot_value.clear();
             self.u_pivot_inv.clear();
+            self.u_meta.clear();
             self.l_start.clear();
             self.l_start.push(0);
             self.lr_start.clear();
@@ -1383,9 +1458,16 @@ impl LuFactor {
             self.lr_value.clear();
             return;
         }
+        assert!(self.l_index.len() <= u32::MAX as usize);
         for k in 0..m {
-            if self.l_start[k] < self.l_start[k + 1] {
-                self.l_nonempty.push(k as u32);
+            let s = self.l_start[k];
+            let e = self.l_start[k + 1];
+            if s < e {
+                self.l_nonempty.push(TriangularSpan {
+                    pivot: self.l_pivot_index[k],
+                    start: s as u32,
+                    end: e as u32,
+                });
             }
         }
 
@@ -1404,9 +1486,15 @@ impl LuFactor {
         self.lr_start[0] = 0;
         for k in 0..m {
             let c = self.ws_counts[k];
-            self.lr_start[k + 1] = self.lr_start[k] + c;
+            let s = self.lr_start[k];
+            let e = s + c;
+            self.lr_start[k + 1] = e;
             if c > 0 {
-                self.lr_nonempty.push(k as u32);
+                self.lr_nonempty.push(TriangularSpan {
+                    pivot: self.l_pivot_index[k],
+                    start: s as u32,
+                    end: e as u32,
+                });
             }
         }
         let nnz = self.lr_start[m];
@@ -1420,8 +1508,6 @@ impl LuFactor {
         self.ws_pos.resize(m, 0);
         self.ws_pos[..m].copy_from_slice(&self.lr_start[..m]);
 
-        let l_piv = self.l_pivot_index.as_slice();
-        let l_start = self.l_start.as_slice();
         let l_index = self.l_index.as_slice();
         let l_value = self.l_value.as_slice();
         let lr_index = self.lr_index.as_mut_slice();
@@ -1429,11 +1515,10 @@ impl LuFactor {
         let pos = self.ws_pos.as_mut_slice();
         // SAFETY: `pos` sums to `nnz == lr_index.len() == lr_value.len()`, all indices `< m`.
         unsafe {
-            for &step in &self.l_nonempty {
-                let k = step as usize;
-                let p = *l_piv.get_unchecked(k);
-                let s = *l_start.get_unchecked(k);
-                let e = *l_start.get_unchecked(k + 1);
+            for &span in &self.l_nonempty {
+                let p = span.pivot;
+                let s = span.start as usize;
+                let e = span.end as usize;
                 for t in s..e {
                     let i = *l_index.get_unchecked(t) as usize;
                     let step_i = *l_lookup.get_unchecked(i) as usize;
@@ -1480,7 +1565,9 @@ impl LuFactor {
         self.ur_lastp.resize(m, 0);
         self.ur_cap.resize(m, 0);
         let num_blocks = m.div_ceil(64);
+        let num_sblocks = num_blocks.div_ceil(64);
         self.ur_nontrivial.words.resize(num_blocks, 0);
+        self.ur_nontrivial.summary.resize(num_sblocks, 0);
         let mut total = 0usize;
         for block in 0..num_blocks {
             let base = block * 64;
@@ -1500,7 +1587,7 @@ impl LuFactor {
             }
             self.ur_nontrivial.words[block] = word;
             if word != 0 {
-                self.ur_nontrivial.nonempty.insert(block);
+                self.ur_nontrivial.summary[block >> 6] |= 1u64 << (block & 63);
             }
         }
         if self.ur_index.len() < total {
@@ -1533,6 +1620,18 @@ impl LuFactor {
                 }
             }
         }
+        assert!(self.u_index.len() <= u32::MAX as usize && total <= u32::MAX as usize);
+        self.u_meta.resize(m, UPivMeta::default());
+        for k in 0..m {
+            self.u_meta[k] = UPivMeta {
+                pivot: self.u_pivot_index[k],
+                u_start: self.u_start[k] as u32,
+                u_end: self.u_lastp[k] as u32,
+                ur_start: self.ur_start[k] as u32,
+                ur_end: self.ur_lastp[k] as u32,
+                inv: self.u_pivot_inv[k],
+            };
+        }
     }
 
     /// Solve `B x = rhs` in-place.
@@ -1540,7 +1639,7 @@ impl LuFactor {
         if self.num_row == 0 || rhs.count == 0 {
             return;
         }
-        let mode_l = self.choose_mode(rhs.density(), history_density);
+        let mode_l = self.choose_mode_first(rhs.density(), history_density);
         match mode_l {
             SolveMode::HyperSparse => self.ftran_l_hyper(rhs),
             SolveMode::Sparse => self.ftran_l_sparse(rhs),
@@ -1556,13 +1655,26 @@ impl LuFactor {
             self.choose_mode(rhs.density(), history_density)
         };
         match mode_u {
-            SolveMode::HyperSparse => self.ftran_u_hyper(rhs),
-            SolveMode::Sparse => self.ftran_u_sparse(rhs),
-            SolveMode::Dense => self.ftran_u_dense(rhs),
-        }
-
-        if self.has_col_perm {
-            self.apply_perm_inv(rhs);
+            SolveMode::HyperSparse => {
+                self.ftran_u_hyper(rhs);
+                if self.has_col_perm {
+                    self.apply_perm_inv(rhs);
+                }
+            }
+            SolveMode::Sparse => {
+                self.ftran_u_sparse(rhs);
+                if self.has_col_perm {
+                    self.apply_perm_inv(rhs);
+                }
+            }
+            SolveMode::Dense => {
+                self.ftran_u_dense_values(rhs);
+                if self.has_col_perm {
+                    self.apply_perm_inv_and_reindex(rhs);
+                } else {
+                    reindex(rhs);
+                }
+            }
         }
     }
 
@@ -1575,7 +1687,7 @@ impl LuFactor {
             self.apply_perm_fwd(rhs);
         }
 
-        let mode_u = self.choose_mode(rhs.density(), history_density);
+        let mode_u = self.choose_mode_first(rhs.density(), history_density);
         match mode_u {
             SolveMode::HyperSparse => self.btran_u_hyper(rhs),
             SolveMode::Sparse => self.btran_u_sparse(rhs),
@@ -1609,7 +1721,7 @@ impl LuFactor {
             mid.clear();
             return;
         }
-        let mode_l = self.choose_mode(rhs.density(), history_density);
+        let mode_l = self.choose_mode_first(rhs.density(), history_density);
         match mode_l {
             SolveMode::HyperSparse => self.ftran_l_hyper(rhs),
             SolveMode::Sparse => self.ftran_l_sparse(rhs),
@@ -1627,13 +1739,26 @@ impl LuFactor {
             self.choose_mode(rhs.density(), history_density)
         };
         match mode_u {
-            SolveMode::HyperSparse => self.ftran_u_hyper(rhs),
-            SolveMode::Sparse => self.ftran_u_sparse(rhs),
-            SolveMode::Dense => self.ftran_u_dense(rhs),
-        }
-
-        if self.has_col_perm {
-            self.apply_perm_inv(rhs);
+            SolveMode::HyperSparse => {
+                self.ftran_u_hyper(rhs);
+                if self.has_col_perm {
+                    self.apply_perm_inv(rhs);
+                }
+            }
+            SolveMode::Sparse => {
+                self.ftran_u_sparse(rhs);
+                if self.has_col_perm {
+                    self.apply_perm_inv(rhs);
+                }
+            }
+            SolveMode::Dense => {
+                self.ftran_u_dense_values(rhs);
+                if self.has_col_perm {
+                    self.apply_perm_inv_and_reindex(rhs);
+                } else {
+                    reindex(rhs);
+                }
+            }
         }
     }
 
@@ -1653,7 +1778,7 @@ impl LuFactor {
             self.apply_perm_fwd(rhs);
         }
 
-        let mode_u = self.choose_mode(rhs.density(), history_density);
+        let mode_u = self.choose_mode_first(rhs.density(), history_density);
         match mode_u {
             SolveMode::HyperSparse => self.btran_u_hyper(rhs),
             SolveMode::Sparse => self.btran_u_sparse(rhs),
@@ -1698,8 +1823,9 @@ impl LuFactor {
         let mut dot = 0.0;
         let scale = -u_pp;
         let eta_start = self.pf_index.len();
-        for k in 0..btran_u_ep.count {
-            let i = btran_u_ep.index[k];
+        self.pf_index.reserve(btran_u_ep.count);
+        self.pf_value.reserve(btran_u_ep.count);
+        for &i in &btran_u_ep.index[..btran_u_ep.count] {
             if i != p {
                 let eta_i = scale * btran_u_ep.array[i];
                 dot += eta_i * aq_mid.array[i];
@@ -1846,8 +1972,9 @@ impl LuFactor {
 
         let new_u_start = self.u_index.len();
         self.u_start.push(new_u_start);
-        for k in 0..spike.count {
-            let i = spike.index[k];
+        self.u_index.reserve(spike.count);
+        self.u_value.reserve(spike.count);
+        for &i in &spike.index[..spike.count] {
             if i == p {
                 continue;
             }
@@ -1867,6 +1994,15 @@ impl LuFactor {
         self.ur_start.push(new_ur_start);
         self.ur_lastp.push(new_ur_start);
         self.ur_cap.push(new_ur_start);
+        assert!(new_u_end <= u32::MAX as usize && new_ur_start <= u32::MAX as usize);
+        self.u_meta.push(UPivMeta {
+            pivot: p as i32,
+            u_start: new_u_start as u32,
+            u_end: new_u_end as u32,
+            ur_start: new_ur_start as u32,
+            ur_end: new_ur_start as u32,
+            inv: 1.0 / new_pivot,
+        });
 
         for t in new_u_start..new_u_end {
             let i = self.u_index[t] as usize;
@@ -1893,6 +2029,7 @@ impl LuFactor {
                 self.u_index[pos] = self.u_index[last];
                 self.u_value[pos] = self.u_value[last];
                 self.u_lastp[k_j] = last;
+                self.u_meta[k_j].u_end = last as u32;
                 if last == us && self.u_pivot_value[k_j] == 1.0 {
                     self.u_col_stale += 1;
                 }
@@ -1913,6 +2050,7 @@ impl LuFactor {
                 self.ur_index[pos] = self.ur_index[last];
                 self.ur_value[pos] = self.ur_value[last];
                 self.ur_lastp[k_i] = last;
+                self.u_meta[k_i].ur_end = last as u32;
                 if last == rs && self.u_pivot_value[k_i] == 1.0 {
                     self.ur_nontrivial.remove(k_i);
                 }
@@ -1926,10 +2064,13 @@ impl LuFactor {
         self.u_pivot_index[p_logic] = -1;
         self.u_lastp[p_logic] = u_s;
         self.ur_lastp[p_logic] = ur_s;
+        self.u_meta[p_logic].pivot = -1;
+        self.u_meta[p_logic].u_end = u_s as u32;
+        self.u_meta[p_logic].ur_end = ur_s as u32;
 
         // Existing U columns can only lose entries between rebuilds. Compact
-        // in batches so traversal costs at most twice the live column count.
-        if self.u_col_stale > 0 && self.u_col_stale * 2 >= self.u_col_nontrivial.len() {
+        // in batches so stale `-1` pivots stay below 25% of `u_col_nontrivial`.
+        if self.u_col_stale >= 16 && self.u_col_stale * 4 >= self.u_col_nontrivial.len() {
             self.u_col_nontrivial.retain(|&step| {
                 let k = step as usize;
                 self.u_pivot_index[k] >= 0
@@ -1949,6 +2090,7 @@ impl LuFactor {
             self.ur_index[end] = col_idx;
             self.ur_value[end] = val;
             self.ur_lastp[row_logic] = end + 1;
+            self.u_meta[row_logic].ur_end = (end + 1) as u32;
             return;
         }
         // Relocate row to the end of `ur_index`/`ur_value` with 2x growth.
@@ -1956,6 +2098,7 @@ impl LuFactor {
         let old_len = end - old_start;
         let new_cap_len = (old_len * 2).max(UR_EXTRA_SLACK) + 1;
         let new_start = self.ur_index.len();
+        assert!(new_start + new_cap_len <= u32::MAX as usize);
         self.ur_index.resize(new_start + new_cap_len, 0);
         self.ur_value.resize(new_start + new_cap_len, 0.0);
         self.ur_index.copy_within(old_start..end, new_start);
@@ -1965,6 +2108,8 @@ impl LuFactor {
         self.ur_start[row_logic] = new_start;
         self.ur_lastp[row_logic] = new_start + old_len + 1;
         self.ur_cap[row_logic] = new_start + new_cap_len;
+        self.u_meta[row_logic].ur_start = new_start as u32;
+        self.u_meta[row_logic].ur_end = (new_start + old_len + 1) as u32;
     }
 
     #[inline]
@@ -1972,8 +2117,27 @@ impl LuFactor {
         ((self.hyper_current_density * self.num_row as f64) as usize).max(8)
     }
 
+    /// First-stage triangular solve (`ftran_l` / `btran_u`) matches HiGHS
+    /// (`kHyperFtranL = kHyperBtranU = 0.15` vs `kHyperFtranU = kHyperBtranL = 0.10`),
+    /// while still respecting `hyper_history_density == 0.0` when hyper-sparse is disabled.
+    #[inline]
+    fn choose_mode_first(&self, cur_density: f64, history_density: f64) -> SolveMode {
+        let boosted_history = (self.hyper_history_density * 1.5).min(0.99);
+        self.choose_mode_with_history(cur_density, history_density, boosted_history)
+    }
+
     #[inline]
     fn choose_mode(&self, cur_density: f64, history_density: f64) -> SolveMode {
+        self.choose_mode_with_history(cur_density, history_density, self.hyper_history_density)
+    }
+
+    #[inline]
+    fn choose_mode_with_history(
+        &self,
+        cur_density: f64,
+        history_density: f64,
+        hyper_hist: f64,
+    ) -> SolveMode {
         // Full primal/dual recomputations explicitly request dense arithmetic with 1.0.
         // A rolling history below that need not force a sparse large RHS into a dense scan.
         let dense_history = if self.num_row >= 10_000 {
@@ -1984,9 +2148,9 @@ impl LuFactor {
         // A single sparse outlier can still use reach when the rolling
         // history is near the cutoff. The symbolic budget bounds a bad guess.
         let history_limit = if cur_density < self.hyper_current_density * 0.25 {
-            self.hyper_history_density * 1.25
+            hyper_hist * 1.25
         } else {
-            self.hyper_history_density
+            hyper_hist
         };
         if cur_density < self.hyper_current_density
             && history_density < history_limit
@@ -2090,6 +2254,35 @@ impl LuFactor {
         }
     }
 
+    /// Apply `x = Q^T * rhs` (`x[j] = rhs[col_to_row[j]]`) and rebuild `rhs.index`
+    /// in a single sequential pass, avoiding a separate `reindex` + index-remap pass
+    /// after `ftran_u_dense_values`.
+    fn apply_perm_inv_and_reindex(&mut self, rhs: &mut SparseVec) {
+        let m = self.num_row;
+        assert!(rhs.array.len() >= m && rhs.index.len() >= m);
+        assert!(self.col_to_row.len() >= m && self.perm_val.len() >= m);
+        let arr = rhs.array.as_mut_slice();
+        let idx = rhs.index.as_mut_slice();
+        let col_to_row = self.col_to_row.as_slice();
+        let perm_val = self.perm_val.as_mut_slice();
+        perm_val[..m].copy_from_slice(&arr[..m]);
+        let mut cnt = 0usize;
+        // SAFETY: All slices have length >= m and `col_to_row` is a permutation of `0..m`.
+        unsafe {
+            for j in 0..m {
+                let r = *col_to_row.get_unchecked(j) as usize;
+                debug_assert!(r < m);
+                let v = *perm_val.get_unchecked(r);
+                *arr.get_unchecked_mut(j) = v;
+                if v != 0.0 {
+                    *idx.get_unchecked_mut(cnt) = j;
+                    cnt += 1;
+                }
+            }
+        }
+        rhs.count = cnt;
+    }
+
     // -------------------------------------------------------------------------
     // FTRAN L: solve L y = rhs
     // -------------------------------------------------------------------------
@@ -2111,12 +2304,11 @@ impl LuFactor {
 
     fn ftran_l_sparse(&self, rhs: &mut SparseVec) {
         mark_support(rhs);
-        for &step in self.l_nonempty.iter() {
-            let k = step as usize;
-            let p = self.l_pivot_index[k] as usize;
+        for &span in &self.l_nonempty {
+            let p = span.pivot as usize;
             let x = rhs.array[p];
             if x != 0.0 {
-                for t in self.l_start[k]..self.l_start[k + 1] {
+                for t in span.start as usize..span.end as usize {
                     scatter(rhs, self.l_index[t] as usize, x * self.l_value[t]);
                 }
             }
@@ -2130,35 +2322,38 @@ impl LuFactor {
         }
         let m = self.num_row;
         assert!(rhs.array.len() >= m);
-        assert!(self.l_pivot_index.len() >= m && self.l_start.len() > m);
         assert_eq!(self.l_index.len(), self.l_value.len());
 
         let arr = rhs.array.as_mut_slice();
-        let l_piv = self.l_pivot_index.as_slice();
-        let l_start = self.l_start.as_slice();
         let l_index = self.l_index.as_slice();
         let l_value = self.l_value.as_slice();
 
-        // SAFETY: Every `k` in `l_nonempty` satisfies `k < m`, `l_piv[k] < m`, `l_index[t] < m`, `l_start[k+1] <= l_index.len()`.
+        // SAFETY: Every `span` in `l_nonempty` satisfies `span.pivot < m`,
+        // `span.end <= l_index.len() == l_value.len()`, and `l_index[t] < m` with distinct rows per column.
         unsafe {
-            for &k_u32 in &self.l_nonempty {
-                let k = k_u32 as usize;
-                let p = *l_piv.get_unchecked(k) as usize;
+            for &span in &self.l_nonempty {
+                let p = span.pivot as usize;
                 debug_assert!(p < m);
                 let val = *arr.get_unchecked(p);
                 if val != 0.0 {
-                    let start = *l_start.get_unchecked(k);
-                    let end = *l_start.get_unchecked(k + 1);
-                    let mut t = start;
+                    let mut t = span.start as usize;
+                    let end = span.end as usize;
                     while t + 4 <= end {
                         let r0 = *l_index.get_unchecked(t) as usize;
                         let r1 = *l_index.get_unchecked(t + 1) as usize;
                         let r2 = *l_index.get_unchecked(t + 2) as usize;
                         let r3 = *l_index.get_unchecked(t + 3) as usize;
-                        *arr.get_unchecked_mut(r0) -= val * *l_value.get_unchecked(t);
-                        *arr.get_unchecked_mut(r1) -= val * *l_value.get_unchecked(t + 1);
-                        *arr.get_unchecked_mut(r2) -= val * *l_value.get_unchecked(t + 2);
-                        *arr.get_unchecked_mut(r3) -= val * *l_value.get_unchecked(t + 3);
+                        debug_assert!(
+                            r0 != r1 && r0 != r2 && r0 != r3 && r1 != r2 && r1 != r3 && r2 != r3
+                        );
+                        let a0 = *arr.get_unchecked(r0) - val * *l_value.get_unchecked(t);
+                        let a1 = *arr.get_unchecked(r1) - val * *l_value.get_unchecked(t + 1);
+                        let a2 = *arr.get_unchecked(r2) - val * *l_value.get_unchecked(t + 2);
+                        let a3 = *arr.get_unchecked(r3) - val * *l_value.get_unchecked(t + 3);
+                        *arr.get_unchecked_mut(r0) = a0;
+                        *arr.get_unchecked_mut(r1) = a1;
+                        *arr.get_unchecked_mut(r2) = a2;
+                        *arr.get_unchecked_mut(r3) = a3;
                         t += 4;
                     }
                     while t < end {
@@ -2221,18 +2416,36 @@ impl LuFactor {
         if !maintain_index {
             // SAFETY: `pf_piv[t] < m`, `pf_index[k] < m`, `pf_start[t+1] <= pf_index.len()`.
             unsafe {
+                let mut start = *pf_start.get_unchecked(0);
                 for t in 0..num_ft {
-                    let p = *pf_piv.get_unchecked(t) as usize;
-                    let start = *pf_start.get_unchecked(t);
                     let end = *pf_start.get_unchecked(t + 1);
-                    let mut dot = 0.0;
-                    for k in start..end {
+                    let mut dot0 = 0.0;
+                    let mut dot1 = 0.0;
+                    let mut dot2 = 0.0;
+                    let mut dot3 = 0.0;
+                    let mut k = start;
+                    while k + 4 <= end {
+                        let r0 = *pf_index.get_unchecked(k) as usize;
+                        let r1 = *pf_index.get_unchecked(k + 1) as usize;
+                        let r2 = *pf_index.get_unchecked(k + 2) as usize;
+                        let r3 = *pf_index.get_unchecked(k + 3) as usize;
+                        dot0 += *pf_value.get_unchecked(k) * *arr.get_unchecked(r0);
+                        dot1 += *pf_value.get_unchecked(k + 1) * *arr.get_unchecked(r1);
+                        dot2 += *pf_value.get_unchecked(k + 2) * *arr.get_unchecked(r2);
+                        dot3 += *pf_value.get_unchecked(k + 3) * *arr.get_unchecked(r3);
+                        k += 4;
+                    }
+                    let mut dot = (dot0 + dot1) + (dot2 + dot3);
+                    while k < end {
                         let row = *pf_index.get_unchecked(k) as usize;
                         dot += *pf_value.get_unchecked(k) * *arr.get_unchecked(row);
+                        k += 1;
                     }
                     if dot != 0.0 {
+                        let p = *pf_piv.get_unchecked(t) as usize;
                         *arr.get_unchecked_mut(p) -= dot;
                     }
+                    start = end;
                 }
             }
             return;
@@ -2247,16 +2460,33 @@ impl LuFactor {
             for k in 0..cnt {
                 *marks.get_unchecked_mut(*idx.get_unchecked(k)) = 1;
             }
+            let mut start = *pf_start.get_unchecked(0);
             for t in 0..num_ft {
-                let p = *pf_piv.get_unchecked(t) as usize;
-                let start = *pf_start.get_unchecked(t);
                 let end = *pf_start.get_unchecked(t + 1);
-                let mut dot = 0.0;
-                for k in start..end {
+                let mut dot0 = 0.0;
+                let mut dot1 = 0.0;
+                let mut dot2 = 0.0;
+                let mut dot3 = 0.0;
+                let mut k = start;
+                while k + 4 <= end {
+                    let r0 = *pf_index.get_unchecked(k) as usize;
+                    let r1 = *pf_index.get_unchecked(k + 1) as usize;
+                    let r2 = *pf_index.get_unchecked(k + 2) as usize;
+                    let r3 = *pf_index.get_unchecked(k + 3) as usize;
+                    dot0 += *pf_value.get_unchecked(k) * *arr.get_unchecked(r0);
+                    dot1 += *pf_value.get_unchecked(k + 1) * *arr.get_unchecked(r1);
+                    dot2 += *pf_value.get_unchecked(k + 2) * *arr.get_unchecked(r2);
+                    dot3 += *pf_value.get_unchecked(k + 3) * *arr.get_unchecked(r3);
+                    k += 4;
+                }
+                let mut dot = (dot0 + dot1) + (dot2 + dot3);
+                while k < end {
                     let row = *pf_index.get_unchecked(k) as usize;
                     dot += *pf_value.get_unchecked(k) * *arr.get_unchecked(row);
+                    k += 1;
                 }
                 if dot != 0.0 {
+                    let p = *pf_piv.get_unchecked(t) as usize;
                     *arr.get_unchecked_mut(p) -= dot;
                     if *marks.get_unchecked(p) == 0 {
                         *marks.get_unchecked_mut(p) = 1;
@@ -2264,6 +2494,7 @@ impl LuFactor {
                         cnt += 1;
                     }
                 }
+                start = end;
             }
             for k in 0..cnt {
                 *marks.get_unchecked_mut(*idx.get_unchecked(k)) = 0;
@@ -2317,50 +2548,53 @@ impl LuFactor {
     }
 
     fn ftran_u_dense(&self, rhs: &mut SparseVec) {
+        self.ftran_u_dense_values(rhs);
+        reindex(rhs);
+    }
+
+    fn ftran_u_dense_values(&self, rhs: &mut SparseVec) {
         let m = self.num_row;
         let upc = self.u_pivot_count;
-        assert!(rhs.array.len() >= m && rhs.index.len() >= m);
-        assert!(
-            self.u_pivot_index.len() >= upc
-                && self.u_pivot_inv.len() >= upc
-                && self.u_start.len() >= upc
-                && self.u_lastp.len() >= upc
-        );
+        assert!(rhs.array.len() >= m);
+        assert!(self.u_meta.len() >= upc);
         assert_eq!(self.u_index.len(), self.u_value.len());
 
         let arr = rhs.array.as_mut_slice();
-        let u_piv = self.u_pivot_index.as_slice();
-        let u_piv_inv = self.u_pivot_inv.as_slice();
-        let u_start = self.u_start.as_slice();
-        let u_lastp = self.u_lastp.as_slice();
+        let u_meta = self.u_meta.as_slice();
         let u_index = self.u_index.as_slice();
         let u_value = self.u_value.as_slice();
 
-        // SAFETY: Every `k` in `u_col_nontrivial` satisfies `k < upc`, non-negative `u_piv[k] < m`, `u_index[t] < m`, `u_lastp[k] <= u_index.len()`.
+        // SAFETY: Every `k` in `u_col_nontrivial` satisfies `k < upc`, non-negative `u_meta[k].pivot < m`,
+        // `u_index[t] < m` with distinct row indices per column, `u_meta[k].u_end <= u_index.len()`.
         unsafe {
             for &k_u32 in self.u_col_nontrivial.iter().rev() {
-                let k = k_u32 as usize;
-                let p_i32 = *u_piv.get_unchecked(k);
-                if p_i32 < 0 {
+                let meta = *u_meta.get_unchecked(k_u32 as usize);
+                if meta.pivot < 0 {
                     continue;
                 }
-                let p = p_i32 as usize;
+                let p = meta.pivot as usize;
                 let val = *arr.get_unchecked(p);
                 if val != 0.0 {
-                    let x = val * *u_piv_inv.get_unchecked(k);
+                    let x = val * meta.inv;
                     *arr.get_unchecked_mut(p) = x;
-                    let start = *u_start.get_unchecked(k);
-                    let end = *u_lastp.get_unchecked(k);
-                    let mut t = start;
+                    let mut t = meta.u_start as usize;
+                    let end = meta.u_end as usize;
                     while t + 4 <= end {
                         let r0 = *u_index.get_unchecked(t) as usize;
                         let r1 = *u_index.get_unchecked(t + 1) as usize;
                         let r2 = *u_index.get_unchecked(t + 2) as usize;
                         let r3 = *u_index.get_unchecked(t + 3) as usize;
-                        *arr.get_unchecked_mut(r0) -= x * *u_value.get_unchecked(t);
-                        *arr.get_unchecked_mut(r1) -= x * *u_value.get_unchecked(t + 1);
-                        *arr.get_unchecked_mut(r2) -= x * *u_value.get_unchecked(t + 2);
-                        *arr.get_unchecked_mut(r3) -= x * *u_value.get_unchecked(t + 3);
+                        debug_assert!(
+                            r0 != r1 && r0 != r2 && r0 != r3 && r1 != r2 && r1 != r3 && r2 != r3
+                        );
+                        let a0 = *arr.get_unchecked(r0) - x * *u_value.get_unchecked(t);
+                        let a1 = *arr.get_unchecked(r1) - x * *u_value.get_unchecked(t + 1);
+                        let a2 = *arr.get_unchecked(r2) - x * *u_value.get_unchecked(t + 2);
+                        let a3 = *arr.get_unchecked(r3) - x * *u_value.get_unchecked(t + 3);
+                        *arr.get_unchecked_mut(r0) = a0;
+                        *arr.get_unchecked_mut(r1) = a1;
+                        *arr.get_unchecked_mut(r2) = a2;
+                        *arr.get_unchecked_mut(r3) = a3;
                         t += 4;
                     }
                     while t < end {
@@ -2371,7 +2605,6 @@ impl LuFactor {
                 }
             }
         }
-        reindex(rhs);
     }
 
     // -------------------------------------------------------------------------
@@ -2422,52 +2655,73 @@ impl LuFactor {
         let m = self.num_row;
         let upc = self.u_pivot_count;
         assert!(rhs.array.len() >= m);
-        assert!(
-            self.u_pivot_index.len() >= upc
-                && self.u_pivot_inv.len() >= upc
-                && self.ur_start.len() >= upc
-                && self.ur_lastp.len() >= upc
-        );
+        assert!(self.u_meta.len() >= upc);
         assert_eq!(self.ur_index.len(), self.ur_value.len());
 
         let arr = rhs.array.as_mut_slice();
-        let u_piv = self.u_pivot_index.as_slice();
-        let u_piv_inv = self.u_pivot_inv.as_slice();
-        let ur_start = self.ur_start.as_slice();
-        let ur_lastp = self.ur_lastp.as_slice();
+        let u_meta = self.u_meta.as_slice();
         let ur_index = self.ur_index.as_slice();
         let ur_value = self.ur_value.as_slice();
 
-        // SAFETY: Non-negative `u_piv[k] < m`, `ur_index[t] < m`, `ur_lastp[k] <= ur_index.len()`.
+        let words = self.ur_nontrivial.words.as_slice();
+        let summary = self.ur_nontrivial.summary.as_slice();
+        // SAFETY: Non-negative `u_meta[k].pivot < m`, `ur_index[t] < m` with distinct col indices per row,
+        // `u_meta[k].ur_end <= ur_index.len()`, every set bit in `summary`/`words` maps to a valid `k < upc`.
         unsafe {
-            for k in self.ur_nontrivial.iter() {
-                let p_i32 = *u_piv.get_unchecked(k);
-                if p_i32 < 0 {
-                    continue;
-                }
-                let p = p_i32 as usize;
-                let val = *arr.get_unchecked(p);
-                if val != 0.0 {
-                    let x = val * *u_piv_inv.get_unchecked(k);
-                    *arr.get_unchecked_mut(p) = x;
-                    let start = *ur_start.get_unchecked(k);
-                    let end = *ur_lastp.get_unchecked(k);
-                    let mut t = start;
-                    while t + 4 <= end {
-                        let c0 = *ur_index.get_unchecked(t) as usize;
-                        let c1 = *ur_index.get_unchecked(t + 1) as usize;
-                        let c2 = *ur_index.get_unchecked(t + 2) as usize;
-                        let c3 = *ur_index.get_unchecked(t + 3) as usize;
-                        *arr.get_unchecked_mut(c0) -= x * *ur_value.get_unchecked(t);
-                        *arr.get_unchecked_mut(c1) -= x * *ur_value.get_unchecked(t + 1);
-                        *arr.get_unchecked_mut(c2) -= x * *ur_value.get_unchecked(t + 2);
-                        *arr.get_unchecked_mut(c3) -= x * *ur_value.get_unchecked(t + 3);
-                        t += 4;
-                    }
-                    while t < end {
-                        let col = *ur_index.get_unchecked(t) as usize;
-                        *arr.get_unchecked_mut(col) -= x * *ur_value.get_unchecked(t);
-                        t += 1;
+            for (sblock, &sword_init) in summary.iter().enumerate() {
+                let mut sword = sword_init;
+                while sword != 0 {
+                    let b = sword.trailing_zeros() as usize;
+                    sword &= sword - 1;
+                    let block = (sblock << 6) + b;
+                    let mut word = *words.get_unchecked(block);
+                    let base = block << 6;
+                    while word != 0 {
+                        let bit = word.trailing_zeros() as usize;
+                        word &= word - 1;
+                        let meta = *u_meta.get_unchecked(base + bit);
+                        if meta.pivot < 0 {
+                            continue;
+                        }
+                        let p = meta.pivot as usize;
+                        let val = *arr.get_unchecked(p);
+                        if val != 0.0 {
+                            let x = val * meta.inv;
+                            *arr.get_unchecked_mut(p) = x;
+                            let mut t = meta.ur_start as usize;
+                            let end = meta.ur_end as usize;
+                            while t + 4 <= end {
+                                let c0 = *ur_index.get_unchecked(t) as usize;
+                                let c1 = *ur_index.get_unchecked(t + 1) as usize;
+                                let c2 = *ur_index.get_unchecked(t + 2) as usize;
+                                let c3 = *ur_index.get_unchecked(t + 3) as usize;
+                                debug_assert!(
+                                    c0 != c1
+                                        && c0 != c2
+                                        && c0 != c3
+                                        && c1 != c2
+                                        && c1 != c3
+                                        && c2 != c3
+                                );
+                                let a0 = *arr.get_unchecked(c0) - x * *ur_value.get_unchecked(t);
+                                let a1 =
+                                    *arr.get_unchecked(c1) - x * *ur_value.get_unchecked(t + 1);
+                                let a2 =
+                                    *arr.get_unchecked(c2) - x * *ur_value.get_unchecked(t + 2);
+                                let a3 =
+                                    *arr.get_unchecked(c3) - x * *ur_value.get_unchecked(t + 3);
+                                *arr.get_unchecked_mut(c0) = a0;
+                                *arr.get_unchecked_mut(c1) = a1;
+                                *arr.get_unchecked_mut(c2) = a2;
+                                *arr.get_unchecked_mut(c3) = a3;
+                                t += 4;
+                            }
+                            while t < end {
+                                let col = *ur_index.get_unchecked(t) as usize;
+                                *arr.get_unchecked_mut(col) -= x * *ur_value.get_unchecked(t);
+                                t += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -2520,19 +2774,45 @@ impl LuFactor {
         let pf_value = self.pf_value.as_slice();
 
         if !maintain_index {
-            // SAFETY: `pf_piv[t] < m`, `pf_index[k] < m`, `pf_start[t+1] <= pf_index.len()`.
+            // SAFETY: `pf_piv[t] < m`, `pf_index[k] < m` with distinct entries per ETA, `pf_start[t+1] <= pf_index.len()`.
             unsafe {
+                let mut end = *pf_start.get_unchecked(num_ft);
                 for t in (0..num_ft).rev() {
+                    let start = *pf_start.get_unchecked(t);
                     let p = *pf_piv.get_unchecked(t) as usize;
                     let val = *arr.get_unchecked(p);
                     if val != 0.0 {
-                        let start = *pf_start.get_unchecked(t);
-                        let end = *pf_start.get_unchecked(t + 1);
-                        for k in start..end {
+                        let mut k = start;
+                        while k + 4 <= end {
+                            let j0 = *pf_index.get_unchecked(k) as usize;
+                            let j1 = *pf_index.get_unchecked(k + 1) as usize;
+                            let j2 = *pf_index.get_unchecked(k + 2) as usize;
+                            let j3 = *pf_index.get_unchecked(k + 3) as usize;
+                            debug_assert!(
+                                j0 != j1
+                                    && j0 != j2
+                                    && j0 != j3
+                                    && j1 != j2
+                                    && j1 != j3
+                                    && j2 != j3
+                            );
+                            let a0 = *arr.get_unchecked(j0) - val * *pf_value.get_unchecked(k);
+                            let a1 = *arr.get_unchecked(j1) - val * *pf_value.get_unchecked(k + 1);
+                            let a2 = *arr.get_unchecked(j2) - val * *pf_value.get_unchecked(k + 2);
+                            let a3 = *arr.get_unchecked(j3) - val * *pf_value.get_unchecked(k + 3);
+                            *arr.get_unchecked_mut(j0) = a0;
+                            *arr.get_unchecked_mut(j1) = a1;
+                            *arr.get_unchecked_mut(j2) = a2;
+                            *arr.get_unchecked_mut(j3) = a3;
+                            k += 4;
+                        }
+                        while k < end {
                             let j = *pf_index.get_unchecked(k) as usize;
                             *arr.get_unchecked_mut(j) -= val * *pf_value.get_unchecked(k);
+                            k += 1;
                         }
                     }
+                    end = start;
                 }
             }
             return;
@@ -2591,12 +2871,11 @@ impl LuFactor {
 
     fn btran_l_sparse(&self, rhs: &mut SparseVec) {
         mark_support(rhs);
-        for &step in self.lr_nonempty.iter().rev() {
-            let k = step as usize;
-            let p = self.l_pivot_index[k] as usize;
+        for &span in self.lr_nonempty.iter().rev() {
+            let p = span.pivot as usize;
             let x = rhs.array[p];
             if x != 0.0 {
-                for t in self.lr_start[k]..self.lr_start[k + 1] {
+                for t in span.start as usize..span.end as usize {
                     scatter(rhs, self.lr_index[t] as usize, x * self.lr_value[t]);
                 }
             }
@@ -2607,34 +2886,37 @@ impl LuFactor {
     fn btran_l_dense(&self, rhs: &mut SparseVec) {
         let m = self.num_row;
         assert!(rhs.array.len() >= m && rhs.index.len() >= m);
-        assert!(self.l_pivot_index.len() >= m && self.lr_start.len() > m);
         assert_eq!(self.lr_index.len(), self.lr_value.len());
 
         let arr = rhs.array.as_mut_slice();
-        let l_piv = self.l_pivot_index.as_slice();
-        let lr_start = self.lr_start.as_slice();
         let lr_index = self.lr_index.as_slice();
         let lr_value = self.lr_value.as_slice();
 
-        // SAFETY: Every `k` in `lr_nonempty` satisfies `k < m`, `l_piv[k] < m`, `lr_index[t] < m`, `lr_start[k+1] <= lr_index.len()`.
+        // SAFETY: Every `span` in `lr_nonempty` satisfies `span.pivot < m`,
+        // `span.end <= lr_index.len() == lr_value.len()`, and `lr_index[t] < m` with distinct cols per row.
         unsafe {
-            for &k_u32 in self.lr_nonempty.iter().rev() {
-                let k = k_u32 as usize;
-                let p = *l_piv.get_unchecked(k) as usize;
+            for &span in self.lr_nonempty.iter().rev() {
+                let p = span.pivot as usize;
                 let val = *arr.get_unchecked(p);
                 if val != 0.0 {
-                    let start = *lr_start.get_unchecked(k);
-                    let end = *lr_start.get_unchecked(k + 1);
-                    let mut t = start;
+                    let mut t = span.start as usize;
+                    let end = span.end as usize;
                     while t + 4 <= end {
                         let c0 = *lr_index.get_unchecked(t) as usize;
                         let c1 = *lr_index.get_unchecked(t + 1) as usize;
                         let c2 = *lr_index.get_unchecked(t + 2) as usize;
                         let c3 = *lr_index.get_unchecked(t + 3) as usize;
-                        *arr.get_unchecked_mut(c0) -= val * *lr_value.get_unchecked(t);
-                        *arr.get_unchecked_mut(c1) -= val * *lr_value.get_unchecked(t + 1);
-                        *arr.get_unchecked_mut(c2) -= val * *lr_value.get_unchecked(t + 2);
-                        *arr.get_unchecked_mut(c3) -= val * *lr_value.get_unchecked(t + 3);
+                        debug_assert!(
+                            c0 != c1 && c0 != c2 && c0 != c3 && c1 != c2 && c1 != c3 && c2 != c3
+                        );
+                        let a0 = *arr.get_unchecked(c0) - val * *lr_value.get_unchecked(t);
+                        let a1 = *arr.get_unchecked(c1) - val * *lr_value.get_unchecked(t + 1);
+                        let a2 = *arr.get_unchecked(c2) - val * *lr_value.get_unchecked(t + 2);
+                        let a3 = *arr.get_unchecked(c3) - val * *lr_value.get_unchecked(t + 3);
+                        *arr.get_unchecked_mut(c0) = a0;
+                        *arr.get_unchecked_mut(c1) = a1;
+                        *arr.get_unchecked_mut(c2) = a2;
+                        *arr.get_unchecked_mut(c3) = a3;
                         t += 4;
                     }
                     while t < end {
@@ -2655,27 +2937,41 @@ impl LuFactor {
 pub fn copy_solve_rhs(dst: &mut SparseVec, src: &[f64]) {
     debug_assert_eq!(dst.size, src.len());
     let n = src.len();
-    dst.array[..n].copy_from_slice(src);
+    assert!(dst.array.len() >= n && dst.index.len() >= n);
     dst.packed = false;
-    let index = &mut dst.index[..n];
+    let dst_arr = dst.array.as_mut_slice();
+    let dst_idx = dst.index.as_mut_slice();
     let mut count = 0usize;
-    for (row, &value) in src.iter().enumerate() {
-        if value != 0.0 {
-            index[count] = row;
-            count += 1;
+    // SAFETY: `dst_arr.len() >= n`, `dst_idx.len() >= n`, `count <= row < n`.
+    unsafe {
+        for (row, &value) in src.iter().enumerate() {
+            *dst_arr.get_unchecked_mut(row) = value;
+            if value != 0.0 {
+                *dst_idx.get_unchecked_mut(count) = row;
+                count += 1;
+            }
         }
     }
     dst.count = count;
 }
 
+#[inline]
 fn reindex(rhs: &mut SparseVec) {
-    rhs.count = 0;
-    for (row, &value) in rhs.array.iter().enumerate() {
-        if value != 0.0 {
-            rhs.index[rhs.count] = row;
-            rhs.count += 1;
+    let n = rhs.array.len();
+    assert!(rhs.index.len() >= n);
+    let arr = rhs.array.as_slice();
+    let idx = rhs.index.as_mut_slice();
+    let mut count = 0usize;
+    // SAFETY: `idx.len() >= n` and `count <= row < n`.
+    unsafe {
+        for (row, &value) in arr.iter().enumerate() {
+            if value != 0.0 {
+                *idx.get_unchecked_mut(count) = row;
+                count += 1;
+            }
         }
     }
+    rhs.count = count;
 }
 
 // Marks describe membership, even when several updates cancel a value to zero.
