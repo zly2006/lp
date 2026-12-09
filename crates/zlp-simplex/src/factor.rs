@@ -268,17 +268,19 @@ impl PivotRows {
     }
 }
 
-/// Keep the physical row for scatter and its pivot step for ordering.
-/// Sorting converging branches then compares local keys only.
+/// Keep the physical row for scatter, its pivot step for ordering, and its
+/// cached edge span so the numeric pass never re-reads `start`/`end` arrays.
 #[derive(Clone, Copy, Debug)]
 struct ReachPivot {
     row: u32,
     step: u32,
+    start: u32,
+    end: u32,
 }
 
 #[derive(Clone, Debug, Default)]
 struct TriangularReach {
-    stack: Vec<(ReachPivot, std::ops::Range<usize>)>,
+    stack: Vec<(ReachPivot, u32)>,
     postorder: Vec<ReachPivot>,
 }
 
@@ -343,47 +345,66 @@ impl TriangularReach {
         self.postorder.clear();
         let mut cross_edge = false;
         debug_assert!(self.stack.is_empty());
+        assert!(file.index.len() <= u32::MAX as usize);
+        let m = rhs.array.len();
+        assert!(rhs.index.len() >= m && rhs.marks.len() >= m);
+        assert_eq!(file.index.len(), file.value.len());
+        let f_lookup = file.lookup;
+        let f_start = file.start;
+        let f_end = file.end;
+        let f_index = file.index;
+        let marks = rhs.marks.as_mut_slice();
         for &seed in &rhs.index[..rhs.count] {
-            if rhs.marks[seed] != 0 {
+            if marks[seed] != 0 {
                 continue;
             }
             let mut row = seed as u32;
             loop {
-                rhs.marks[row as usize] = 1;
+                marks[row as usize] = 1;
+                let step = f_lookup[row as usize];
+                let k = step as usize;
+                let start = f_start[k] as u32;
+                let end = f_end[k] as u32;
                 let pivot = ReachPivot {
                     row,
-                    step: file.lookup[row as usize],
+                    step,
+                    start,
+                    end,
                 };
-                let k = pivot.step as usize;
-                let edges = file.start[k]..file.end[k];
+                let edge_len = (end - start) as usize;
                 // A triangular column has distinct children. Its fan-out
                 // alone can exceed the reach budget, before visiting a child.
-                let wide = edges.len() >= limit;
-                if edges.is_empty() {
+                let wide = edge_len >= limit;
+                if edge_len == 0 {
                     self.postorder.push(pivot);
                 } else {
-                    self.stack.push((pivot, edges));
+                    self.stack.push((pivot, start));
                 }
                 if wide || self.stack.len() + self.postorder.len() > limit {
                     for &(pivot, _) in &self.stack {
-                        rhs.marks[pivot.row as usize] = 0;
+                        marks[pivot.row as usize] = 0;
                     }
                     for pivot in &self.postorder {
-                        rhs.marks[pivot.row as usize] = 0;
+                        marks[pivot.row as usize] = 0;
                     }
                     self.stack.clear();
                     return false;
                 }
-                while let Some((parent, edges)) = self.stack.last_mut() {
-                    if let Some(child) = edges.find_map(|t| {
-                        let child = file.index[t];
-                        if rhs.marks[child as usize] == 0 {
-                            Some(child)
-                        } else {
-                            cross_edge = true;
-                            None
+                while let Some((parent, next)) = self.stack.last_mut() {
+                    let mut t = *next;
+                    let end = parent.end;
+                    let mut found = None;
+                    while t < end {
+                        let child = f_index[t as usize];
+                        t += 1;
+                        if marks[child as usize] == 0 {
+                            found = Some(child);
+                            break;
                         }
-                    }) {
+                        cross_edge = true;
+                    }
+                    *next = t;
+                    if let Some(child) = found {
                         row = child;
                         break;
                     }
@@ -407,34 +428,28 @@ impl TriangularReach {
                 self.postorder.sort_unstable_by_key(order);
             }
         }
-        let m = rhs.array.len();
-        assert!(rhs.index.len() >= m && rhs.marks.len() >= m);
-        assert_eq!(file.index.len(), file.value.len());
         let arr = rhs.array.as_mut_slice();
         let idx = rhs.index.as_mut_slice();
         let marks = rhs.marks.as_mut_slice();
-        let f_start = file.start;
-        let f_end = file.end;
-        let f_index = file.index;
         let f_value = file.value;
         let mut count = 0usize;
-        // SAFETY: All pivot rows and edge targets are `< m`, `k < f_start.len().min(f_end.len())`,
-        // `f_end[k] <= f_index.len() == f_value.len()`, and each row in `postorder` is distinct so `count <= m`.
+        // SAFETY: All pivot rows and edge targets are `< m`, `k < inv.len()`,
+        // `pivot.end <= f_index.len() == f_value.len()`, and each row in `postorder` is distinct so `count <= m`.
         unsafe {
             if let Some(inv) = diagonal_inv {
                 for pivot in self.postorder.iter().rev() {
                     let row = pivot.row as usize;
                     *marks.get_unchecked_mut(row) = 0;
-                    let k = pivot.step as usize;
                     let val = *arr.get_unchecked(row);
                     if val != 0.0 {
+                        let k = pivot.step as usize;
                         let x = val * *inv.get_unchecked(k);
                         *arr.get_unchecked_mut(row) = x;
                         if x != 0.0 {
                             *idx.get_unchecked_mut(count) = row;
                             count += 1;
-                            let start = *f_start.get_unchecked(k);
-                            let end = *f_end.get_unchecked(k);
+                            let start = pivot.start as usize;
+                            let end = pivot.end as usize;
                             for t in start..end {
                                 let target = *f_index.get_unchecked(t) as usize;
                                 *arr.get_unchecked_mut(target) -= x * *f_value.get_unchecked(t);
@@ -450,9 +465,8 @@ impl TriangularReach {
                     if x != 0.0 {
                         *idx.get_unchecked_mut(count) = row;
                         count += 1;
-                        let k = pivot.step as usize;
-                        let start = *f_start.get_unchecked(k);
-                        let end = *f_end.get_unchecked(k);
+                        let start = pivot.start as usize;
+                        let end = pivot.end as usize;
                         for t in start..end {
                             let target = *f_index.get_unchecked(t) as usize;
                             *arr.get_unchecked_mut(target) -= x * *f_value.get_unchecked(t);
@@ -1967,8 +1981,9 @@ impl LuFactor {
         if new_pivot != 1.0 {
             self.ur_nontrivial.insert(new_logic);
         }
+        let new_inv = 1.0 / new_pivot;
         self.u_pivot_value.push(new_pivot);
-        self.u_pivot_inv.push(1.0 / new_pivot);
+        self.u_pivot_inv.push(new_inv);
 
         let new_u_start = self.u_index.len();
         self.u_start.push(new_u_start);
@@ -2001,7 +2016,7 @@ impl LuFactor {
             u_end: new_u_end as u32,
             ur_start: new_ur_start as u32,
             ur_end: new_ur_start as u32,
-            inv: 1.0 / new_pivot,
+            inv: new_inv,
         });
 
         for t in new_u_start..new_u_end {
@@ -2023,7 +2038,7 @@ impl LuFactor {
             let k_j = self.u_pivot_lookup[j] as usize;
             let us = self.u_start[k_j];
             let ue = self.u_lastp[k_j];
-            if let Some(rel) = self.u_index[us..ue].iter().position(|&x| x == p_u32) {
+            if let Some(rel) = find_u32(&self.u_index[us..ue], p_u32) {
                 let pos = us + rel;
                 let last = ue - 1;
                 self.u_index[pos] = self.u_index[last];
@@ -2044,7 +2059,7 @@ impl LuFactor {
             let k_i = self.u_pivot_lookup[i] as usize;
             let rs = self.ur_start[k_i];
             let re = self.ur_lastp[k_i];
-            if let Some(rel) = self.ur_index[rs..re].iter().position(|&x| x == p_u32) {
+            if let Some(rel) = find_u32(&self.ur_index[rs..re], p_u32) {
                 let pos = rs + rel;
                 let last = re - 1;
                 self.ur_index[pos] = self.ur_index[last];
@@ -2274,10 +2289,8 @@ impl LuFactor {
                 debug_assert!(r < m);
                 let v = *perm_val.get_unchecked(r);
                 *arr.get_unchecked_mut(j) = v;
-                if v != 0.0 {
-                    *idx.get_unchecked_mut(cnt) = j;
-                    cnt += 1;
-                }
+                *idx.get_unchecked_mut(cnt) = j;
+                cnt += usize::from(v != 0.0);
             }
         }
         rhs.count = cnt;
@@ -2525,25 +2538,43 @@ impl LuFactor {
     }
 
     fn ftran_u_sparse(&self, rhs: &mut SparseVec) {
+        let m = self.num_row;
+        assert!(rhs.array.len() >= m && rhs.index.len() >= m && rhs.marks.len() >= m);
+        assert_eq!(self.u_index.len(), self.u_value.len());
         mark_support(rhs);
+        let arr = rhs.array.as_mut_slice();
+        let idx = rhs.index.as_mut_slice();
+        let marks = rhs.marks.as_mut_slice();
+        let mut cnt = rhs.count;
+        let u_meta = self.u_meta.as_slice();
+        let u_index = self.u_index.as_slice();
+        let u_value = self.u_value.as_slice();
         for &step in self.u_col_nontrivial.iter().rev() {
-            let k = step as usize;
-            let pivot = self.u_pivot_index[k];
-            if pivot < 0 {
+            let meta = u_meta[step as usize];
+            if meta.pivot < 0 {
                 continue;
             }
-            let p = pivot as usize;
-            let val = rhs.array[p];
+            let p = meta.pivot as usize;
+            let val = arr[p];
             if val != 0.0 {
-                let x = val * self.u_pivot_inv[k];
-                rhs.array[p] = x;
+                let x = val * meta.inv;
+                arr[p] = x;
                 if x != 0.0 {
-                    for t in self.u_start[k]..self.u_lastp[k] {
-                        scatter(rhs, self.u_index[t] as usize, x * self.u_value[t]);
+                    let start = meta.u_start as usize;
+                    let end = meta.u_end as usize;
+                    for (&row_u32, &u_val) in u_index[start..end].iter().zip(&u_value[start..end]) {
+                        let row = row_u32 as usize;
+                        arr[row] -= x * u_val;
+                        if marks[row] == 0 {
+                            marks[row] = 1;
+                            idx[cnt] = row;
+                            cnt += 1;
+                        }
                     }
                 }
             }
         }
+        rhs.count = cnt;
         compact_support(rhs);
     }
 
@@ -2630,24 +2661,44 @@ impl LuFactor {
     }
 
     fn btran_u_sparse(&self, rhs: &mut SparseVec) {
+        let m = self.num_row;
+        assert!(rhs.array.len() >= m && rhs.index.len() >= m && rhs.marks.len() >= m);
+        assert_eq!(self.ur_index.len(), self.ur_value.len());
         mark_support(rhs);
+        let arr = rhs.array.as_mut_slice();
+        let idx = rhs.index.as_mut_slice();
+        let marks = rhs.marks.as_mut_slice();
+        let mut cnt = rhs.count;
+        let u_meta = self.u_meta.as_slice();
+        let ur_index = self.ur_index.as_slice();
+        let ur_value = self.ur_value.as_slice();
         for k in self.ur_nontrivial.iter() {
-            let pivot = self.u_pivot_index[k];
-            if pivot < 0 {
+            let meta = u_meta[k];
+            if meta.pivot < 0 {
                 continue;
             }
-            let p = pivot as usize;
-            let val = rhs.array[p];
+            let p = meta.pivot as usize;
+            let val = arr[p];
             if val != 0.0 {
-                let x = val * self.u_pivot_inv[k];
-                rhs.array[p] = x;
+                let x = val * meta.inv;
+                arr[p] = x;
                 if x != 0.0 {
-                    for t in self.ur_start[k]..self.ur_lastp[k] {
-                        scatter(rhs, self.ur_index[t] as usize, x * self.ur_value[t]);
+                    let start = meta.ur_start as usize;
+                    let end = meta.ur_end as usize;
+                    for (&row_u32, &u_val) in ur_index[start..end].iter().zip(&ur_value[start..end])
+                    {
+                        let row = row_u32 as usize;
+                        arr[row] -= x * u_val;
+                        if marks[row] == 0 {
+                            marks[row] = 1;
+                            idx[cnt] = row;
+                            cnt += 1;
+                        }
                     }
                 }
             }
         }
+        rhs.count = cnt;
         compact_support(rhs);
     }
 
@@ -2956,6 +3007,27 @@ pub fn copy_solve_rhs(dst: &mut SparseVec, src: &[f64]) {
 }
 
 #[inline]
+fn find_u32(entries: &[u32], needle: u32) -> Option<usize> {
+    let (chunks, tail) = entries.as_chunks::<8>();
+    for (k, chunk) in chunks.iter().enumerate() {
+        if chunk.contains(&needle) {
+            for (j, &v) in chunk.iter().enumerate() {
+                if v == needle {
+                    return Some(8 * k + j);
+                }
+            }
+        }
+    }
+    let base = 8 * chunks.len();
+    for (j, &v) in tail.iter().enumerate() {
+        if v == needle {
+            return Some(base + j);
+        }
+    }
+    None
+}
+
+#[inline]
 fn reindex(rhs: &mut SparseVec) {
     let n = rhs.array.len();
     assert!(rhs.index.len() >= n);
@@ -2965,10 +3037,8 @@ fn reindex(rhs: &mut SparseVec) {
     // SAFETY: `idx.len() >= n` and `count <= row < n`.
     unsafe {
         for (row, &value) in arr.iter().enumerate() {
-            if value != 0.0 {
-                *idx.get_unchecked_mut(count) = row;
-                count += 1;
-            }
+            *idx.get_unchecked_mut(count) = row;
+            count += usize::from(value != 0.0);
         }
     }
     rhs.count = count;

@@ -153,6 +153,9 @@ struct CutBasisFactor {
 struct CutBasisEdits {
     equations: Vec<usize>,
     slots: Vec<usize>,
+    // O(1) inverse maps from physical LU row/slot -> logical index, or `u32::MAX` if deleted.
+    inv_equations: Vec<u32>,
+    inv_slots: Vec<u32>,
     // One sparse row of C per appended slack, indexed by current basis slot.
     border: Vec<Vec<(usize, f64)>>,
     rhs: SparseVec,
@@ -160,11 +163,16 @@ struct CutBasisEdits {
 
 impl CutBasisFactor {
     fn edits(&mut self) -> &mut CutBasisEdits {
-        self.edits.get_or_insert_with(|| CutBasisEdits {
-            equations: (0..self.lu.num_row).collect(),
-            slots: (0..self.lu.num_row).collect(),
-            border: Vec::new(),
-            rhs: SparseVec::new(self.lu.num_row),
+        self.edits.get_or_insert_with(|| {
+            let n = self.lu.num_row;
+            CutBasisEdits {
+                equations: (0..n).collect(),
+                slots: (0..n).collect(),
+                inv_equations: (0..n as u32).collect(),
+                inv_slots: (0..n as u32).collect(),
+                border: Vec::new(),
+                rhs: SparseVec::new(n),
+            }
         })
     }
 
@@ -175,19 +183,14 @@ impl CutBasisFactor {
         density: f64,
         transpose: bool,
     ) {
-        let mut border_rhs = false;
         let work = if let Some(edit) = &mut self.edits {
             let core = edit.equations.len();
-            if transpose {
-                // B^T y = b_core - C^T b_border. A nonzero border RHS can
-                // introduce core entries outside the original sparse support.
+            let mut has_border_rhs = false;
+            if transpose && !edit.border.is_empty() {
                 for &i in &rhs.index[..rhs.count] {
                     if i >= core && rhs.array[i] != 0.0 {
-                        border_rhs = true;
-                        let y = rhs.array[i];
-                        for &(slot, coefficient) in &edit.border[i - core] {
-                            rhs.array[slot] -= coefficient * y;
-                        }
+                        has_border_rhs = true;
+                        break;
                     }
                 }
             }
@@ -197,21 +200,53 @@ impl CutBasisFactor {
                 &edit.equations
             };
             edit.rhs.clear();
-            let mut scatter = |i: usize| {
-                let value = rhs.array[i];
-                if value != 0.0 {
-                    let physical = input[i];
-                    edit.rhs.array[physical] = value;
-                    edit.rhs.index[edit.rhs.count] = physical;
-                    edit.rhs.count += 1;
+            if has_border_rhs {
+                // B^T y = b_core - C^T b_border. Track exact touched core slots
+                // via `rhs.marks` so sparse border BTRAN never scans `0..core`.
+                let orig_count = rhs.count;
+                for &i in &rhs.index[..orig_count] {
+                    if i < core {
+                        rhs.marks[i] = 1;
+                    }
                 }
-            };
-            if border_rhs {
-                (0..core).for_each(scatter);
+                for k in 0..orig_count {
+                    let i = rhs.index[k];
+                    if i >= core {
+                        let y = rhs.array[i];
+                        if y != 0.0 {
+                            for &(slot, coefficient) in &edit.border[i - core] {
+                                rhs.array[slot] -= coefficient * y;
+                                if rhs.marks[slot] == 0 {
+                                    rhs.marks[slot] = 1;
+                                    rhs.index[rhs.count] = slot;
+                                    rhs.count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                for &i in &rhs.index[..rhs.count] {
+                    if i < core {
+                        rhs.marks[i] = 0;
+                        let value = rhs.array[i];
+                        if value != 0.0 {
+                            let physical = input[i];
+                            edit.rhs.array[physical] = value;
+                            edit.rhs.index[edit.rhs.count] = physical;
+                            edit.rhs.count += 1;
+                        }
+                    }
+                }
             } else {
                 for &i in &rhs.index[..rhs.count] {
                     if i < core {
-                        scatter(i);
+                        let value = rhs.array[i];
+                        if value != 0.0 {
+                            let physical = input[i];
+                            edit.rhs.array[physical] = value;
+                            edit.rhs.index[edit.rhs.count] = physical;
+                            edit.rhs.count += 1;
+                        }
                     }
                 }
             }
@@ -228,15 +263,15 @@ impl CutBasisFactor {
         }
 
         if let Some(edit) = &self.edits {
-            let output = if transpose {
-                &edit.equations
+            let (output, inv_output) = if transpose {
+                (&edit.equations, &edit.inv_equations)
             } else {
-                &edit.slots
+                (&edit.slots, &edit.inv_slots)
             };
             let core = output.len();
-            // The maps remain sorted under deletion. For a sparse solve,
-            // touch only the original RHS support and surviving LU output.
-            if !border_rhs && edit.rhs.count < core / 16 {
+            // For a sparse solve, clear only the touched core support and scatter
+            // surviving LU output via the O(1) inverse map.
+            if edit.rhs.count < core / 16 {
                 for &i in &rhs.index[..rhs.count] {
                     if i < core {
                         rhs.array[i] = 0.0;
@@ -244,12 +279,9 @@ impl CutBasisFactor {
                 }
                 rhs.count = 0;
                 for &physical in &edit.rhs.index[..edit.rhs.count] {
-                    let slot = if output.get(physical) == Some(&physical) {
-                        Some(physical)
-                    } else {
-                        output.binary_search(&physical).ok()
-                    };
-                    if let Some(i) = slot {
+                    let slot = inv_output[physical];
+                    if slot != u32::MAX {
+                        let i = slot as usize;
                         rhs.array[i] = edit.rhs.array[physical];
                         rhs.index[rhs.count] = i;
                         rhs.count += 1;
@@ -1258,6 +1290,14 @@ impl IncrementalDualSimplex {
             let slot_map = compact_indices(&drop_slot[..core]);
             retain_survivors(&mut edit.equations, &removed[..core]);
             retain_survivors(&mut edit.slots, &drop_slot[..core]);
+            edit.inv_equations.fill(u32::MAX);
+            for (i, &phys) in edit.equations.iter().enumerate() {
+                edit.inv_equations[phys] = i as u32;
+            }
+            edit.inv_slots.fill(u32::MAX);
+            for (i, &phys) in edit.slots.iter().enumerate() {
+                edit.inv_slots[phys] = i as u32;
+            }
             retain_survivors(&mut edit.border, &removed[core..]);
             for terms in &mut edit.border {
                 terms.retain_mut(|(slot, _)| {
@@ -3183,10 +3223,32 @@ impl IncrementalDualSimplex {
         }
 
         self.rho_vec.set_unit(basic_row);
-        self.factor.btran(&mut self.rho_vec, 1.0);
+        self.factor
+            .btran(&mut self.rho_vec, self.history_density_btran);
         // Pricing discards small scaled entries. A cut needs the full row:
         // even a tiny coefficient can contribute arbitrarily far from the LP point.
         let s_b = self.var_scale(self.base_index[basic_row]);
+        if self.matrix.collect_nonbasic_row_exact(
+            &self.rho_vec,
+            &self.inverse_nonbase,
+            &mut self.alphar,
+        ) {
+            let cnt = self.alphar.count;
+            self.alphar.index[..cnt].sort_unstable();
+            let mut row = Vec::with_capacity(cnt);
+            for k in 0..cnt {
+                let nb = self.alphar.index[k];
+                let orig_var = self.nonbase_index[nb];
+                let alpha_scaled = self.alphar.array[nb];
+                let alpha = alpha_scaled * (s_b / self.var_scale(orig_var));
+                if !alpha.is_finite() || alpha == 0.0 {
+                    // Overflow or underflow on unscaling makes this row unusable.
+                    return Vec::new();
+                }
+                row.push((orig_var, alpha));
+            }
+            return row;
+        }
         let mut row = Vec::new();
         for &orig_var in &self.nonbase_index {
             let alpha_scaled = column_dot(&self.matrix, orig_var, &self.rho_vec.array);

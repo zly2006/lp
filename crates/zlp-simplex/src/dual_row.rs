@@ -79,15 +79,13 @@ impl DualRow {
 
         for &idx in a_idx {
             let nb_code = nonbasic_move[idx];
-            let a_val = a_arr[idx];
+            let a_move = a_arr[idx] * move_f;
             let (pivot_abs, signed_dual) = if nb_code != NONBASIC_MOVE_FREE {
                 let s = f64::from(nb_code); // -1.0, 0.0, or +1.0
-                let s_move = s * move_f;
-                (a_val * s_move, work_dual[idx] * s)
+                (a_move * s, work_dual[idx] * s)
             } else {
                 // The signed step must satisfy both sides of |d - step * alpha| <= td.
-                let alpha_move = a_val * move_f;
-                (alpha_move.abs(), work_dual[idx] * alpha_move.signum())
+                (a_move.abs(), work_dual[idx] * a_move.signum())
             };
             let keep = pivot_abs > tol;
             let relax = signed_dual + td;
