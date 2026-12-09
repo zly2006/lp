@@ -221,12 +221,17 @@ pub(super) fn multiplier_bound(
             let (lo, hi) = residual_interval_exact(rows, vals, multipliers, initial);
             contribution(lo, hi, lb, ub)?
         };
-        bound = add_down(bound, contrib);
+        if contrib != 0.0 {
+            bound = add_down(bound, contrib);
+        }
     }
     for (row, &y) in multipliers.iter().enumerate() {
         if y != 0.0 {
             let (lb, ub) = bounds.intersect(num_col + row, implied);
-            bound = add_down(bound, contribution(-y, -y, lb, ub)?);
+            let contrib = contribution(-y, -y, lb, ub)?;
+            if contrib != 0.0 {
+                bound = add_down(bound, contrib);
+            }
         }
     }
     if denominator != 1.0 && bound != 0.0 {
@@ -378,12 +383,17 @@ pub(super) fn multiplier_bound_with_residuals(
         } else {
             rc_intervals.push((0.0, 0.0));
         }
-        bound = add_down(bound, contrib);
+        if contrib != 0.0 {
+            bound = add_down(bound, contrib);
+        }
     }
     for (row, &y) in multipliers.iter().enumerate() {
         if y != 0.0 {
             let (lb, ub) = bounds.intersect(num_col + row, implied);
-            bound = add_down(bound, contribution(-y, -y, lb, ub)?);
+            let contrib = contribution(-y, -y, lb, ub)?;
+            if contrib != 0.0 {
+                bound = add_down(bound, contrib);
+            }
         }
     }
     bound.is_finite().then_some(bound)
@@ -419,12 +429,17 @@ pub(super) fn multiplier_bound_with_all_residuals(
         };
         let contrib = contribution(lo, hi, lb, ub)?;
         rc_intervals.push((lo, hi));
-        bound = add_down(bound, contrib);
+        if contrib != 0.0 {
+            bound = add_down(bound, contrib);
+        }
     }
     for (row, &y) in multipliers.iter().enumerate() {
         if y != 0.0 {
             let (lb, ub) = bounds.get(num_col + row);
-            bound = add_down(bound, contribution(-y, -y, lb, ub)?);
+            let contrib = contribution(-y, -y, lb, ub)?;
+            if contrib != 0.0 {
+                bound = add_down(bound, contrib);
+            }
         }
     }
     bound.is_finite().then_some(bound)
@@ -432,31 +447,61 @@ pub(super) fn multiplier_bound_with_all_residuals(
 
 #[inline]
 fn residual_interval_fast(rows: &[u32], vals: &[f64], pi: &[f64], c: f64) -> (f64, f64) {
-    let mut sum = c;
-    let mut abs_sum = 0.0f64;
-    let mut count = 0u32;
-    for (&row, &a) in rows.iter().zip(vals.iter()) {
-        let y = -pi[row as usize];
-        if y != 0.0 {
-            let p = a * y;
-            sum += p;
-            abs_sum += p.abs() + sum.abs();
-            count += 1;
-        }
-    }
-    if count == 0 {
+    let k = rows.len();
+    if k == 0 {
         return (c, c);
     }
-    // Higham running error bound:
-    // Each product has error <= u*|p| + 0.5*subnormal_min (<= f64::MIN_POSITIVE).
-    // Each addition has error <= u*|sum| (exact in subnormal range).
-    // Multiplying abs_sum by f64::EPSILON (= 2u) safely absorbs any rounding
-    // in accumulating abs_sum itself for all realistic column lengths.
-    let err = f64::EPSILON * abs_sum + f64::from(count) * f64::MIN_POSITIVE;
+    // Higham's a priori dot-product error bound requires (k + 1) * u << 1;
+    // fall back to exact interval arithmetic for astronomically dense columns.
+    if k >= (1 << 20) {
+        return (f64::NAN, f64::NAN);
+    }
+    let (r_chunks, r_rem) = rows.as_chunks::<4>();
+    let (v_chunks, v_rem) = vals.as_chunks::<4>();
+    let mut dot0 = 0.0_f64;
+    let mut dot1 = 0.0_f64;
+    let mut abs0 = 0.0_f64;
+    let mut abs1 = 0.0_f64;
+    for (rc, vc) in r_chunks.iter().zip(v_chunks) {
+        let p0 = vc[0] * pi[rc[0] as usize];
+        let p1 = vc[1] * pi[rc[1] as usize];
+        let p2 = vc[2] * pi[rc[2] as usize];
+        let p3 = vc[3] * pi[rc[3] as usize];
+        dot0 += p0 + p2;
+        dot1 += p1 + p3;
+        abs0 += p0.abs() + p2.abs();
+        abs1 += p1.abs() + p3.abs();
+    }
+    let mut dot = dot0 + dot1;
+    let mut abs_dot = abs0 + abs1;
+    for (&row, &a) in r_rem.iter().zip(v_rem) {
+        let p = a * pi[row as usize];
+        dot += p;
+        abs_dot += p.abs();
+    }
+    if abs_dot == 0.0 {
+        // Confirm no nonzero product underflowed to zero before returning exact (c, c).
+        if rows.iter().all(|&r| pi[r as usize] == 0.0)
+            || rows
+                .iter()
+                .zip(vals.iter())
+                .all(|(&r, &a)| a == 0.0 || pi[r as usize] == 0.0)
+        {
+            return (c, c);
+        }
+    }
+    let sum = c - dot;
+    let abs_sum = c.abs() + abs_dot;
+    // Higham Lemma 3.1: every term undergoes at most k + 1 roundings, so
+    // |fl(c - dot) - (c - A_j' pi)| <= gamma_{k+1} * (|c| + sum |a_i pi_i|) + k * eta.
+    // Using (k + 4) * f64::EPSILON (= 2 * (k + 4) * u) provides >2x safety margin
+    // over gamma_{k+1} / (1 - u)^{k+1}, absorbing all rounding in `abs_sum`, `err`,
+    // and the final `sum - err` / `sum + err` operations without needing `next_down`/`next_up`.
+    let err = ((k + 4) as f64 * f64::EPSILON) * abs_sum + ((k + 1) as f64) * f64::MIN_POSITIVE;
     if !sum.is_finite() || !err.is_finite() {
         return (f64::NAN, f64::NAN);
     }
-    (add_down(sum, -err), -add_down(-sum, -err))
+    (sum - err, sum + err)
 }
 
 fn residual_interval_exact(
@@ -476,18 +521,55 @@ fn residual_interval_exact(
     (lo, hi)
 }
 
+#[inline]
 fn contribution(residual_lower: f64, residual_upper: f64, lb: f64, ub: f64) -> Option<f64> {
     if !residual_lower.is_finite() || !residual_upper.is_finite() {
         return None;
     }
-    if residual_lower == 0.0 && residual_upper == 0.0 {
-        return Some(0.0);
+    if residual_lower >= 0.0 {
+        if residual_upper == 0.0 {
+            return Some(0.0);
+        }
+        if lb <= -INF * 0.5 {
+            return None;
+        }
+        if lb == 0.0 {
+            return Some(0.0);
+        }
+        let v = mul_down(
+            lb,
+            if lb < 0.0 {
+                residual_upper
+            } else {
+                residual_lower
+            },
+        );
+        return (!v.is_nan()).then_some(v);
     }
-    let (has_lower, has_upper) = (lb > -INF * 0.5, ub < INF * 0.5);
-    if (!has_lower && residual_upper > 0.0) || (!has_upper && residual_lower < 0.0) {
+    if residual_upper <= 0.0 {
+        if ub >= INF * 0.5 {
+            return None;
+        }
+        if ub == 0.0 {
+            return Some(0.0);
+        }
+        let v = mul_down(
+            ub,
+            if ub < 0.0 {
+                residual_upper
+            } else {
+                residual_lower
+            },
+        );
+        return (!v.is_nan()).then_some(v);
+    }
+    // Interval straddles 0: both finite bounds are required.
+    if lb <= -INF * 0.5 || ub >= INF * 0.5 {
         return None;
     }
-    let at_lower = if has_lower && residual_upper > 0.0 {
+    let at_lower = if lb == 0.0 {
+        0.0
+    } else {
         mul_down(
             lb,
             if lb < 0.0 {
@@ -496,10 +578,10 @@ fn contribution(residual_lower: f64, residual_upper: f64, lb: f64, ub: f64) -> O
                 residual_lower
             },
         )
-    } else {
-        f64::INFINITY
     };
-    let at_upper = if has_upper && residual_lower < 0.0 {
+    let at_upper = if ub == 0.0 {
+        0.0
+    } else {
         mul_down(
             ub,
             if ub < 0.0 {
@@ -508,8 +590,6 @@ fn contribution(residual_lower: f64, residual_upper: f64, lb: f64, ub: f64) -> O
                 residual_lower
             },
         )
-    } else {
-        f64::INFINITY
     };
     (!at_lower.is_nan() && !at_upper.is_nan()).then(|| at_lower.min(at_upper))
 }
@@ -592,7 +672,26 @@ fn add_down(a: f64, b: f64) -> f64 {
 
 #[inline]
 fn mul_down(a: f64, b: f64) -> f64 {
-    product_interval(a, b).0
+    let product = a * b;
+    if !product.is_finite() {
+        return f64::NAN;
+    }
+    if a == 0.0 || b == 0.0 || a.abs() == 1.0 || b.abs() == 1.0 {
+        return product;
+    }
+    let error = a.mul_add(b, -product);
+    if error == 0.0 && product.abs() <= f64::from_bits(54 << 52) {
+        return if a.is_sign_negative() == b.is_sign_negative() {
+            product.next_down().max(0.0)
+        } else {
+            product.next_down()
+        };
+    }
+    if error < 0.0 {
+        product.next_down()
+    } else {
+        product
+    }
 }
 
 #[inline]
@@ -740,5 +839,32 @@ mod tests {
         let tiny = f64::from_bits(1);
         assert_eq!(product_interval(-tiny, 0.25), (-tiny, 0.0));
         assert_eq!(product_interval(tiny, 0.25), (0.0, tiny));
+    }
+
+    #[test]
+    fn residual_interval_fast_encloses_underflow_and_exact_zero_pi() {
+        // Exact zero multipliers return exact (c, c).
+        assert_eq!(
+            residual_interval_fast(&[0, 1], &[2.5, -3.0], &[0.0, 0.0], 1.25),
+            (1.25, 1.25)
+        );
+        // Nonzero product underflowing to 0.0 must still produce a strictly
+        // outward enclosure around c (never collapsing to exact (c, c)).
+        let (lo, hi) = residual_interval_fast(&[0], &[1e-200], &[1e-200], 0.0);
+        assert!(lo < 0.0 && hi > 0.0);
+        // Exact enclosure when c - A'pi cancels near 0.
+        let (lo2, hi2) = residual_interval_fast(
+            &[0, 1, 2, 3, 4],
+            &[1.0, 1e-16, 1.0, -1.0, 0.1],
+            &[1.0, 1.0, 0.3, 0.3, 1.0],
+            1.1,
+        );
+        let (ex_lo, ex_hi) = residual_interval_exact(
+            &[0, 1, 2, 3, 4],
+            &[1.0, 1e-16, 1.0, -1.0, 0.1],
+            &[1.0, 1.0, 0.3, 0.3, 1.0],
+            (1.1, 1.1),
+        );
+        assert!(lo2 <= ex_lo && hi2 >= ex_hi);
     }
 }
