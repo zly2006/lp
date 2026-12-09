@@ -654,11 +654,22 @@ fn estimate_ipm_price_secs(
     let i_front = fl / (8.0 * fnnz);
     let max_dim = r.max(c).max(10.0);
     let n_it = (10.0 + 5.0 * max_dim.log10()).clamp(20.0, 48.0);
-    let eff_kappa_chol =
-        hw.kappa_chol + (hw.kappa_chol_peak - hw.kappa_chol) * (i_front / (i_front + 150.0));
-    let eff_kappa_mem =
-        hw.kappa_mem_rand + (hw.kappa_mem - hw.kappa_mem_rand) * (i_front / (i_front + 30.0));
-    let eff_gamma = hw.parallel_gamma * (i_front / (i_front + 80.0));
+    let use_v1 = env::var_os("ZLP_ROOFLINE_V1").is_some_and(|v| v != "0");
+    let eff_kappa_chol = if use_v1 {
+        hw.kappa_chol
+    } else {
+        hw.kappa_chol + (hw.kappa_chol_peak - hw.kappa_chol) * (i_front / (i_front + 150.0))
+    };
+    let eff_kappa_mem = if use_v1 {
+        hw.kappa_mem
+    } else {
+        hw.kappa_mem_rand + (hw.kappa_mem - hw.kappa_mem_rand) * (i_front / (i_front + 30.0))
+    };
+    let eff_gamma = if use_v1 {
+        hw.parallel_gamma
+    } else {
+        hw.parallel_gamma * (i_front / (i_front + 80.0))
+    };
     let parallel_scale = (threads.max(1) as f64).powf(eff_gamma);
     let aug_mult = if cost.selected_augmented { hw.omega_aug } else { 1.0 };
     let k = cost.dense_cols as f64;
@@ -705,7 +716,7 @@ fn simplex_trial_budget_from_prices(
     remaining: Option<Duration>,
 ) -> (f64, f64, f64) {
     let simplex_price = estimate_simplex_price_secs(rows, cols, nnz);
-    if simplex_price >= 0.90 * ipm_price {
+    if env::var_os("ZLP_NO_TRIAL").is_some_and(|v| v != "0") || simplex_price >= 0.90 * ipm_price {
         return (ipm_price, simplex_price, 0.0);
     }
     let avg_deg = (nnz as f64) / (rows.max(cols).max(1) as f64);

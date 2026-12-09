@@ -1555,7 +1555,9 @@ pub fn presolve_with_config(
     if expired(deadline) {
         return None;
     }
-    let mut result = if model.num_row >= 5000
+    let disable_folding = std::env::var_os("ZLP_NO_FOLDING").is_some_and(|v| v != "0");
+    let mut result = if !disable_folding
+        && model.num_row >= 5000
         && model.num_col >= 5000
         && let Some(folded) = folding::fold(model, deadline)
     {

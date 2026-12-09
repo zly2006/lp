@@ -222,7 +222,9 @@ impl Scaling {
             // Further powers-of-two updates can change pivot choices without
             // improving either extreme. Use the same band as the entry check,
             // and only stop on actual matrix magnitudes (not clipped estimates).
-            if changed
+            let disable_plateau = std::env::var_os("ZLP_NO_PLATEAU_SCALE").is_some_and(|v| v != "0");
+            if !disable_plateau
+                && changed
                 && WELL_SCALED.contains(&range.min)
                 && WELL_SCALED.contains(&range.max)
                 && range.min == previous_range.min

@@ -3410,6 +3410,9 @@ pub(crate) fn refine_multipliers(
     pi: &mut SparseVec,
     dense_buf: &mut [f64],
 ) {
+    if std::env::var_os("ZLP_NO_2STEP_IR").is_some_and(|v| v != "0") {
+        return;
+    }
     let m = base_index.len();
     let mut delta = SparseVec::new(m);
     let mut prev_max = f64::INFINITY;

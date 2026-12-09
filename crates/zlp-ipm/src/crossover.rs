@@ -2929,7 +2929,8 @@ pub(crate) fn run_crossover_with_scaling(
         dual_tol: caller_tol.dual_tol.min(CERTIFICATE_TOL),
         gap_tol: caller_tol.gap_tol.min(CERTIFICATE_TOL),
     };
-    let scaled_attempt = if enable_scaling {
+    let disable_eq_xo = std::env::var_os("ZLP_NO_EQ_XO").is_some_and(|v| v != "0");
+    let scaled_attempt = if enable_scaling && !disable_eq_xo {
         build_scaled_crossover_input(lp, seed)
     } else {
         None
