@@ -286,10 +286,23 @@ impl DualRow {
             if total_change >= total_delta || work_count == full_count {
                 break;
             }
-            // Use the same decade boundaries, skipping passes that admit nothing.
-            select_theta *= 10.0;
-            while select_theta < next_tight && select_theta > 0.0 {
+            if !next_tight.is_finite() || select_theta >= 1e18 {
+                break;
+            }
+            // Use the same decade boundaries, skipping passes that admit nothing
+            // and guaranteeing strict forward progress even when select_theta == 0
+            // or (signed_dual / pivot_abs) * pivot_abs rounds down by 1 ULP.
+            let min_admit = next_tight.next_up();
+            select_theta = if select_theta <= 0.0 {
+                min_admit.max(1e-12)
+            } else {
+                select_theta * 10.0
+            };
+            while select_theta < min_admit && select_theta < 1e18 {
                 select_theta *= 10.0;
+            }
+            if select_theta < min_admit {
+                select_theta = min_admit;
             }
         }
         index_bucket &= self.flip_vars.len() < work_count / 2;
@@ -354,12 +367,28 @@ impl DualRow {
                 self.flip_vars.clear();
                 return None;
             }
-            if group_max > final_compare {
-                final_compare = group_max;
+            if work_count > prev_count {
+                if group_max > final_compare {
+                    final_compare = group_max;
+                }
+                self.work_group.push(work_count);
+                self.work_group_max.push((group_max, group_max_idx));
+                select_theta = remain_theta;
+            } else {
+                if !remain_theta.is_finite() || remain_theta >= 1e18 {
+                    break;
+                }
+                // Guarantee strict monotonic progress when signed_dual + td == signed_dual
+                // or (relax / pivot_abs) * pivot_abs rounds down by 1 ULP.
+                select_theta = if remain_theta > select_theta {
+                    remain_theta
+                } else {
+                    select_theta
+                        .next_up()
+                        .max(select_theta * (1.0 + 4.0 * f64::EPSILON))
+                        .max(1e-15)
+                };
             }
-            self.work_group.push(work_count);
-            self.work_group_max.push((group_max, group_max_idx));
-            select_theta = remain_theta;
             if total_change >= total_delta || work_count == full_count {
                 break;
             }
