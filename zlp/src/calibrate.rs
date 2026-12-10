@@ -13,6 +13,7 @@ use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::lblt::factor as dense_lblt;
 use faer::linalg::cholesky::llt::factor as dense_llt;
 use faer::{Mat, Par};
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
@@ -59,7 +60,8 @@ const REF_PARALLEL_GAMMA: f64 = 0.55;
 const REF_SIMPLEX_BETA1: f64 = 0.7e-5;
 const REF_SIMPLEX_BETA2: f64 = 4.0e-6;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default = "HardwareProfile::default_reference")]
 pub struct HardwareProfile {
     pub schema_version: u32,
     pub arch: String,
@@ -241,144 +243,66 @@ impl HardwareProfile {
     }
 
     pub fn to_json_string(&self) -> String {
-        format!(
-            concat!(
-                "{{\n",
-                "  \"schema_version\": {},\n",
-                "  \"arch\": \"{}\",\n",
-                "  \"os\": \"{}\",\n",
-                "  \"logical_cpus\": {},\n",
-                "  \"calibrated_at_unix\": {},\n",
-                "  \"chol_gflops_1t\": {:.4},\n",
-                "  \"chol_gflops_small\": {:.4},\n",
-                "  \"chol_scaling_gamma\": {:.4},\n",
-                "  \"mem_bw_gb_s\": {:.4},\n",
-                "  \"rand_gather_melems_s\": {:.4},\n",
-                "  \"spmv_mnnz_s\": {:.4},\n",
-                "  \"aug_kernel_ratio\": {:.4},\n",
-                "  \"simplex_kpiv_s\": {:.4},\n",
-                "  \"kappa_chol\": {:.6e},\n",
-                "  \"kappa_chol_peak\": {:.6e},\n",
-                "  \"kappa_mem\": {:.6e},\n",
-                "  \"kappa_mem_rand\": {:.6e},\n",
-                "  \"kappa_asm\": {:.6e},\n",
-                "  \"kappa_xo\": {:.6e},\n",
-                "  \"omega_aug\": {:.4},\n",
-                "  \"parallel_gamma\": {:.4},\n",
-                "  \"simplex_beta1\": {:.6e},\n",
-                "  \"simplex_beta2\": {:.6e}\n",
-                "}}\n"
-            ),
-            self.schema_version,
-            self.arch,
-            self.os,
-            self.logical_cpus,
-            self.calibrated_at_unix,
-            self.chol_gflops_1t,
-            self.chol_gflops_small,
-            self.chol_scaling_gamma,
-            self.mem_bw_gb_s,
-            self.rand_gather_melems_s,
-            self.spmv_mnnz_s,
-            self.aug_kernel_ratio,
-            self.simplex_kpiv_s,
-            self.kappa_chol,
-            self.kappa_chol_peak,
-            self.kappa_mem,
-            self.kappa_mem_rand,
-            self.kappa_asm,
-            self.kappa_xo,
-            self.omega_aug,
-            self.parallel_gamma,
-            self.simplex_beta1,
-            self.simplex_beta2,
-        )
+        let mut s = serde_json::to_string_pretty(self)
+            .expect("HardwareProfile JSON serialization cannot fail");
+        s.push('\n');
+        s
     }
 
     pub fn from_json_str(s: &str) -> Result<Self, String> {
-        let mut p = Self::default_reference();
-        let mut seen_any = false;
-        let mut seen_chol_peak = false;
-        let mut seen_mem_rand = false;
-        for line in s.lines() {
-            let trimmed = line.trim().trim_end_matches(',');
-            let Some((raw_k, raw_v)) = trimmed.split_once(':') else {
-                continue;
-            };
-            let key = raw_k.trim().trim_matches('"');
-            let val = raw_v.trim().trim_matches('"');
-            let parse_f64 = |v: &str| -> Result<f64, String> {
-                let x = v
-                    .parse::<f64>()
-                    .map_err(|_| format!("Invalid float for '{key}': '{v}'"))?;
-                if !x.is_finite() || x <= 0.0 {
-                    return Err(format!("Non-positive or non-finite value for '{key}': '{v}'"));
-                }
-                Ok(x)
-            };
-            match key {
-                "schema_version" => {
-                    p.schema_version = val
-                        .parse()
-                        .map_err(|_| format!("Invalid schema_version: '{val}'"))?;
-                    seen_any = true;
-                }
-                "arch" => p.arch = val.to_string(),
-                "os" => p.os = val.to_string(),
-                "logical_cpus" => {
-                    p.logical_cpus = val
-                        .parse()
-                        .map_err(|_| format!("Invalid logical_cpus: '{val}'"))?;
-                }
-                "calibrated_at_unix" => {
-                    p.calibrated_at_unix = val
-                        .parse()
-                        .map_err(|_| format!("Invalid calibrated_at_unix: '{val}'"))?;
-                }
-                "chol_gflops_1t" => {
-                    p.chol_gflops_1t = parse_f64(val)?;
-                    seen_any = true;
-                }
-                "chol_gflops_small" => p.chol_gflops_small = parse_f64(val)?,
-                "chol_scaling_gamma" => p.chol_scaling_gamma = parse_f64(val)?,
-                "mem_bw_gb_s" => p.mem_bw_gb_s = parse_f64(val)?,
-                "rand_gather_melems_s" => p.rand_gather_melems_s = parse_f64(val)?,
-                "spmv_mnnz_s" => p.spmv_mnnz_s = parse_f64(val)?,
-                "aug_kernel_ratio" => p.aug_kernel_ratio = parse_f64(val)?,
-                "simplex_kpiv_s" => p.simplex_kpiv_s = parse_f64(val)?,
-                "kappa_chol" => {
-                    p.kappa_chol = parse_f64(val)?;
-                    seen_any = true;
-                }
-                "kappa_chol_peak" => {
-                    p.kappa_chol_peak = parse_f64(val)?;
-                    seen_chol_peak = true;
-                }
-                "kappa_mem" => p.kappa_mem = parse_f64(val)?,
-                "kappa_mem_rand" => {
-                    p.kappa_mem_rand = parse_f64(val)?;
-                    seen_mem_rand = true;
-                }
-                "kappa_asm" => p.kappa_asm = parse_f64(val)?,
-                "kappa_xo" => p.kappa_xo = parse_f64(val)?,
-                "omega_aug" => p.omega_aug = parse_f64(val)?,
-                "parallel_gamma" => p.parallel_gamma = parse_f64(val)?,
-                "simplex_beta1" => p.simplex_beta1 = parse_f64(val)?,
-                "simplex_beta2" => p.simplex_beta2 = parse_f64(val)?,
-                _ => {}
-            }
-        }
-        if !seen_any {
+        let raw: serde_json::Value =
+            serde_json::from_str(s).map_err(|e| format!("Invalid hardware profile JSON: {e}"))?;
+        let obj = raw
+            .as_object()
+            .ok_or_else(|| "Hardware profile JSON must be a JSON object".to_string())?;
+        if !obj.contains_key("schema_version")
+            && !obj.contains_key("chol_gflops_1t")
+            && !obj.contains_key("kappa_chol")
+        {
             return Err("Hardware profile JSON contained no recognized fields".into());
         }
+        let has_chol_peak = obj.contains_key("kappa_chol_peak");
+        let has_mem_rand = obj.contains_key("kappa_mem_rand");
+        let mut p: Self = serde_json::from_value(raw)
+            .map_err(|e| format!("Failed to deserialize hardware profile: {e}"))?;
         // Backward compatibility with v1 hardware profiles:
-        if !seen_chol_peak {
+        if !has_chol_peak {
             p.kappa_chol_peak = p.kappa_chol * (EFF_SPARSE_CHOL_PEAK / EFF_SPARSE_CHOL);
         }
-        if !seen_mem_rand {
+        if !has_mem_rand {
             p.kappa_mem_rand = p.kappa_mem * 0.30;
         }
+        p.validate()?;
         Ok(p)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let positive_fields = [
+            ("chol_gflops_1t", self.chol_gflops_1t),
+            ("chol_gflops_small", self.chol_gflops_small),
+            ("chol_scaling_gamma", self.chol_scaling_gamma),
+            ("mem_bw_gb_s", self.mem_bw_gb_s),
+            ("rand_gather_melems_s", self.rand_gather_melems_s),
+            ("spmv_mnnz_s", self.spmv_mnnz_s),
+            ("aug_kernel_ratio", self.aug_kernel_ratio),
+            ("simplex_kpiv_s", self.simplex_kpiv_s),
+            ("kappa_chol", self.kappa_chol),
+            ("kappa_chol_peak", self.kappa_chol_peak),
+            ("kappa_mem", self.kappa_mem),
+            ("kappa_mem_rand", self.kappa_mem_rand),
+            ("kappa_asm", self.kappa_asm),
+            ("kappa_xo", self.kappa_xo),
+            ("omega_aug", self.omega_aug),
+            ("parallel_gamma", self.parallel_gamma),
+            ("simplex_beta1", self.simplex_beta1),
+            ("simplex_beta2", self.simplex_beta2),
+        ];
+        for (name, val) in positive_fields {
+            if !val.is_finite() || val <= 0.0 {
+                return Err(format!("Non-positive or non-finite value for '{name}': {val}"));
+            }
+        }
+        Ok(())
     }
 
     pub fn print_report(&self, elapsed_secs: f64, saved_path: Option<&Path>) {
@@ -799,11 +723,20 @@ mod tests {
         let json = p.to_json_string();
         let parsed = HardwareProfile::from_json_str(&json).unwrap();
         assert_eq!(parsed.schema_version, 2);
-        assert!((parsed.kappa_chol - p.kappa_chol).abs() / p.kappa_chol < 1e-4);
-        assert!((parsed.kappa_chol_peak - p.kappa_chol_peak).abs() / p.kappa_chol_peak < 1e-4);
-        assert!((parsed.kappa_mem_rand - p.kappa_mem_rand).abs() / p.kappa_mem_rand < 1e-4);
-        assert!((parsed.simplex_beta1 - p.simplex_beta1).abs() / p.simplex_beta1 < 1e-4);
-        assert!((parsed.omega_aug - p.omega_aug).abs() < 1e-3);
+        assert!((parsed.kappa_chol - p.kappa_chol).abs() / p.kappa_chol < 1e-12);
+        assert!((parsed.kappa_chol_peak - p.kappa_chol_peak).abs() / p.kappa_chol_peak < 1e-12);
+        assert!((parsed.kappa_mem_rand - p.kappa_mem_rand).abs() / p.kappa_mem_rand < 1e-12);
+        assert!((parsed.simplex_beta1 - p.simplex_beta1).abs() / p.simplex_beta1 < 1e-12);
+        assert!((parsed.omega_aug - p.omega_aug).abs() < 1e-12);
+
+        // Minified single-line JSON and v1 backward compatibility:
+        let v1_minified = r#"{"schema_version":1,"kappa_chol":5.0e9,"kappa_mem":4.0e7}"#;
+        let v1 = HardwareProfile::from_json_str(v1_minified).unwrap();
+        assert!((v1.kappa_chol_peak - 5.0e9 * (EFF_SPARSE_CHOL_PEAK / EFF_SPARSE_CHOL)).abs() < 1.0);
+        assert!((v1.kappa_mem_rand - 4.0e7 * 0.30).abs() < 1.0);
+
+        // Reject non-positive values:
+        assert!(HardwareProfile::from_json_str(r#"{"schema_version":2,"kappa_chol":-1.0}"#).is_err());
     }
 
     #[test]
