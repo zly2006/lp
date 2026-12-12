@@ -22,7 +22,7 @@ use crate::simplex::{
     perturb_nonbasic_costs, prepare_scaled_model, primal_ratio_test, sparse_dot, sparse_sub_scaled,
     xorshift64,
 };
-use crate::vector::{SparseVec, TINY};
+use crate::vector::{Bounds as VarBounds, SparseVec, TINY};
 
 const LARGE_SPARSE_ROWS: usize = 5000;
 
@@ -69,11 +69,9 @@ pub struct IncrementalDualSimplex {
     col_entries: Vec<Vec<(usize, f64)>>,
 
     /// Unified scaled variable bounds & costs (0..num_col structural, num_col..tot_num logical).
-    orig_lb: Vec<f64>,
-    orig_ub: Vec<f64>,
+    orig_bounds: Vec<VarBounds>,
     orig_cost: Vec<f64>,
-    work_lb: Vec<f64>,
-    work_ub: Vec<f64>,
+    work_bounds: Vec<VarBounds>,
     work_cost: Vec<f64>,
     cost_pert: Vec<f64>,
     certificate_entries: Vec<Vec<(usize, f64)>>,
@@ -370,8 +368,7 @@ impl IncrementalDualSimplex {
         let ScaledModel {
             scaling,
             a_value,
-            orig_lb,
-            orig_ub,
+            orig_bounds,
             orig_cost,
             ..
         } = prepare_scaled_model(orig, enable_scaling);
@@ -415,8 +412,7 @@ impl IncrementalDualSimplex {
         align_nonbasics(
             &nonbase_index,
             &orig_cost[..num_col],
-            &orig_lb,
-            &orig_ub,
+            &orig_bounds,
             &mut nonbasic_move,
             &mut nonbasic_val,
         );
@@ -429,11 +425,8 @@ impl IncrementalDualSimplex {
         }
         // Prefer cheaper pivots among ties when many logical columns can
         // preserve the sparse basis.
-        let large_boxed = num_row >= LARGE_SPARSE_ROWS
-            && orig_lb[..num_col]
-                .iter()
-                .zip(&orig_ub)
-                .all(|(&lo, &hi)| lo > -INF * 0.5 && hi < INF * 0.5);
+        let large_boxed =
+            num_row >= LARGE_SPARSE_ROWS && orig_bounds[..num_col].iter().all(|b| b.is_boxed());
         if large_boxed || (num_row >= LARGE_SPARSE_ROWS && num_row > num_col) {
             for (c, priority) in tie_priority.iter_mut().enumerate() {
                 let nnz = if c < num_col { col_entries[c].len() } else { 1 };
@@ -481,8 +474,7 @@ impl IncrementalDualSimplex {
                         align_nonbasics(
                             &nonbase_index,
                             &nb_costs,
-                            &orig_lb,
-                            &orig_ub,
+                            &orig_bounds,
                             &mut nonbasic_move,
                             &mut nonbasic_val,
                         );
@@ -503,8 +495,7 @@ impl IncrementalDualSimplex {
         let mut dual_rhs = DualRhs::new(num_row, num_col, seed);
         dual_rhs.primal_tol = 1e-7;
 
-        let work_lb = orig_lb.clone();
-        let work_ub = orig_ub.clone();
+        let work_bounds = orig_bounds.clone();
         let work_cost = orig_cost.clone();
 
         let mut basic_row = vec![0; num_col];
@@ -521,7 +512,7 @@ impl IncrementalDualSimplex {
             .filter(|(lo, hi)| lo > hi)
             .count();
         let unboxed_columns = (0..num_col)
-            .filter(|&col| !boxed(orig_lb[col], orig_ub[col]))
+            .filter(|&col| !orig_bounds[col].is_boxed())
             .count();
 
         Self {
@@ -537,11 +528,9 @@ impl IncrementalDualSimplex {
             unscaled_row_ub: orig.row_ub.clone(),
             scaling,
             col_entries,
-            orig_lb,
-            orig_ub,
+            orig_bounds,
             orig_cost,
-            work_lb,
-            work_ub,
+            work_bounds,
             work_cost,
             cost_pert,
             certificate_entries,
@@ -687,12 +676,11 @@ impl IncrementalDualSimplex {
         {
             self.implied_bounds = None;
         }
-        self.unboxed_columns -= usize::from(!boxed(self.orig_lb[col], self.orig_ub[col]));
-        self.unboxed_columns += usize::from(!boxed(slb, sub));
-        self.orig_lb[col] = slb;
-        self.orig_ub[col] = sub;
-        self.work_lb[col] = slb;
-        self.work_ub[col] = sub;
+        let new_bounds = VarBounds::new(slb, sub);
+        self.unboxed_columns -= usize::from(!self.orig_bounds[col].is_boxed());
+        self.unboxed_columns += usize::from(!new_bounds.is_boxed());
+        self.orig_bounds[col] = new_bounds;
+        self.work_bounds[col] = new_bounds;
 
         let nb = self.inverse_nonbase[col];
         if nb >= 0 {
@@ -726,8 +714,7 @@ impl IncrementalDualSimplex {
                 &self.flip_rhs,
                 &self.basic_primal,
                 &self.base_index,
-                &self.work_lb,
-                &self.work_ub,
+                &self.work_bounds,
             );
         }
     }
@@ -1004,8 +991,8 @@ impl IncrementalDualSimplex {
         let mut val_changed = false;
         for i in slots {
             let col = self.nonbase_index[i];
-            let lb = self.work_lb[col];
-            let ub = self.work_ub[col];
+            let b = self.work_bounds[col];
+            let (lb, ub) = (b.lb, b.ub);
             let old_val = self.nonbasic_val[i];
             let (new_move, new_val) = if (lb - ub).abs() <= 1e-12 {
                 (0i8, lb)
@@ -1032,13 +1019,9 @@ impl IncrementalDualSimplex {
     fn sync_nonbasic_state_after_singularity(&mut self) {
         for i in 0..self.num_col {
             let col = self.nonbase_index[i];
-            (self.nonbasic_move[i], self.nonbasic_val[i]) = select_nonbasic_side(
-                self.work_lb[col],
-                self.work_ub[col],
-                self.work_cost[col],
-                1,
-                0.0,
-            );
+            let b = self.work_bounds[col];
+            (self.nonbasic_move[i], self.nonbasic_val[i]) =
+                select_nonbasic_side(b.lb, b.ub, self.work_cost[col], 1, 0.0);
         }
         self.primal_valid = false;
         self.pricing_valid = false;
@@ -1054,8 +1037,8 @@ impl IncrementalDualSimplex {
         self.inverse_nonbase = vec![-1i32; tot_num];
         for i in 0..self.num_col {
             self.inverse_nonbase[i] = i as i32;
-            self.nonbasic_move[i] =
-                select_nonbasic_side(self.orig_lb[i], self.orig_ub[i], self.orig_cost[i], 1, 0.0).0;
+            let b = self.orig_bounds[i];
+            self.nonbasic_move[i] = select_nonbasic_side(b.lb, b.ub, self.orig_cost[i], 1, 0.0).0;
         }
     }
 
@@ -1159,11 +1142,10 @@ impl IncrementalDualSimplex {
         } else {
             -lb * row_scale
         };
-        self.orig_lb.push(s_lb);
-        self.orig_ub.push(s_ub);
+        let s_bounds = VarBounds::new(s_lb, s_ub);
+        self.orig_bounds.push(s_bounds);
         self.orig_cost.push(0.0);
-        self.work_lb.push(s_lb);
-        self.work_ub.push(s_ub);
+        self.work_bounds.push(s_bounds);
         self.work_cost.push(0.0);
         self.cost_pert.push(0.0);
 
@@ -1275,12 +1257,11 @@ impl IncrementalDualSimplex {
         }
         let mut drop_var = vec![false; self.num_col];
         drop_var.extend_from_slice(&removed);
+        for values in [&mut self.orig_bounds, &mut self.work_bounds] {
+            retain_survivors(values, &drop_var);
+        }
         for values in [
-            &mut self.orig_lb,
-            &mut self.orig_ub,
             &mut self.orig_cost,
-            &mut self.work_lb,
-            &mut self.work_ub,
             &mut self.work_cost,
             &mut self.cost_pert,
         ] {
@@ -1515,13 +1496,9 @@ impl IncrementalDualSimplex {
             let col = self.nonbase_index[i];
             let d = self.work_dual[i];
             let old_val = self.nonbasic_val[i];
-            let (new_move, new_val) = select_nonbasic_side(
-                self.work_lb[col],
-                self.work_ub[col],
-                d,
-                self.nonbasic_move[i],
-                dual_tol,
-            );
+            let b = self.work_bounds[col];
+            let (new_move, new_val) =
+                select_nonbasic_side(b.lb, b.ub, d, self.nonbasic_move[i], dual_tol);
             self.nonbasic_move[i] = new_move;
             self.nonbasic_val[i] = new_val;
             violation = violation.max(dual_infeasibility(new_move, d));
@@ -1565,20 +1542,15 @@ impl IncrementalDualSimplex {
                         &self.flip_rhs,
                         &self.basic_primal,
                         &self.base_index,
-                        &self.work_lb,
-                        &self.work_ub,
+                        &self.work_bounds,
                     );
                     return;
                 }
             }
             self.basic_primal.copy_from_slice(&self.aq_vec.array);
         }
-        self.dual_rhs.recompute_infeas(
-            &self.basic_primal,
-            &self.base_index,
-            &self.work_lb,
-            &self.work_ub,
-        );
+        self.dual_rhs
+            .recompute_infeas(&self.basic_primal, &self.base_index, &self.work_bounds);
         self.dual_rhs.set_infeas_list(self.history_density_ftran);
         self.dual_rhs.use_complete_list_if_sparse();
         self.pricing_valid = true;
@@ -1589,8 +1561,7 @@ impl IncrementalDualSimplex {
     }
 
     fn restore_original_problem(&mut self) {
-        self.work_lb.copy_from_slice(&self.orig_lb);
-        self.work_ub.copy_from_slice(&self.orig_ub);
+        self.work_bounds.copy_from_slice(&self.orig_bounds);
         self.work_cost.copy_from_slice(&self.orig_cost);
         self.in_phase1 = false;
         self.is_perturbed = false;
@@ -1685,8 +1656,7 @@ impl IncrementalDualSimplex {
             &self.nonbasic_move,
             &self.nonbase_index,
             &self.work_dual,
-            &self.work_lb,
-            &self.work_ub,
+            &self.work_bounds,
             &self.tie_priority,
         )
     }
@@ -1698,10 +1668,11 @@ impl IncrementalDualSimplex {
         for (i, &col) in self.nonbase_index.iter().enumerate() {
             let coefficient = column_dot(&self.matrix, col, &self.rho_vec.array)
                 * f64::from(self.dual_row.move_dir);
+            let b = self.work_bounds[col];
             let (bound, distance) = if coefficient > 0.0 {
-                (self.work_ub[col], self.work_ub[col] - self.nonbasic_val[i])
+                (b.ub, b.ub - self.nonbasic_val[i])
             } else if coefficient < 0.0 {
-                (-self.work_lb[col], self.nonbasic_val[i] - self.work_lb[col])
+                (-b.lb, self.nonbasic_val[i] - b.lb)
             } else if coefficient == 0.0 {
                 continue;
             } else {
@@ -1906,7 +1877,8 @@ impl IncrementalDualSimplex {
         let leaving = self.base_index[row];
         self.exchange_columns(row, nb);
         self.nonbasic_val[nb] = bound;
-        self.nonbasic_move[nb] = if (self.work_lb[leaving] - self.work_ub[leaving]).abs() <= 1e-12 {
+        let lb = self.work_bounds[leaving];
+        self.nonbasic_move[nb] = if (lb.lb - lb.ub).abs() <= 1e-12 {
             0
         } else {
             movement
@@ -1915,8 +1887,7 @@ impl IncrementalDualSimplex {
             &self.aq_vec,
             &self.basic_primal,
             &self.base_index,
-            &self.work_lb,
-            &self.work_ub,
+            &self.work_bounds,
         );
     }
 
@@ -2367,17 +2338,12 @@ impl IncrementalDualSimplex {
             // Optimize over a bounded section of the recession cone first.
             self.in_phase1 = true;
             self.is_perturbed = true;
-            for j in 0..self.orig_lb.len() {
-                self.work_lb[j] = if self.orig_lb[j] > -INF * 0.5 {
-                    0.0
-                } else {
-                    -1.0
-                };
-                self.work_ub[j] = if self.orig_ub[j] < INF * 0.5 {
-                    0.0
-                } else {
-                    1.0
-                };
+            for j in 0..self.orig_bounds.len() {
+                let ob = self.orig_bounds[j];
+                self.work_bounds[j] = VarBounds::new(
+                    if ob.has_lb() { 0.0 } else { -1.0 },
+                    if ob.has_ub() { 0.0 } else { 1.0 },
+                );
                 self.work_cost[j] = self.orig_cost[j] + self.cost_pert[j];
             }
             self.primal_valid = false;
@@ -2481,9 +2447,9 @@ impl IncrementalDualSimplex {
                 self.collect_pivot_column(col);
                 let direction = -reduced_cost.signum();
                 let entering_bound = if direction > 0.0 {
-                    self.work_ub[col]
+                    self.work_bounds[col].ub
                 } else {
-                    self.work_lb[col]
+                    self.work_bounds[col].lb
                 };
                 let entering_step = direction * (entering_bound - self.nonbasic_val[nb]);
                 let step = primal_ratio_test(
@@ -2492,8 +2458,7 @@ impl IncrementalDualSimplex {
                     entering_step,
                     &self.basic_primal,
                     &self.base_index,
-                    &self.work_lb,
-                    &self.work_ub,
+                    &self.work_bounds,
                     self.primal_tol,
                     1e-9,
                 );
@@ -2554,8 +2519,7 @@ impl IncrementalDualSimplex {
                                 &self.aq_vec,
                                 &self.basic_primal,
                                 &self.base_index,
-                                &self.work_lb,
-                                &self.work_ub,
+                                &self.work_bounds,
                             );
                         } else {
                             self.recompute_primal();
@@ -2718,10 +2682,11 @@ impl IncrementalDualSimplex {
 
             let out_col = self.base_index[row_out];
             let pivot_primal = self.basic_primal[row_out];
-            let (out_bound, movement) = if pivot_primal < self.work_lb[out_col] {
-                (self.work_lb[out_col], 1)
-            } else if pivot_primal > self.work_ub[out_col] {
-                (self.work_ub[out_col], -1)
+            let out_b = self.work_bounds[out_col];
+            let (out_bound, movement) = if pivot_primal < out_b.lb {
+                (out_b.lb, 1)
+            } else if pivot_primal > out_b.ub {
+                (out_b.ub, -1)
             } else {
                 self.dual_rhs.work_infeas[row_out] = 0.0;
                 self.dual_rhs.mark_row_dirty(row_out);
@@ -2801,10 +2766,10 @@ impl IncrementalDualSimplex {
                     let old_val = self.nonbasic_val[nb_pos];
                     let new_val = if mv == 1 {
                         self.nonbasic_move[nb_pos] = -1;
-                        self.work_ub[col]
+                        self.work_bounds[col].ub
                     } else {
                         self.nonbasic_move[nb_pos] = 1;
-                        self.work_lb[col]
+                        self.work_bounds[col].lb
                     };
                     self.nonbasic_val[nb_pos] = new_val;
                     let delta_x = new_val - old_val;
@@ -2852,8 +2817,7 @@ impl IncrementalDualSimplex {
                     &self.flip_rhs,
                     &self.basic_primal,
                     &self.base_index,
-                    &self.work_lb,
-                    &self.work_ub,
+                    &self.work_bounds,
                 );
             }
 
@@ -3161,7 +3125,8 @@ impl IncrementalDualSimplex {
             return false;
         }
         let m = self.nonbasic_move[nb as usize];
-        m == 1 || (m == 0 && (self.orig_ub[orig_var] - self.orig_lb[orig_var]).abs() <= 1e-12)
+        let ob = self.orig_bounds[orig_var];
+        m == 1 || (m == 0 && (ob.ub - ob.lb).abs() <= 1e-12)
     }
 
     /// Returns `true` if variable `orig_var` (structural `< num_col` or logical `>= num_col`)
@@ -3175,7 +3140,8 @@ impl IncrementalDualSimplex {
             return false;
         }
         let m = self.nonbasic_move[nb as usize];
-        m == -1 || (m == 0 && (self.orig_ub[orig_var] - self.orig_lb[orig_var]).abs() <= 1e-12)
+        let ob = self.orig_bounds[orig_var];
+        m == -1 || (m == 0 && (ob.ub - ob.lb).abs() <= 1e-12)
     }
 
     /// Returns unscaled `(lb, ub)` of variable `orig_var`
@@ -3248,11 +3214,6 @@ fn select_nonbasic_side(lb: f64, ub: f64, dual: f64, old_move: i8, dual_tol: f64
     } else {
         (NONBASIC_MOVE_FREE, 0.0)
     }
-}
-
-#[inline]
-fn boxed(lb: f64, ub: f64) -> bool {
-    lb > -INF * 0.5 && ub < INF * 0.5
 }
 
 #[inline]
@@ -3673,8 +3634,7 @@ mod tests {
             for (&v, &want) in lp.nonbasic_val.iter().zip(&reference.nonbasic_val) {
                 assert_eq!(v.to_bits(), want.to_bits());
             }
-            assert_eq!(lp.work_lb, reference.work_lb);
-            assert_eq!(lp.work_ub, reference.work_ub);
+            assert_eq!(lp.work_bounds, reference.work_bounds);
         }
     }
 

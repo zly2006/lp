@@ -72,7 +72,7 @@ impl Presolver {
         let mut a_value = Vec::with_capacity(eq_nnz);
         a_start.push(0);
         for &r in &eq_rows {
-            let rhs = self.row_lb[r];
+            let rhs = self.row_bounds[r].lb;
             let mut scale = rhs.abs();
             for &e in &self.row_entries[r] {
                 scale = scale.max(self.entries[e as usize].val.abs());

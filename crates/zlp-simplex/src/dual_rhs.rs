@@ -1,6 +1,6 @@
 //! Dual steepest-edge and Devex RHS pricing and candidate management.
 
-use crate::vector::SparseVec;
+use crate::vector::{Bounds, SparseVec};
 
 const COMPLETE_LIST_MAX: usize = 1024;
 const BLOCK_SHIFT: usize = 8; // 256 rows per block
@@ -102,9 +102,8 @@ pub struct DualRhs {
 }
 
 #[inline(always)]
-fn row_infeas(value: f64, lower: f64, upper: f64, eps: f64) -> f64 {
-    let viol = (lower - value).max(value - upper);
-    if viol > eps { viol * viol } else { 0.0 }
+fn row_infeas(value: f64, bounds: Bounds, eps: f64) -> f64 {
+    bounds.infeas_sq(value, eps)
 }
 
 /// Scan in row order. Block pricing keeps the first maximum, while dense
@@ -215,20 +214,16 @@ impl DualRhs {
         &mut self,
         basic_primal: &[f64],
         base_index: &[usize],
-        work_lb: &[f64],
-        work_ub: &[f64],
+        work_bounds: &[Bounds],
     ) {
         let eps = self.primal_tol;
         let n = self.num_row;
-        let n_vars = work_lb.len().min(work_ub.len());
-        let work_lb = &work_lb[..n_vars];
-        let work_ub = &work_ub[..n_vars];
         for ((dst, &v), &col) in self.work_infeas[..n]
             .iter_mut()
             .zip(&basic_primal[..n])
             .zip(&base_index[..n])
         {
-            *dst = row_infeas(v, work_lb[col], work_ub[col], eps);
+            *dst = row_infeas(v, work_bounds[col], eps);
         }
     }
 
@@ -238,10 +233,9 @@ impl DualRhs {
         changed: &SparseVec,
         basic_primal: &[f64],
         base_index: &[usize],
-        work_lb: &[f64],
-        work_ub: &[f64],
+        work_bounds: &[Bounds],
     ) {
-        self.refresh_changed::<false>(changed, basic_primal, base_index, work_lb, work_ub);
+        self.refresh_changed::<false>(changed, basic_primal, base_index, work_bounds);
     }
 
     pub(crate) fn update_infeas_and_list(
@@ -249,10 +243,9 @@ impl DualRhs {
         changed: &SparseVec,
         basic_primal: &[f64],
         base_index: &[usize],
-        work_lb: &[f64],
-        work_ub: &[f64],
+        work_bounds: &[Bounds],
     ) {
-        self.refresh_changed::<true>(changed, basic_primal, base_index, work_lb, work_ub);
+        self.refresh_changed::<true>(changed, basic_primal, base_index, work_bounds);
     }
 
     fn refresh_changed<const UPDATE_LIST: bool>(
@@ -260,8 +253,7 @@ impl DualRhs {
         changed: &SparseVec,
         basic_primal: &[f64],
         base_index: &[usize],
-        work_lb: &[f64],
-        work_ub: &[f64],
+        work_bounds: &[Bounds],
     ) {
         let rows = &changed.index[..changed.count];
         if rows.is_empty() {
@@ -273,9 +265,6 @@ impl DualRhs {
         let basic_primal = &basic_primal[..n];
         let base_index = &base_index[..n];
         let work_infeas = &mut self.work_infeas[..n];
-        let n_vars = work_lb.len().min(work_ub.len());
-        let work_lb = &work_lb[..n_vars];
-        let work_ub = &work_ub[..n_vars];
 
         if self.use_blocks {
             let num_blocks = n.div_ceil(BLOCK_SIZE);
@@ -289,7 +278,7 @@ impl DualRhs {
                 for &r in rows {
                     let value = basic_primal[r];
                     let col = base_index[r];
-                    let inf = row_infeas(value, work_lb[col], work_ub[col], eps);
+                    let inf = row_infeas(value, work_bounds[col], eps);
                     work_infeas[r] = inf;
                     let b = r >> BLOCK_SHIFT;
                     if block_dirty[b] != 0 {
@@ -318,11 +307,30 @@ impl DualRhs {
                     block_dirty[b] = 1;
                     self.dirty_blocks.push(b as u32);
                 }
+            } else if rows.len() * 2 >= n {
+                for b in 0..num_blocks {
+                    let start = b << BLOCK_SHIFT;
+                    let end = (start + BLOCK_SIZE).min(n);
+                    let mut dirty = false;
+                    let winner = block_best[b];
+                    let already_dirty = block_dirty[b] != 0;
+                    for r in start..end {
+                        let inf = row_infeas(basic_primal[r], work_bounds[base_index[r]], eps);
+                        work_infeas[r] = inf;
+                        if !already_dirty && (inf > eps2 || winner == r as u32) {
+                            dirty = true;
+                        }
+                    }
+                    if dirty {
+                        block_dirty[b] = 1;
+                        self.dirty_blocks.push(b as u32);
+                    }
+                }
             } else {
                 for &r in rows {
                     let value = basic_primal[r];
                     let col = base_index[r];
-                    let inf = row_infeas(value, work_lb[col], work_ub[col], eps);
+                    let inf = row_infeas(value, work_bounds[col], eps);
                     work_infeas[r] = inf;
                     let b = r >> BLOCK_SHIFT;
                     if block_dirty[b] == 0 && (inf > eps2 || block_best[b] == r as u32) {
@@ -336,7 +344,7 @@ impl DualRhs {
             for &r in rows {
                 let value = basic_primal[r];
                 let col = base_index[r];
-                let inf = row_infeas(value, work_lb[col], work_ub[col], eps);
+                let inf = row_infeas(value, work_bounds[col], eps);
                 work_infeas[r] = inf;
                 if inf > eps2 && work_mark[r] == 0 {
                     work_mark[r] = 1;
@@ -348,7 +356,7 @@ impl DualRhs {
             for &r in rows {
                 let value = basic_primal[r];
                 let col = base_index[r];
-                work_infeas[r] = row_infeas(value, work_lb[col], work_ub[col], eps);
+                work_infeas[r] = row_infeas(value, work_bounds[col], eps);
             }
         }
     }
@@ -583,10 +591,9 @@ mod tests {
         let n = 8192;
         let mut rhs = DualRhs::new(n, 0, 31);
         let basis: Vec<_> = (0..n).collect();
-        let lower = vec![0.0; n];
-        let upper = vec![1.0; n];
+        let bounds = vec![Bounds::new(0.0, 1.0); n];
         let mut primal = vec![-1.0; n];
-        rhs.recompute_infeas(&primal, &basis, &lower, &upper);
+        rhs.recompute_infeas(&primal, &basis, &bounds);
         rhs.set_infeas_list(0.01);
         let mut touched = SparseVec::new(n);
         touched.count = 4;
@@ -597,7 +604,7 @@ mod tests {
                 primal[*r] = -((step % 17 + 1) as f64);
                 rhs.work_weight[*r] = (1 + step % 3) as f64;
             }
-            rhs.update_infeas_and_list(&touched, &primal, &basis, &lower, &upper);
+            rhs.update_infeas_and_list(&touched, &primal, &basis, &bounds);
             black_box(rhs.choose_out());
         }
         eprintln!(
@@ -612,21 +619,20 @@ mod tests {
         let mut rhs = DualRhs::new(n, 0, 9);
         let basis: Vec<_> = (0..n).collect();
         let primal = vec![-1.0; n];
-        let lb = vec![0.0; n];
-        let ub = vec![1.0; n];
-        rhs.recompute_infeas(&primal, &basis, &lb, &ub);
+        let bounds = vec![Bounds::new(0.0, 1.0); n];
+        rhs.recompute_infeas(&primal, &basis, &bounds);
         rhs.set_infeas_list(0.0);
         let mut touched = SparseVec::new(n);
         for (r, w, winner) in [(61, 0.5, 61), (33, 0.5, 33), (75, 0.5, 33)] {
             touched.set_unit(r);
             rhs.work_weight[r] = w;
-            rhs.update_infeas_and_list(&touched, &primal, &basis, &lb, &ub);
+            rhs.update_infeas_and_list(&touched, &primal, &basis, &bounds);
             assert!(rhs.dirty_blocks.is_empty());
             assert_eq!(rhs.choose_out(), Some(winner));
         }
         touched.set_unit(33);
         rhs.work_weight[33] = 2.0;
-        rhs.update_infeas_and_list(&touched, &primal, &basis, &lb, &ub);
+        rhs.update_infeas_and_list(&touched, &primal, &basis, &bounds);
         assert_eq!(rhs.dirty_blocks, [0]);
         assert_eq!(rhs.choose_out(), Some(61));
     }
@@ -638,11 +644,10 @@ mod tests {
         for (n, initially_active) in [(63, 35), (769, 8), (1219, 430), (4613, 2100)] {
             let mut rhs = DualRhs::new(n, 0, 2022);
             let basis: Vec<_> = (0..n).rev().collect();
-            let lower = vec![0.0; n];
-            let upper = vec![1.0; n];
+            let bounds = vec![Bounds::new(0.0, 1.0); n];
             let mut primal = vec![0.5; n];
             primal[..initially_active].fill(-2.0);
-            rhs.recompute_infeas(&primal, &basis, &lower, &upper);
+            rhs.recompute_infeas(&primal, &basis, &bounds);
             rhs.set_infeas_list(0.0);
             rhs.use_complete_list_if_sparse();
 
@@ -662,7 +667,7 @@ mod tests {
                     };
                     rhs.work_weight[*r] = [1.0, 4.0, 4.0_f64.next_up()][iteration % 3];
                 }
-                rhs.update_infeas_and_list(&changed, &primal, &basis, &lower, &upper);
+                rhs.update_infeas_and_list(&changed, &primal, &basis, &bounds);
 
                 let blocks = rhs.use_blocks;
                 // Peek at the same draw without advancing the production scan.

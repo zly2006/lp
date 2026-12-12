@@ -1,6 +1,90 @@
-//! Compact hybrid sparse/dense vector for simplex operations.
+//! Compact hybrid sparse/dense vector and cache-aligned bound pair for simplex operations.
+
+use zlp_io::INF;
 
 pub const TINY: f64 = 1e-14;
+const INF_THRESH: f64 = INF * 0.5;
+
+/// 16-byte lower/upper bound pair (`4` pairs per 64-byte cache line, never
+/// straddling a cache-line boundary) to halve random-access cache and TLB misses
+/// when reading or updating variable/row bounds together.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bounds {
+    /// Lower bound (`-INF` when unbounded below).
+    pub lb: f64,
+    /// Upper bound (`+INF` when unbounded above).
+    pub ub: f64,
+}
+
+const _: () = assert!(size_of::<Bounds>() == 16 && align_of::<Bounds>() == 8);
+
+impl Default for Bounds {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::FREE
+    }
+}
+
+impl Bounds {
+    /// Unbounded free interval `[-INF, +INF]`.
+    pub const FREE: Self = Self { lb: -INF, ub: INF };
+
+    /// Construct a bound pair `[lb, ub]`.
+    #[inline(always)]
+    pub const fn new(lb: f64, ub: f64) -> Self {
+        Self { lb, ub }
+    }
+
+    /// Whether the lower bound is finite (`lb > -0.5 * INF`).
+    #[inline(always)]
+    pub fn has_lb(self) -> bool {
+        self.lb > -INF_THRESH
+    }
+
+    /// Whether the upper bound is finite (`ub < 0.5 * INF`).
+    #[inline(always)]
+    pub fn has_ub(self) -> bool {
+        self.ub < INF_THRESH
+    }
+
+    /// Whether both lower and upper bounds are finite.
+    #[inline(always)]
+    pub fn is_boxed(self) -> bool {
+        self.has_lb() && self.has_ub()
+    }
+
+    /// Whether neither bound is finite.
+    #[inline(always)]
+    pub fn is_free(self) -> bool {
+        !self.has_lb() && !self.has_ub()
+    }
+
+    /// Whether lower and upper bounds are equal (`lb == ub`).
+    #[inline(always)]
+    pub fn is_fixed(self) -> bool {
+        self.lb == self.ub
+    }
+
+    /// Bound span `(ub - lb).min(INF)` for BFRT bound-flip capacity.
+    #[inline(always)]
+    pub fn span(self) -> f64 {
+        (self.ub - self.lb).min(INF)
+    }
+
+    /// Signed distance outside `[lb, ub]` (positive when violated, `<= 0` when feasible).
+    #[inline(always)]
+    pub fn violation(self, value: f64) -> f64 {
+        (self.lb - value).max(value - self.ub)
+    }
+
+    /// Squared bound violation when exceeding `eps`, else `0.0`.
+    #[inline(always)]
+    pub fn infeas_sq(self, value: f64, eps: f64) -> f64 {
+        let viol = self.violation(value);
+        if viol > eps { viol * viol } else { 0.0 }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct SparseVec {

@@ -149,10 +149,10 @@ fn multi_entry_aggregation_recovers_primal_and_dual() {
         let mut budget = 1000;
         assert!(worker.bounds_implied_on_face(
             worker.entries[worker.col_entries[0][0] as usize],
-            worker.row_lb[0],
+            worker.row_bounds[0].lb,
             &mut budget
         ));
-        assert!(worker.aggregate(0, 0, worker.row_lb[0], 0));
+        assert!(worker.aggregate(0, 0, worker.row_bounds[0].lb, 0));
         assert!(worker.entries.len() - worker.free_entries.len() <= before);
         let result = worker.run(Instant::now()).unwrap();
         assert!(result.stats.aggregations >= 1);
@@ -186,7 +186,7 @@ fn independent_ranged_row_proves_a_boxed_pivot_implied_free() {
     let mut budget = 1000;
     assert!(worker.bounds_implied_on_face(
         worker.entries[worker.col_entries[0][0] as usize],
-        worker.row_lb[0],
+        worker.row_bounds[0].lb,
         &mut budget
     ));
     assert!(worker.run_aggregator().1);
@@ -240,12 +240,12 @@ fn fill_budget_counts_insertions_cancellations_and_deleted_pivot() {
     );
     let mut worker = Presolver::from_model(&model, None).unwrap();
     let before = worker.entries.len();
-    assert!(!worker.aggregate(0, 0, worker.row_lb[0], 0));
+    assert!(!worker.aggregate(0, 0, worker.row_bounds[0].lb, 0));
     assert_eq!(worker.stats.aggregation_rejected_fill, 1);
     assert_eq!(worker.entries.len(), before);
     assert!(worker.row_active.iter().all(|&v| v));
     assert!(worker.ops.is_empty());
-    assert!(worker.aggregate(0, 0, worker.row_lb[0], 3));
+    assert!(worker.aggregate(0, 0, worker.row_bounds[0].lb, 3));
     assert_eq!(worker.entries.len() - worker.free_entries.len(), before + 3);
     let result = worker.run(Instant::now()).unwrap();
     solve_and_check(&result, &model);
@@ -270,7 +270,7 @@ fn aggregation_counts_late_cancellations_and_rejects_unsafe_bounds_and_overflow(
     );
     let mut worker = Presolver::from_model(&model, None).unwrap();
     let before = worker.entries.len();
-    assert!(worker.aggregate(0, 0, worker.row_lb[0], 0));
+    assert!(worker.aggregate(0, 0, worker.row_bounds[0].lb, 0));
     assert_eq!(worker.entries.len() - worker.free_entries.len(), before - 6);
 
     let boxed = build_model(
@@ -301,7 +301,7 @@ fn aggregation_counts_late_cancellations_and_rejects_unsafe_bounds_and_overflow(
         ],
     );
     let mut worker = Presolver::from_model(&overflow, None).unwrap();
-    assert!(!worker.aggregate(0, 0, worker.row_lb[0], 0));
+    assert!(!worker.aggregate(0, 0, worker.row_bounds[0].lb, 0));
     assert_eq!(worker.stats.aggregation_rejected_numerical, 1);
     assert!(worker.ops.is_empty());
     assert!(worker.row_active.iter().all(|&active| active));
@@ -319,7 +319,10 @@ fn markowitz_threshold_applies_to_doubletons_and_singletons() {
             &[(0, 0, pivot), (0, 1, 1.0)],
         );
         let mut worker = Presolver::from_model(&model, None).unwrap();
-        assert_eq!(worker.aggregate(0, 0, worker.row_lb[0], 0), pivot >= 0.001);
+        assert_eq!(
+            worker.aggregate(0, 0, worker.row_bounds[0].lb, 0),
+            pivot >= 0.001
+        );
         let mut worker = Presolver::from_model(&model, None).unwrap();
         worker.process_col(0);
         assert_eq!(!worker.col_active[0], pivot >= 0.001);
@@ -334,7 +337,7 @@ fn markowitz_threshold_applies_to_doubletons_and_singletons() {
         &[(0, 0, 1.0), (0, 1, 1.0), (1, 0, 1.0), (1, 1, 1.0 + epsilon)],
     );
     let mut worker = Presolver::from_model(&model, None).unwrap();
-    assert!(worker.aggregate(0, 0, worker.row_lb[0], 0));
+    assert!(worker.aggregate(0, 0, worker.row_bounds[0].lb, 0));
     assert_eq!(
         worker.entries[worker.row_entries[1][0] as usize].val,
         epsilon
@@ -775,7 +778,7 @@ fn implied_upper_bound_cannot_own_a_lower_bound_price() {
     );
     let mut worker = Presolver::from_model(&lp, None).unwrap();
     worker.process_row(0);
-    assert!(worker.col_ub.iter().all(|&u| u < 2.));
+    assert!(worker.col_bounds.iter().all(|b| b.ub < 2.));
     let pre = worker
         .finalize(PresolveStatus::Reduced, Instant::now())
         .unwrap();
@@ -1634,7 +1637,7 @@ fn unrepresentable_first_box_still_allows_later_parallel_columns_to_merge() {
         let mut lp = Presolver::from_model(&model, None).unwrap();
         assert!(lp.run_parallel(ParallelAxis::Column).1);
         assert_eq!(lp.stats.parallel_cols, 1);
-        assert_eq!(&lp.col_ub[..2], &[big, 2.0]);
+        assert_eq!([lp.col_bounds[0].ub, lp.col_bounds[1].ub], [big, 2.0]);
         let result = lp
             .finalize(PresolveStatus::Reduced, Instant::now())
             .unwrap();
@@ -1668,7 +1671,7 @@ fn weaker_nonrepresentable_side_does_not_hide_a_tighter_exact_side() {
         );
         let mut lp = Presolver::from_model(&model, None).unwrap();
         assert!(lp.run_parallel(ParallelAxis::Row).1);
-        assert_eq!((lp.row_lb[0], lp.row_ub[0]), (1.0, 3.0));
+        assert_eq!((lp.row_bounds[0].lb, lp.row_bounds[0].ub), (1.0, 3.0));
         let result = lp
             .finalize(PresolveStatus::Reduced, Instant::now())
             .unwrap();
@@ -2053,9 +2056,9 @@ fn test_implied_bounds_tightening() {
     let mut worker = Presolver::from_model(&m, None).unwrap();
     worker.process_row(0);
     worker.process_row(1);
-    assert!(worker.col_lb[0] >= 4.0 - 1e-6);
-    assert!(worker.col_ub[0] <= 5.0 + 1e-6);
-    assert!(worker.col_ub[1] <= 1.0 + 1e-6);
+    assert!(worker.col_bounds[0].lb >= 4.0 - 1e-6);
+    assert!(worker.col_bounds[0].ub <= 5.0 + 1e-6);
+    assert!(worker.col_bounds[1].ub <= 1.0 + 1e-6);
 
     let res = presolve(&m);
     assert_eq!(res.status, PresolveStatus::EmptyOptimal);

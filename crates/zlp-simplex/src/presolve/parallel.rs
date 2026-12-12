@@ -1,6 +1,6 @@
 use super::{
-    Entry, INF, INF_THRESH, LoopOutcome, PostsolveOp, Presolver, PriceRounding, exact_product,
-    exact_sum, expired, has_lb, has_ub, splitmix64,
+    Bounds, Entry, INF, INF_THRESH, LoopOutcome, PostsolveOp, Presolver, PriceRounding,
+    exact_product, exact_sum, expired, has_lb, has_ub, splitmix64,
 };
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -138,10 +138,10 @@ impl Presolver {
             } else {
                 // Keep checking matrix proportionality only when either column can
                 // act as an unbounded donor for parallel-column dominance.
-                let can_dominate = ((!has_ub(self.col_ub[keep]) || !has_lb(self.col_lb[keep]))
-                    && (has_lb(self.col_lb[other]) || has_ub(self.col_ub[other])))
-                    || ((!has_ub(self.col_ub[other]) || !has_lb(self.col_lb[other]))
-                        && (has_lb(self.col_lb[keep]) || has_ub(self.col_ub[keep])));
+                let kb = self.col_bounds[keep];
+                let ob = self.col_bounds[other];
+                let can_dominate = ((!kb.has_ub() || !kb.has_lb()) && (ob.has_lb() || ob.has_ub()))
+                    || ((!ob.has_ub() || !ob.has_lb()) && (kb.has_lb() || kb.has_ub()));
                 if !can_dominate {
                     return ParallelMatch::Mismatch;
                 }
@@ -200,22 +200,24 @@ impl Presolver {
             return false;
         }
         let c_victim = self.col_cost[victim];
+        let db = self.col_bounds[donor];
+        let vb = self.col_bounds[victim];
         let can_reduce = c_victim >= transfer_cost
             && if alpha > 0.0 {
-                !has_ub(self.col_ub[donor])
+                !db.has_ub()
             } else {
-                !has_lb(self.col_lb[donor])
+                !db.has_lb()
             };
         let can_increase = c_victim <= transfer_cost
             && if alpha > 0.0 {
-                !has_lb(self.col_lb[donor])
+                !db.has_lb()
             } else {
-                !has_ub(self.col_ub[donor])
+                !db.has_ub()
             };
-        let bound = if can_reduce && has_lb(self.col_lb[victim]) {
-            self.col_lb[victim]
-        } else if can_increase && has_ub(self.col_ub[victim]) {
-            self.col_ub[victim]
+        let bound = if can_reduce && vb.has_lb() {
+            vb.lb
+        } else if can_increase && vb.has_ub() {
+            vb.ub
         } else {
             return false;
         };
@@ -234,6 +236,7 @@ impl Presolver {
         other: usize,
         alpha: f64,
     ) -> (LoopOutcome, bool) {
+        let keep_rb = self.row_bounds[keep];
         let intersect_side = |bound, lower: bool| {
             let from_lower = (alpha > 0.0) == lower;
             if !(if from_lower {
@@ -247,24 +250,25 @@ impl Presolver {
             // A strict comparison to a representable endpoint survives
             // rounding to nearest. Only a side we actually install needs
             // an exactly representable quotient.
-            if lower && has_lb(self.row_lb[keep]) && value < self.row_lb[keep] {
-                return Some(self.row_lb[keep]);
+            if lower && keep_rb.has_lb() && value < keep_rb.lb {
+                return Some(keep_rb.lb);
             }
-            if !lower && has_ub(self.row_ub[keep]) && value > self.row_ub[keep] {
-                return Some(self.row_ub[keep]);
+            if !lower && keep_rb.has_ub() && value > keep_rb.ub {
+                return Some(keep_rb.ub);
             }
             (value.abs() < INF_THRESH && exact_product(alpha, value, bound)).then_some(value)
         };
-        let (lb, ub) = (self.row_lb[other], self.row_ub[other]);
+        let other_rb = self.row_bounds[other];
+        let (lb, ub) = (other_rb.lb, other_rb.ub);
         let lower = intersect_side(if alpha > 0.0 { lb } else { ub }, true);
         let upper = intersect_side(if alpha > 0.0 { ub } else { lb }, false);
         let (Some(lower), Some(upper)) = (lower, upper) else {
             return (LoopOutcome::Continue, false);
         };
-        let removed_lower = lower > self.row_lb[keep];
-        let removed_upper = upper < self.row_ub[keep];
-        let lb = self.row_lb[keep].max(lower);
-        let ub = self.row_ub[keep].min(upper);
+        let removed_lower = lower > keep_rb.lb;
+        let removed_upper = upper < keep_rb.ub;
+        let lb = keep_rb.lb.max(lower);
+        let ub = keep_rb.ub.min(upper);
         if lb > ub {
             return (LoopOutcome::Infeasible, false);
         }
@@ -274,10 +278,9 @@ impl Presolver {
             alpha,
             removed_lower,
             removed_upper,
-            keep_rounding: PriceRounding::for_bounds(self.row_lb[keep], self.row_ub[keep]),
+            keep_rounding: PriceRounding::for_bounds(keep_rb.lb, keep_rb.ub),
         });
-        self.row_lb[keep] = lb;
-        self.row_ub[keep] = ub;
+        self.row_bounds[keep] = Bounds::new(lb, ub);
         self.delete_row(other);
         self.enqueue_row(keep as u32);
         self.stats.parallel_rows += 1;
@@ -285,8 +288,10 @@ impl Presolver {
     }
 
     fn merge_parallel_cols(&mut self, keep: usize, other: usize, alpha: f64) -> bool {
-        let (lb1, ub1) = (self.col_lb[keep], self.col_ub[keep]);
-        let (lb2, ub2) = (self.col_lb[other], self.col_ub[other]);
+        let b1 = self.col_bounds[keep];
+        let b2 = self.col_bounds[other];
+        let (lb1, ub1) = (b1.lb, b1.ub);
+        let (lb2, ub2) = (b2.lb, b2.ub);
         let endpoint = |a, b, finite: bool, missing| {
             if !finite {
                 return Some(missing);
@@ -320,8 +325,7 @@ impl Presolver {
             lb2,
             ub2,
         });
-        self.col_lb[keep] = lo;
-        self.col_ub[keep] = hi;
+        self.col_bounds[keep] = Bounds::new(lo, hi);
         self.delete_col(other);
         self.enqueue_col(keep as u32);
         self.stats.parallel_cols += 1;
@@ -390,9 +394,10 @@ impl Presolver {
             let value = factor * bound;
             exact_product(factor, bound, value).then_some(value)
         };
-        let (lb, ub) = (self.row_lb[target], self.row_ub[target]);
-        let source_bound =
-            |maximum| extremum(scale, self.row_lb[source], self.row_ub[source], maximum);
+        let target_rb = self.row_bounds[target];
+        let (lb, ub) = (target_rb.lb, target_rb.ub);
+        let source_rb = self.row_bounds[source];
+        let source_bound = |maximum| extremum(scale, source_rb.lb, source_rb.ub, maximum);
         let mut lo = if has_lb(lb) {
             source_bound(false)
         } else {
@@ -420,12 +425,8 @@ impl Presolver {
             if diff == 0.0 {
                 return true;
             }
-            let extend = |sum, maximum| {
-                exact_sum(
-                    sum,
-                    extremum(diff, self.col_lb[c], self.col_ub[c], maximum)?,
-                )
-            };
+            let cb = self.col_bounds[c];
+            let extend = |sum, maximum| exact_sum(sum, extremum(diff, cb.lb, cb.ub, maximum)?);
             lo = lo.and_then(|sum| extend(sum, false));
             hi = hi.and_then(|sum| extend(sum, true));
             (!has_lb(lb) || lo.is_some()) && (!has_ub(ub) || hi.is_some())

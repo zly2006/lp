@@ -18,7 +18,7 @@ use crate::simplex::{
     initial_bound, needs_ftran, pivot_solve_history, prepare_scaled_model, solve_empty_model,
     swap_basis_slot, value_on_side, xorshift64,
 };
-use crate::vector::{SparseVec, TINY};
+use crate::vector::{Bounds, SparseVec, TINY};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -198,21 +198,20 @@ fn primal_attempt(
     let ScaledModel {
         scaling,
         a_value,
-        orig_lb,
-        orig_ub,
+        orig_bounds,
         orig_cost,
         ..
     } = prepare_scaled_model(orig, opts.enable_scaling && !unscaled_restart);
 
     // Check explicit bound inconsistency.
-    for j in 0..tot_num {
-        if orig_lb[j] > orig_ub[j] + opts.primal_tol {
+    for b in &orig_bounds {
+        if b.lb > b.ub + opts.primal_tol {
             prof.total_secs = t_all.elapsed().as_secs_f64();
             return SolveResult {
                 status: LpStatus::Infeasible,
                 objective: f64::INFINITY,
                 iterations,
-                primal_residual: orig_lb[j] - orig_ub[j],
+                primal_residual: b.lb - b.ub,
                 dual_residual: 0.0,
                 col_value: vec![0.0; num_col],
                 profile: prof,
@@ -236,17 +235,17 @@ fn primal_attempt(
     for (slot, &j) in nonbase_index.iter().enumerate() {
         inverse_nonbase[j] = slot as i32;
     }
-    let mut work_lb = orig_lb.clone();
-    let mut work_ub = orig_ub.clone();
+    let mut work_bounds = orig_bounds.clone();
     let mut nonbasic_move = vec![0i8; num_col];
     let mut nonbasic_val = vec![0.0f64; num_col];
     for (slot, &j) in nonbase_index.iter().enumerate() {
+        let b = work_bounds[j];
         (nonbasic_move[slot], nonbasic_val[slot]) = if let Some(basis) = &warm {
             let movement = basis.nonbasic_move[slot];
-            let value = value_on_side(work_lb[j], work_ub[j], movement);
+            let value = value_on_side(b.lb, b.ub, movement);
             (movement, value)
         } else {
-            initial_bound(work_lb[j], work_ub[j])
+            initial_bound(b.lb, b.ub)
         };
     }
 
@@ -263,8 +262,7 @@ fn primal_attempt(
             &mut base_index,
             &mut nonbase_index,
             &mut inverse_nonbase,
-            &orig_lb,
-            &orig_ub,
+            &orig_bounds,
             &orig_cost,
             &mut nonbasic_move,
             &mut nonbasic_val,
@@ -343,8 +341,7 @@ fn primal_attempt(
                 &mut inverse_nonbase,
                 &mut nonbasic_move,
                 &mut nonbasic_val,
-                &work_lb,
-                &work_ub,
+                &work_bounds,
                 warm.is_some(),
                 opts.deadline,
                 &mut prof,
@@ -392,8 +389,7 @@ fn primal_attempt(
     let (init_infeas_cnt, _) = recompute_p1_cost(
         &basic_primal,
         &base_index,
-        &work_lb,
-        &work_ub,
+        &work_bounds,
         opts.primal_tol,
         &mut p1_cost,
     );
@@ -466,8 +462,7 @@ fn primal_attempt(
             let (infeasible, _) = recompute_p1_cost(
                 &basic_primal,
                 &base_index,
-                &work_lb,
-                &work_ub,
+                &work_bounds,
                 opts.primal_tol,
                 &mut p1_cost,
             );
@@ -506,7 +501,8 @@ fn primal_attempt(
             delta_c_vec.clear();
             for &r in &aq_vec.index[..aq_vec.count] {
                 let c = base_index[r];
-                let slope = p1_row_cost(basic_primal[r], work_lb[c], work_ub[c], opts.primal_tol);
+                let b = work_bounds[c];
+                let slope = p1_row_cost(basic_primal[r], b.lb, b.ub, opts.primal_tol);
                 if slope != p1_cost[r] {
                     delta_c_vec.array[r] = slope - p1_cost[r];
                     delta_c_vec.index[delta_c_vec.count] = r;
@@ -580,15 +576,13 @@ fn primal_attempt(
 
     macro_rules! unperturb_bounds {
         () => {{
-            work_lb.copy_from_slice(&orig_lb);
-            work_ub.copy_from_slice(&orig_ub);
+            work_bounds.copy_from_slice(&orig_bounds);
             for (i, &col) in nonbase_index.iter().enumerate() {
-                let lo = orig_lb[col];
-                let hi = orig_ub[col];
-                if hi == lo {
+                let b = orig_bounds[col];
+                if b.is_fixed() {
                     nonbasic_move[i] = 0;
                 }
-                nonbasic_val[i] = value_on_side(lo, hi, nonbasic_move[i]);
+                nonbasic_val[i] = value_on_side(b.lb, b.ub, nonbasic_move[i]);
             }
         }};
     }
@@ -612,22 +606,20 @@ fn primal_attempt(
 
     let base_shift = 1e-5_f64.max(10.0 * opts.primal_tol);
     let warm_bounds = |j: usize, level: usize, jitter: f64| {
-        outward_bounds(
-            orig_lb[j],
-            orig_ub[j],
-            5e-6,
-            BOUND_SHIFT_FACTORS[level - 1],
-            jitter,
-        )
+        let b = orig_bounds[j];
+        let (lb, ub) = outward_bounds(b.lb, b.ub, 5e-6, BOUND_SHIFT_FACTORS[level - 1], jitter);
+        Bounds::new(lb, ub)
     };
     let relaxed_bounds = |j: usize, level: usize, jitter: f64| {
-        outward_bounds(
-            orig_lb[j],
-            orig_ub[j],
+        let b = orig_bounds[j];
+        let (lb, ub) = outward_bounds(
+            b.lb,
+            b.ub,
             base_shift,
             BOUND_SHIFT_FACTORS[level - 1],
             jitter,
-        )
+        );
+        Bounds::new(lb, ub)
     };
 
     // A crossover vertex can already be on the optimal face. Relax its
@@ -730,8 +722,7 @@ fn primal_attempt(
                     let (infeas_cnt, _) = recompute_p1_cost(
                         &basic_primal,
                         &base_index,
-                        &work_lb,
-                        &work_ub,
+                        &work_bounds,
                         opts.primal_tol,
                         &mut p1_cost,
                     );
@@ -780,8 +771,7 @@ fn primal_attempt(
                     let (infeas_cnt, _) = recompute_p1_cost(
                         &basic_primal,
                         &base_index,
-                        &work_lb,
-                        &work_ub,
+                        &work_bounds,
                         opts.primal_tol,
                         &mut p1_cost,
                     );
@@ -827,7 +817,8 @@ fn primal_attempt(
                     .iter()
                     .enumerate()
                     .map(|(i, &j)| {
-                        work_dual[i] * value_on_side(orig_lb[j], orig_ub[j], nonbasic_move[i])
+                        let b = orig_bounds[j];
+                        work_dual[i] * value_on_side(b.lb, b.ub, nonbasic_move[i])
                     })
                     .sum();
                 (
@@ -855,7 +846,7 @@ fn primal_attempt(
                 base_index
                     .iter()
                     .zip(&basic_primal)
-                    .map(|(&c, &x)| (work_lb[c] - x).max(x - work_ub[c]).max(0.0))
+                    .map(|(&c, &x)| work_bounds[c].violation(x).max(0.0))
                     .sum()
             } else {
                 phase_two_objective()
@@ -914,10 +905,10 @@ fn primal_attempt(
                 // as well. Reconstruct Bx_B = -Nx_N before the next ratio test.
                 let mut shifted = false;
                 for j in 0..tot_num {
-                    if orig_lb[j] < orig_ub[j] {
+                    if orig_bounds[j].lb < orig_bounds[j].ub {
                         let bounds = warm_bounds(j, perturbation_level, pert_rand[j]);
-                        shifted |= bounds != (orig_lb[j], orig_ub[j]);
-                        (work_lb[j], work_ub[j]) = bounds;
+                        shifted |= bounds != orig_bounds[j];
+                        work_bounds[j] = bounds;
                     }
                 }
                 if !shifted {
@@ -927,24 +918,25 @@ fn primal_attempt(
                 }
                 prof.bound_perturbations += 1;
                 for (slot, &j) in nonbase_index.iter().enumerate() {
-                    nonbasic_val[slot] = value_on_side(work_lb[j], work_ub[j], nonbasic_move[slot]);
+                    let b = work_bounds[j];
+                    nonbasic_val[slot] = value_on_side(b.lb, b.ub, nonbasic_move[slot]);
                 }
                 refresh_basic_values!();
                 if base_index.iter().zip(&basic_primal).any(|(&j, &x)| {
-                    !x.is_finite()
-                        || x < work_lb[j] - opts.primal_tol
-                        || x > work_ub[j] + opts.primal_tol
+                    let b = work_bounds[j];
+                    !x.is_finite() || x < b.lb - opts.primal_tol || x > b.ub + opts.primal_tol
                 }) {
                     // A displaced nonbasic can violate a fixed basic equality.
                     // Keep the entering side anchored until it joins the basis,
                     // so the RHS perturbation does not create a Phase 1 problem.
                     for (i, &j) in nonbase_index.iter().enumerate() {
                         match nonbasic_move[i] {
-                            1 => work_lb[j] = orig_lb[j],
-                            -1 => work_ub[j] = orig_ub[j],
+                            1 => work_bounds[j].lb = orig_bounds[j].lb,
+                            -1 => work_bounds[j].ub = orig_bounds[j].ub,
                             _ => {}
                         }
-                        nonbasic_val[i] = value_on_side(work_lb[j], work_ub[j], nonbasic_move[i]);
+                        let b = work_bounds[j];
+                        nonbasic_val[i] = value_on_side(b.lb, b.ub, nonbasic_move[i]);
                     }
                     refresh_primal_and_dual!();
                 }
@@ -953,8 +945,8 @@ fn primal_attempt(
             prof.bound_perturbations += 1;
             // Leave all nonbasics anchored at their working bounds.
             for &j in &base_index {
-                if warm.is_none() || orig_lb[j] < orig_ub[j] {
-                    (work_lb[j], work_ub[j]) = relaxed_bounds(j, perturbation_level, pert_rand[j]);
+                if warm.is_none() || orig_bounds[j].lb < orig_bounds[j].ub {
+                    work_bounds[j] = relaxed_bounds(j, perturbation_level, pert_rand[j]);
                 }
             }
             if phase == 1 {
@@ -962,8 +954,7 @@ fn primal_attempt(
                 recompute_p1_cost(
                     &basic_primal,
                     &base_index,
-                    &work_lb,
-                    &work_ub,
+                    &work_bounds,
                     opts.primal_tol,
                     &mut p1_cost,
                 );
@@ -997,8 +988,7 @@ fn primal_attempt(
                 &nonbase_index,
                 &nonbasic_move,
                 &work_dual,
-                &work_lb,
-                &work_ub,
+                &work_bounds,
                 active_dual_tol,
                 &mut flips,
             );
@@ -1032,11 +1022,11 @@ fn primal_attempt(
                 let affected = &aq_vec.index[..aq_vec.count];
                 if finite_rhs
                     && affected.iter().all(|&r| {
-                        let j = base_index[r];
+                        let b = work_bounds[base_index[r]];
                         let end = basic_primal[r] + aq_vec.array[r];
                         end.is_finite()
-                            && end >= work_lb[j] - 0.5 * opts.primal_tol
-                            && end <= work_ub[j] + 0.5 * opts.primal_tol
+                            && end >= b.lb - 0.5 * opts.primal_tol
+                            && end <= b.ub + 0.5 * opts.primal_tol
                     })
                 {
                     for &r in affected {
@@ -1086,10 +1076,11 @@ fn primal_attempt(
 
         // 3. Harris 2-pass primal ratio test (+ bound flipping).
         let t_ratio = sample_time.then(Instant::now);
+        let entering_b = work_bounds[entering_col];
         let entering_bound = if direction > 0.0 {
-            work_ub[entering_col]
+            entering_b.ub
         } else {
-            work_lb[entering_col]
+            entering_b.lb
         };
         let entering_step = if entering_bound.abs() < INF * 0.5 {
             (direction * (entering_bound - nonbasic_val[col_in_nb])).max(0.0)
@@ -1110,8 +1101,7 @@ fn primal_attempt(
                 -direction * work_dual[col_in_nb],
                 &basic_primal,
                 &base_index,
-                &work_lb,
-                &work_ub,
+                &work_bounds,
                 opts.primal_tol,
                 pivot_tol,
                 &mut breakpoints,
@@ -1126,8 +1116,7 @@ fn primal_attempt(
                 entering_step,
                 &basic_primal,
                 &base_index,
-                &work_lb,
-                &work_ub,
+                &work_bounds,
                 opts.primal_tol,
                 pivot_tol,
                 phase == 1,
@@ -1188,7 +1177,7 @@ fn primal_attempt(
                 }
                 pricing.changed(col_in_nb);
                 nonbasic_val[col_in_nb] = entering_bound;
-                nonbasic_move[col_in_nb] = if work_ub[entering_col] == work_lb[entering_col] {
+                nonbasic_move[col_in_nb] = if entering_b.is_fixed() {
                     0
                 } else if direction > 0.0 {
                     -1
@@ -1303,7 +1292,7 @@ fn primal_attempt(
                     && theta_primal.abs()
                         <= base_shift * BOUND_SHIFT_FACTORS[perturbation_level - 1]
                 {
-                    (work_lb[entering_col], work_ub[entering_col]) = if warm.is_some() {
+                    work_bounds[entering_col] = if warm.is_some() {
                         warm_bounds(entering_col, perturbation_level, pert_rand[entering_col])
                     } else {
                         relaxed_bounds(entering_col, perturbation_level, pert_rand[entering_col])
@@ -1318,8 +1307,7 @@ fn primal_attempt(
                     &mut inverse_nonbase,
                     &mut nonbasic_val,
                     &mut nonbasic_move,
-                    &work_lb,
-                    &work_ub,
+                    &work_bounds,
                     row_out,
                     col_in_nb,
                     out_bound,
@@ -1482,8 +1470,7 @@ pub(crate) fn crash_start_basis(
     base: &mut [usize],
     nonbase: &mut [usize],
     inverse: &mut [i32],
-    lower: &[f64],
-    upper: &[f64],
+    bounds: &[Bounds],
     cost: &[f64],
     moves: &mut [i8],
     values: &mut [f64],
@@ -1491,8 +1478,7 @@ pub(crate) fn crash_start_basis(
     profile: &mut SimplexProfile,
 ) -> bool {
     crash_start_basis_impl(
-        matrix, factor, base, nonbase, inverse, lower, upper, cost, moves, values, opts, profile,
-        false,
+        matrix, factor, base, nonbase, inverse, bounds, cost, moves, values, opts, profile, false,
     )
 }
 
@@ -1506,8 +1492,7 @@ pub(crate) fn crash_start_basis_zero_cost(
     base: &mut [usize],
     nonbase: &mut [usize],
     inverse: &mut [i32],
-    lower: &[f64],
-    upper: &[f64],
+    bounds: &[Bounds],
     cost: &[f64],
     moves: &mut [i8],
     values: &mut [f64],
@@ -1515,8 +1500,7 @@ pub(crate) fn crash_start_basis_zero_cost(
     profile: &mut SimplexProfile,
 ) -> bool {
     crash_start_basis_impl(
-        matrix, factor, base, nonbase, inverse, lower, upper, cost, moves, values, opts, profile,
-        true,
+        matrix, factor, base, nonbase, inverse, bounds, cost, moves, values, opts, profile, true,
     )
 }
 
@@ -1527,8 +1511,7 @@ fn crash_start_basis_impl(
     base: &mut [usize],
     nonbase: &mut [usize],
     inverse: &mut [i32],
-    lower: &[f64],
-    upper: &[f64],
+    bounds: &[Bounds],
     cost: &[f64],
     moves: &mut [i8],
     values: &mut [f64],
@@ -1539,8 +1522,7 @@ fn crash_start_basis_impl(
     let logical_dual_feasible = dual_violation(moves, &cost[..matrix.num_col]) == 0.;
     let pivots = triangular_crash(
         matrix,
-        lower,
-        upper,
+        bounds,
         cost,
         values,
         opts.primal_tol,
@@ -1583,8 +1565,7 @@ struct CrashPivot {
 /// Return the leaving slack's move and bound along with each structural pivot.
 fn triangular_crash(
     matrix: &SparseMatrix,
-    lb: &[f64],
-    ub: &[f64],
+    bounds: &[Bounds],
     cost: &[f64],
     initial: &[f64],
     tol: f64,
@@ -1601,16 +1582,17 @@ fn triangular_crash(
     // When the logical vertex already satisfies both sets of bounds and
     // reduced-cost signs, a structural basis cannot save a pivot.
     if logical_dual_feasible
-        && slack
-            .iter()
-            .enumerate()
-            .all(|(r, &s)| s >= lb[n + r] && s <= ub[n + r])
+        && slack.iter().enumerate().all(|(r, &s)| {
+            let b = bounds[n + r];
+            s >= b.lb && s <= b.ub
+        })
     {
         return Vec::new();
     }
     let mut rows: Vec<_> = (0..matrix.num_row)
         .filter(|&r| {
-            ub[n + r] - lb[n + r] <= tol || slack[r] < lb[n + r] - tol || slack[r] > ub[n + r] + tol
+            let b = bounds[n + r];
+            b.ub - b.lb <= tol || slack[r] < b.lb - tol || slack[r] > b.ub + tol
         })
         .collect();
     rows.sort_unstable_by_key(|&r| (matrix.unpartitioned_row(r).0.len(), r));
@@ -1622,7 +1604,7 @@ fn triangular_crash(
     let mut col_max = vec![0.0_f64; n];
     let mut last_col = vec![usize::MAX; matrix.num_row];
     for c in 0..n {
-        blocked[c] = ub[c] == lb[c] || (zero_cost_only && cost[c] != 0.0);
+        blocked[c] = bounds[c].is_fixed() || (zero_cost_only && cost[c] != 0.0);
         for k in matrix.a_start[c]..matrix.a_start[c + 1] {
             let r = matrix.a_index[k] as usize;
             let a = matrix.a_value[k];
@@ -1639,7 +1621,8 @@ fn triangular_crash(
     if matrix.num_row >= 4096 {
         remaining.resize(matrix.num_row, 0usize);
         for &r in &rows {
-            if lb[n + r] == ub[n + r] {
+            let rb = bounds[n + r];
+            if rb.is_fixed() {
                 let degree = matrix
                     .unpartitioned_row(r)
                     .0
@@ -1647,7 +1630,7 @@ fn triangular_crash(
                     .filter(|&&c| !blocked[c as usize])
                     .count();
                 remaining[r] = degree;
-                if degree == 1 && (slack[r] - lb[n + r]).abs() > tol {
+                if degree == 1 && (slack[r] - rb.lb).abs() > tol {
                     singletons.push_back(r);
                 }
             }
@@ -1656,14 +1639,13 @@ fn triangular_crash(
     let mut pivots = Vec::new();
     let mut rows = rows.into_iter();
     while let Some(r) = singletons.pop_front().or_else(|| rows.next()) {
-        let lo = lb[n + r];
-        let hi = ub[n + r];
-        let (movement, bound) = if hi == lo {
-            (0, lo)
-        } else if slack[r] < lo {
-            (1, lo)
-        } else if slack[r] > hi {
-            (-1, hi)
+        let rb = bounds[n + r];
+        let (movement, bound) = if rb.is_fixed() {
+            (0, rb.lb)
+        } else if slack[r] < rb.lb {
+            (1, rb.lb)
+        } else if slack[r] > rb.ub {
+            (-1, rb.ub)
         } else {
             continue;
         };
@@ -1678,7 +1660,8 @@ fn triangular_crash(
             }
             let delta = (slack[r] - bound) / a;
             let x = initial[c] + delta;
-            if !x.is_finite() || x < lb[c] - tol || x > ub[c] + tol {
+            let cb = bounds[c];
+            if !x.is_finite() || x < cb.lb - tol || x > cb.ub + tol {
                 continue;
             }
             let degree = matrix.a_start[c + 1] - matrix.a_start[c];
@@ -1705,7 +1688,7 @@ fn triangular_crash(
                         let degree = &mut remaining[i];
                         if *degree > 0 {
                             *degree -= 1;
-                            if *degree == 1 && (slack[i] - lb[n + i]).abs() > tol {
+                            if *degree == 1 && (slack[i] - bounds[n + i].lb).abs() > tol {
                                 singletons.push_back(i);
                             }
                         }
@@ -1806,8 +1789,7 @@ fn p1_row_cost(val: f64, lo: f64, hi: f64, tol: f64) -> f64 {
 fn recompute_p1_cost(
     basic_primal: &[f64],
     base_index: &[usize],
-    lb: &[f64],
-    ub: &[f64],
+    bounds: &[Bounds],
     tol: f64,
     p1_cost: &mut [f64],
 ) -> (usize, f64) {
@@ -1816,16 +1798,15 @@ fn recompute_p1_cost(
     for r in 0..base_index.len() {
         let col = base_index[r];
         let x = basic_primal[r];
-        let lo = lb[col];
-        let hi = ub[col];
-        if x < lo - tol {
+        let b = bounds[col];
+        if x < b.lb - tol {
             p1_cost[r] = -1.0;
             cnt += 1;
-            max_inf = max_inf.max(lo - x);
-        } else if x > hi + tol {
+            max_inf = max_inf.max(b.lb - x);
+        } else if x > b.ub + tol {
             p1_cost[r] = 1.0;
             cnt += 1;
-            max_inf = max_inf.max(x - hi);
+            max_inf = max_inf.max(x - b.ub);
         } else {
             p1_cost[r] = 0.0;
         }
@@ -2250,8 +2231,7 @@ fn phase_two_flip_candidates(
     nonbase: &[usize],
     moves: &[i8],
     dual: &[f64],
-    lb: &[f64],
-    ub: &[f64],
+    bounds: &[Bounds],
     tol: f64,
     flips: &mut Vec<(usize, f64)>,
 ) {
@@ -2263,14 +2243,14 @@ fn phase_two_flip_candidates(
         let slot = (entering + offset) % nonbase.len();
         let var = nonbase[slot];
         let movement = moves[slot];
+        let b = bounds[var];
         if matches!(movement, 1 | -1)
-            && lb[var] > -INF * 0.5
-            && ub[var] < INF * 0.5
-            && lb[var] < ub[var]
+            && b.is_boxed()
+            && b.lb < b.ub
             && dual[slot].is_finite()
             && f64::from(movement) * dual[slot] < -tol
         {
-            flips.push((slot, if movement == 1 { ub[var] } else { lb[var] }));
+            flips.push((slot, if movement == 1 { b.ub } else { b.lb }));
             if flips.len() == limit {
                 break;
             }
@@ -2318,8 +2298,7 @@ fn phase_one_long_step(
     mut improvement: f64,
     primal: &[f64],
     basis: &[usize],
-    lb: &[f64],
-    ub: &[f64],
+    bounds: &[Bounds],
     primal_tol: f64,
     pivot_tol: f64,
     events: &mut Vec<Breakpoint>,
@@ -2329,22 +2308,22 @@ fn phase_one_long_step(
     let mut total_change = 0.0;
     for &row in &column.index[..column.count] {
         let delta = -direction * column.array[row];
-        let var = basis[row];
+        let b = bounds[basis[row]];
         let x = primal[row];
         if !x.is_finite() || !delta.is_finite() {
             return Some(PrimalRatioResult::Unstable);
         }
-        let slope = p1_row_cost(x, lb[var], ub[var], primal_tol);
+        let slope = p1_row_cost(x, b.lb, b.ub, primal_tol);
         // A row within feasibility tolerance is already priced at slope zero.
         // Only include transitions ahead of that slope in this direction.
         for (bound, movement, crosses) in [
             (
-                lb[var],
+                b.lb,
                 1,
                 (delta > 0.0 && slope < 0.0) || (delta < 0.0 && slope >= 0.0),
             ),
             (
-                ub[var],
+                b.ub,
                 -1,
                 (delta < 0.0 && slope > 0.0) || (delta > 0.0 && slope <= 0.0),
             ),
@@ -2408,8 +2387,7 @@ fn harris_primal_ratio_test(
     entering_step: f64,
     primal: &[f64],
     basis: &[usize],
-    lb: &[f64],
-    ub: &[f64],
+    bounds: &[Bounds],
     primal_tol: f64,
     pivot_tol: f64,
     is_phase1: bool,
@@ -2427,8 +2405,8 @@ fn harris_primal_ratio_test(
         }
         let var = basis[row];
         let x = primal[row];
-        let lo = lb[var];
-        let hi = ub[var];
+        let b = bounds[var];
+        let (lo, hi) = (b.lb, b.ub);
 
         let blocker = if is_phase1 {
             if x < lo - primal_tol {
@@ -2497,8 +2475,8 @@ fn harris_primal_ratio_test(
         }
         let var = basis[row];
         let x = primal[row];
-        let lo = lb[var];
-        let hi = ub[var];
+        let b = bounds[var];
+        let (lo, hi) = (b.lb, b.ub);
 
         let candidate = if is_phase1 {
             if x < lo - primal_tol {
@@ -3088,12 +3066,19 @@ mod tests {
             vec![0, 1, 0, 2, 2, 2],
             vec![1.0, 1.0, 1.0, 1e-12, 0.0, 1.0],
         );
-        let lb = [0., 0., 0., 0., 1., -5., -1., -3.];
-        let ub = [INF, INF, INF, INF, 1., -4., -1., -3.];
+        let bounds = [
+            Bounds::new(0., INF),
+            Bounds::new(0., INF),
+            Bounds::new(0., INF),
+            Bounds::new(0., INF),
+            Bounds::new(1., 1.),
+            Bounds::new(-5., -4.),
+            Bounds::new(-1., -1.),
+            Bounds::new(-3., -3.),
+        ];
         let pivots = triangular_crash(
             &matrix,
-            &lb,
-            &ub,
+            &bounds,
             &[0.; 8],
             &[0., 0., 0., 0., 1.],
             1e-7,
@@ -3136,8 +3121,12 @@ mod tests {
         );
         let natural = triangular_crash(
             &matrix,
-            &[0., 0., -1., -1.],
-            &[INF, INF, -1., -1.],
+            &[
+                Bounds::new(0., INF),
+                Bounds::new(0., INF),
+                Bounds::new(-1., -1.),
+                Bounds::new(-1., -1.),
+            ],
             &[0.; 4],
             &[0.; 2],
             1e-7,
@@ -4245,7 +4234,7 @@ mod tests {
                 for (bland, expected) in [(false, 1), (true, 0)] {
                     assert!(matches!(
                         harris_primal_ratio_test(&column, 1.0, INF, &[0.0; 3], &[1, 2, 0],
-                            &[0.0; 3], &[INF; 3], 1e-7, 1e-9, phase_one, bland),
+                            &[Bounds::new(0.0, INF); 3], 1e-7, 1e-9, phase_one, bland),
                         PrimalRatioResult::Pivot {row, ..} if row == expected
                     ));
                 }
@@ -4538,8 +4527,12 @@ mod tests {
                         4.0,
                         &[0.0; 4],
                         &[0, 1, 2, 3],
-                        &[1.0, 3.0, 4.0, 5.0],
-                        &[2.0, INF, INF, INF],
+                        &[
+                            Bounds::new(1.0, 2.0),
+                            Bounds::new(3.0, INF),
+                            Bounds::new(4.0, INF),
+                            Bounds::new(5.0, INF),
+                        ],
                         1e-7,
                         1e-9,
                         &mut events,
@@ -4599,8 +4592,7 @@ mod tests {
                     step,
                     &[1.0],
                     &[0],
-                    &[0.0],
-                    &[2.0],
+                    &[Bounds::new(0.0, 2.0)],
                     1e-7,
                     1e-9,
                     false,
@@ -4714,8 +4706,7 @@ mod tests {
                     1.0,
                     &[x],
                     &[0],
-                    &[0.0],
-                    &[INF],
+                    &[Bounds::new(0.0, INF)],
                     1e-7,
                     1e-9,
                     phase_one,
@@ -4795,11 +4786,10 @@ mod tests {
         let pivot_tol = 1e-10;
         let primal = [1.0 + 0.6 * primal_tol, 0.0];
         let basis = [0, 1];
-        let lb = [0.0, 0.0];
-        let ub = [1.0, 2.0];
+        let bounds = [Bounds::new(0.0, 1.0), Bounds::new(0.0, 2.0)];
 
         let res = harris_primal_ratio_test(
-            &col, 1.0, INF, &primal, &basis, &lb, &ub, primal_tol, pivot_tol, false, false,
+            &col, 1.0, INF, &primal, &basis, &bounds, primal_tol, pivot_tol, false, false,
         );
         match res {
             PrimalRatioResult::Pivot { row, bound, .. } => {

@@ -12,7 +12,7 @@ use crate::primal::{
     restore_logical_basis,
 };
 use crate::scaling::Scaling;
-use crate::vector::SparseVec;
+use crate::vector::{Bounds, SparseVec};
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -127,8 +127,7 @@ pub(crate) fn xorshift64(state: &mut u64) -> u64 {
 pub(crate) struct ScaledModel {
     pub(crate) scaling: Scaling,
     pub(crate) a_value: Vec<f64>,
-    pub(crate) orig_lb: Vec<f64>,
-    pub(crate) orig_ub: Vec<f64>,
+    pub(crate) orig_bounds: Vec<Bounds>,
     pub(crate) orig_cost: Vec<f64>,
     pub(crate) row_lb: Vec<f64>,
     pub(crate) row_ub: Vec<f64>,
@@ -170,29 +169,29 @@ pub(crate) fn prepare_scaled_model(orig: &LpModel, enable_scaling: bool) -> Scal
     } else {
         Scaling::identity(num_row, num_col)
     };
-    let mut orig_lb = vec![-INF; tot_num];
-    let mut orig_ub = vec![INF; tot_num];
+    let mut orig_bounds = vec![Bounds::FREE; tot_num];
     let mut orig_cost = vec![0.0; tot_num];
-    orig_lb[..num_col].copy_from_slice(&col_lb[..num_col]);
-    orig_ub[..num_col].copy_from_slice(&col_ub[..num_col]);
+    for c in 0..num_col {
+        orig_bounds[c] = Bounds::new(col_lb[c], col_ub[c]);
+    }
     orig_cost[..num_col].copy_from_slice(&col_cost[..num_col]);
     for r in 0..num_row {
-        orig_lb[num_col + r] = if row_ub[r] >= INF * 0.5 {
+        let lb = if row_ub[r] >= INF * 0.5 {
             -INF
         } else {
             -row_ub[r]
         };
-        orig_ub[num_col + r] = if row_lb[r] <= -INF * 0.5 {
+        let ub = if row_lb[r] <= -INF * 0.5 {
             INF
         } else {
             -row_lb[r]
         };
+        orig_bounds[num_col + r] = Bounds::new(lb, ub);
     }
     ScaledModel {
         scaling,
         a_value,
-        orig_lb,
-        orig_ub,
+        orig_bounds,
         orig_cost,
         row_lb,
         row_ub,
@@ -339,46 +338,103 @@ pub(crate) fn apply_dse_weights(
     weights: &mut [f64],
     mut basic_primal: Option<(&mut [f64], f64)>,
 ) {
-    let rows = &aq.index[..aq.count];
-    match (&mut basic_primal, unpermuted_perm) {
-        (Some((primal, step)), Some(c2r)) => {
-            for &r in rows {
-                primal[r] -= *step * aq.array[r];
-                if r != row_out {
-                    let ratio = aq.array[r] * inv_ap;
-                    weights[r] = (weights[r] - 2.0 * ratio * cross_arr[c2r[r] as usize]
-                        + ratio * ratio * w_p)
-                        .max(1e-4);
+    let n = weights.len();
+    let aq_arr = &aq.array[..n];
+    if aq.count * 2 >= n {
+        match (&mut basic_primal, unpermuted_perm) {
+            (Some((primal, step)), Some(c2r)) => {
+                let s = *step;
+                let primal = &mut primal[..n];
+                let c2r = &c2r[..n];
+                for r in 0..n {
+                    let a = aq_arr[r];
+                    if a != 0.0 {
+                        primal[r] -= s * a;
+                        let ratio = a * inv_ap;
+                        weights[r] = (weights[r] - 2.0 * ratio * cross_arr[c2r[r] as usize]
+                            + ratio * ratio * w_p)
+                            .max(1e-4);
+                    }
+                }
+            }
+            (Some((primal, step)), None) => {
+                let s = *step;
+                let primal = &mut primal[..n];
+                let cross = &cross_arr[..n];
+                for r in 0..n {
+                    let a = aq_arr[r];
+                    if a != 0.0 {
+                        primal[r] -= s * a;
+                        let ratio = a * inv_ap;
+                        weights[r] =
+                            (weights[r] - 2.0 * ratio * cross[r] + ratio * ratio * w_p).max(1e-4);
+                    }
+                }
+            }
+            (None, Some(c2r)) => {
+                let c2r = &c2r[..n];
+                for r in 0..n {
+                    let a = aq_arr[r];
+                    if a != 0.0 {
+                        let ratio = a * inv_ap;
+                        weights[r] = (weights[r] - 2.0 * ratio * cross_arr[c2r[r] as usize]
+                            + ratio * ratio * w_p)
+                            .max(1e-4);
+                    }
+                }
+            }
+            (None, None) => {
+                let cross = &cross_arr[..n];
+                for r in 0..n {
+                    let a = aq_arr[r];
+                    if a != 0.0 {
+                        let ratio = a * inv_ap;
+                        weights[r] =
+                            (weights[r] - 2.0 * ratio * cross[r] + ratio * ratio * w_p).max(1e-4);
+                    }
                 }
             }
         }
-        (Some((primal, step)), None) => {
+        weights[row_out] = (w_p * inv_ap * inv_ap).max(1e-4);
+        return;
+    }
+
+    let rows = &aq.index[..aq.count];
+    match (&mut basic_primal, unpermuted_perm) {
+        (Some((primal, step)), Some(c2r)) => {
+            let s = *step;
             for &r in rows {
-                primal[r] -= *step * aq.array[r];
-                if r != row_out {
-                    let ratio = aq.array[r] * inv_ap;
-                    weights[r] =
-                        (weights[r] - 2.0 * ratio * cross_arr[r] + ratio * ratio * w_p).max(1e-4);
-                }
+                let a = aq_arr[r];
+                primal[r] -= s * a;
+                let ratio = a * inv_ap;
+                weights[r] = (weights[r] - 2.0 * ratio * cross_arr[c2r[r] as usize]
+                    + ratio * ratio * w_p)
+                    .max(1e-4);
+            }
+        }
+        (Some((primal, step)), None) => {
+            let s = *step;
+            for &r in rows {
+                let a = aq_arr[r];
+                primal[r] -= s * a;
+                let ratio = a * inv_ap;
+                weights[r] =
+                    (weights[r] - 2.0 * ratio * cross_arr[r] + ratio * ratio * w_p).max(1e-4);
             }
         }
         (None, Some(c2r)) => {
             for &r in rows {
-                if r != row_out {
-                    let ratio = aq.array[r] * inv_ap;
-                    weights[r] = (weights[r] - 2.0 * ratio * cross_arr[c2r[r] as usize]
-                        + ratio * ratio * w_p)
-                        .max(1e-4);
-                }
+                let ratio = aq_arr[r] * inv_ap;
+                weights[r] = (weights[r] - 2.0 * ratio * cross_arr[c2r[r] as usize]
+                    + ratio * ratio * w_p)
+                    .max(1e-4);
             }
         }
         (None, None) => {
             for &r in rows {
-                if r != row_out {
-                    let ratio = aq.array[r] * inv_ap;
-                    weights[r] =
-                        (weights[r] - 2.0 * ratio * cross_arr[r] + ratio * ratio * w_p).max(1e-4);
-                }
+                let ratio = aq_arr[r] * inv_ap;
+                weights[r] =
+                    (weights[r] - 2.0 * ratio * cross_arr[r] + ratio * ratio * w_p).max(1e-4);
             }
         }
     }
@@ -395,8 +451,7 @@ pub(crate) fn swap_basis_slot(
     inverse_nonbase: &mut [i32],
     nonbasic_val: &mut [f64],
     nonbasic_move: &mut [i8],
-    work_lb: &[f64],
-    work_ub: &[f64],
+    work_bounds: &[Bounds],
     row: usize,
     nb: usize,
     out_bound: f64,
@@ -409,7 +464,7 @@ pub(crate) fn swap_basis_slot(
     inverse_nonbase[entering] = -1;
     inverse_nonbase[leaving] = nb as i32;
     nonbasic_val[nb] = out_bound;
-    nonbasic_move[nb] = if work_lb[leaving] == work_ub[leaving] {
+    nonbasic_move[nb] = if work_bounds[leaving].is_fixed() {
         0
     } else {
         out_move
@@ -847,17 +902,13 @@ pub(crate) fn collect_bound_flips(
     nonbasics: &[usize],
     moves: &mut [i8],
     values: &mut [f64],
-    lower: &[f64],
-    upper: &[f64],
+    bounds: &[Bounds],
     sums: &mut Vec<ProductSum>,
     rhs: &mut SparseVec,
 ) -> bool {
     let opposite = |col: usize, movement| {
-        if movement == 1 {
-            upper[col]
-        } else {
-            lower[col]
-        }
+        let b = bounds[col];
+        if movement == 1 { b.ub } else { b.lb }
     };
     let changes = flips.iter().map(|&i| {
         let col = nonbasics[i];
@@ -1545,8 +1596,7 @@ fn solve_attempt_inner(
     let ScaledModel {
         scaling,
         a_value,
-        orig_lb,
-        orig_ub,
+        orig_bounds,
         orig_cost,
         row_lb,
         row_ub,
@@ -1583,8 +1633,7 @@ fn solve_attempt_inner(
     let mut nonbasic_val = vec![0.0f64; num_col];
 
     // Working bounds (may be temporarily shifted in Phase 1 to guarantee dual feasibility).
-    let mut work_lb = orig_lb.clone();
-    let mut work_ub = orig_ub.clone();
+    let mut work_bounds = orig_bounds.clone();
     let mut work_cost = orig_cost.clone();
 
     // Stable column priorities for ratio ties and delayed cost perturbation.
@@ -1605,14 +1654,14 @@ fn solve_attempt_inner(
     if let Some(start) = &warm {
         nonbasic_move.copy_from_slice(&start.basis.nonbasic_move);
         for (slot, &j) in nonbase_index.iter().enumerate() {
-            nonbasic_val[slot] = value_on_side(work_lb[j], work_ub[j], nonbasic_move[slot]);
+            let b = work_bounds[j];
+            nonbasic_val[slot] = value_on_side(b.lb, b.ub, nonbasic_move[slot]);
         }
     } else {
         align_nonbasics(
             &nonbase_index,
             &work_cost[..num_col],
-            &work_lb,
-            &work_ub,
+            &work_bounds,
             &mut nonbasic_move,
             &mut nonbasic_val,
         );
@@ -1628,15 +1677,14 @@ fn solve_attempt_inner(
                 >= num_row.div_ceil(8)
         {
             logical_bound =
-                starting_dual_bound(&nonbase_index, &work_cost[..num_col], &orig_lb, &orig_ub);
+                starting_dual_bound(&nonbase_index, &work_cost[..num_col], &orig_bounds);
             crash_factored = crash_start_basis(
                 &matrix,
                 &mut factor,
                 &mut base_index,
                 &mut nonbase_index,
                 &mut inverse_nonbase,
-                &orig_lb,
-                &orig_ub,
+                &orig_bounds,
                 &orig_cost,
                 &mut nonbasic_move,
                 &mut nonbasic_val,
@@ -1649,14 +1697,16 @@ fn solve_attempt_inner(
             phase = 1;
             // Phase 1 optimizes the original objective on a bounded section of the recession cone.
             for j in 0..tot_num {
-                work_lb[j] = if orig_lb[j] > -INF * 0.5 { 0.0 } else { -1.0 };
-                work_ub[j] = if orig_ub[j] < INF * 0.5 { 0.0 } else { 1.0 };
+                let b = orig_bounds[j];
+                work_bounds[j] = Bounds::new(
+                    if b.has_lb() { 0.0 } else { -1.0 },
+                    if b.has_ub() { 0.0 } else { 1.0 },
+                );
             }
             align_nonbasics(
                 &nonbase_index,
                 &work_cost[..num_col],
-                &work_lb,
-                &work_ub,
+                &work_bounds,
                 &mut nonbasic_move,
                 &mut nonbasic_val,
             );
@@ -1696,7 +1746,7 @@ fn solve_attempt_inner(
         // lower bound. Replacing a good logical price vector can force long
         // bound repairs even when the triangular factor itself is stable.
         if let Some(old) = logical_bound
-            && starting_dual_bound(&nonbase_index, &work_dual, &orig_lb, &orig_ub)
+            && starting_dual_bound(&nonbase_index, &work_dual, &orig_bounds)
                 .is_none_or(|new| new < old - opts.dual_tol * old.abs().max(1.))
         {
             restore_logical_basis(&mut base_index, &mut nonbase_index, &mut inverse_nonbase);
@@ -1704,8 +1754,7 @@ fn solve_attempt_inner(
             align_nonbasics(
                 &nonbase_index,
                 &work_dual,
-                &work_lb,
-                &work_ub,
+                &work_bounds,
                 &mut nonbasic_move,
                 &mut nonbasic_val,
             );
@@ -1719,8 +1768,7 @@ fn solve_attempt_inner(
                 &mut base_index,
                 &mut nonbase_index,
                 &mut inverse_nonbase,
-                &orig_lb,
-                &orig_ub,
+                &orig_bounds,
                 &orig_cost,
                 &mut nonbasic_move,
                 &mut nonbasic_val,
@@ -1761,8 +1809,7 @@ fn solve_attempt_inner(
             &mut inverse_nonbase,
             &mut nonbasic_move,
             &mut nonbasic_val,
-            &work_lb,
-            &work_ub,
+            &work_bounds,
             warm.is_some(),
             opts.deadline,
             &mut prof,
@@ -1808,7 +1855,7 @@ fn solve_attempt_inner(
                 &mut dense_buf,
                 &mut aq_vec,
             );
-            dual_rhs.recompute_infeas(&basic_primal, &base_index, &work_lb, &work_ub);
+            dual_rhs.recompute_infeas(&basic_primal, &base_index, &work_bounds);
             dual_rhs.set_infeas_list(history_density_ftran);
             dual_rhs.use_complete_list_if_sparse();
         }};
@@ -1837,13 +1884,10 @@ fn solve_attempt_inner(
             let mut remaining = 0.0_f64;
             for (i, &j) in nonbase_index.iter().enumerate() {
                 let violation = dual_infeasibility(nonbasic_move[i], work_dual[i]);
-                if violation > $tol && work_lb[j] > -INF * 0.5 && work_ub[j] < INF * 0.5 {
+                let b = work_bounds[j];
+                if violation > $tol && b.is_boxed() {
                     nonbasic_move[i] = -nonbasic_move[i];
-                    nonbasic_val[i] = if nonbasic_move[i] > 0 {
-                        work_lb[j]
-                    } else {
-                        work_ub[j]
-                    };
+                    nonbasic_val[i] = if nonbasic_move[i] > 0 { b.lb } else { b.ub };
                 } else {
                     remaining = remaining.max(violation);
                 }
@@ -1865,11 +1909,11 @@ fn solve_attempt_inner(
                         // Cap just this improving recession direction. Zero
                         // stays feasible and the supplied basic costs stay intact.
                         if cost < 0.0 {
-                            work_ub[j] = 1.0;
+                            work_bounds[j].ub = 1.0;
                             nonbasic_move[i] = -1;
                             nonbasic_val[i] = 1.0;
                         } else {
-                            work_lb[j] = -1.0;
+                            work_bounds[j].lb = -1.0;
                             nonbasic_move[i] = 1;
                             nonbasic_val[i] = -1.0;
                         }
@@ -1905,8 +1949,7 @@ fn solve_attempt_inner(
                 &mut inverse_nonbase,
                 &mut nonbasic_move,
                 &mut nonbasic_val,
-                &work_lb,
-                &work_ub,
+                &work_bounds,
                 warm.is_some(),
                 opts.deadline,
                 &mut prof,
@@ -2003,16 +2046,17 @@ fn solve_attempt_inner(
             // Finite endpoints become zero and feasible nonbasics stay at
             // zero. Only an improving unbounded direction starts at a unit cap.
             for j in 0..tot_num {
-                if orig_lb[j] > -INF * 0.5 {
-                    work_lb[j] = 0.0;
+                let ob = orig_bounds[j];
+                if ob.has_lb() {
+                    work_bounds[j].lb = 0.0;
                 }
-                if orig_ub[j] < INF * 0.5 {
-                    work_ub[j] = 0.0;
+                if ob.has_ub() {
+                    work_bounds[j].ub = 0.0;
                 }
             }
             nonbasic_val.fill(0.0);
             for (i, &j) in nonbase_index.iter().enumerate() {
-                if work_lb[j] == work_ub[j] {
+                if work_bounds[j].is_fixed() {
                     warm_box_sides[j] = nonbasic_move[i];
                     nonbasic_move[i] = 0;
                 }
@@ -2048,7 +2092,7 @@ fn solve_attempt_inner(
                 matrix.axpy_col(col, -value, &mut basic_primal);
             }
         }
-        dual_rhs.recompute_infeas(&basic_primal, &base_index, &work_lb, &work_ub);
+        dual_rhs.recompute_infeas(&basic_primal, &base_index, &work_bounds);
         dual_rhs.set_infeas_list(history_density_ftran);
         dual_rhs.use_complete_list_if_sparse();
     }
@@ -2098,8 +2142,7 @@ fn solve_attempt_inner(
                     &nonbase_index,
                     &nonbasic_move,
                     &work_dual,
-                    &work_lb,
-                    &work_ub,
+                    &work_bounds,
                     num_col,
                     &scaling,
                     opts.dual_tol,
@@ -2134,9 +2177,9 @@ fn solve_attempt_inner(
             factor.ftran_save_mid(&mut aq_vec, &mut aq_mid, history_density_ftran);
             reinversion.record_solve(&factor, input_count, aq_mid.count.max(aq_vec.count));
             let entering_bound = if direction > 0.0 {
-                work_ub[entering]
+                work_bounds[entering].ub
             } else {
-                work_lb[entering]
+                work_bounds[entering].lb
             };
             let entering_step = direction * (entering_bound - nonbasic_val[nb]);
             let step = primal_ratio_test(
@@ -2145,8 +2188,7 @@ fn solve_attempt_inner(
                 entering_step,
                 &basic_primal,
                 &base_index,
-                &work_lb,
-                &work_ub,
+                &work_bounds,
                 opts.primal_tol,
                 if stable_pivots && updates_since_refactor == 0 {
                     1e-10
@@ -2219,8 +2261,7 @@ fn solve_attempt_inner(
                         &mut inverse_nonbase,
                         &mut nonbasic_val,
                         &mut nonbasic_move,
-                        &work_lb,
-                        &work_ub,
+                        &work_bounds,
                         row,
                         nb,
                         bound,
@@ -2230,8 +2271,7 @@ fn solve_attempt_inner(
                         &aq_vec,
                         &basic_primal,
                         &base_index,
-                        &work_lb,
-                        &work_ub,
+                        &work_bounds,
                     );
                     iterations += 1;
                     updates_since_refactor += 1;
@@ -2261,8 +2301,7 @@ fn solve_attempt_inner(
                         &aq_vec,
                         &basic_primal,
                         &base_index,
-                        &work_lb,
-                        &work_ub,
+                        &work_bounds,
                     );
                     pricing.changed(nb);
                     nonbasic_val[nb] = entering_bound;
@@ -2303,8 +2342,7 @@ fn solve_attempt_inner(
                         &nonbase_index,
                         &nonbasic_move,
                         &work_dual,
-                        &work_lb,
-                        &work_ub,
+                        &work_bounds,
                         num_col,
                         &scaling,
                         opts.dual_tol,
@@ -2414,8 +2452,7 @@ fn solve_attempt_inner(
                     phase = 2;
                     plateau = WarmDualPlateau::default();
                     stall.reset();
-                    work_lb.copy_from_slice(&orig_lb);
-                    work_ub.copy_from_slice(&orig_ub);
+                    work_bounds.copy_from_slice(&orig_bounds);
                     if costs_shifted {
                         costs_shifted = false;
                         work_cost.copy_from_slice(&orig_cost);
@@ -2424,8 +2461,7 @@ fn solve_attempt_inner(
                     align_nonbasics(
                         &nonbase_index,
                         &work_dual,
-                        &work_lb,
-                        &work_ub,
+                        &work_bounds,
                         &mut nonbasic_move,
                         &mut nonbasic_val,
                     );
@@ -2439,8 +2475,8 @@ fn solve_attempt_inner(
                                 && dual_infeasibility(movement, work_dual[i]) <= opts.dual_tol
                             {
                                 nonbasic_move[i] = movement;
-                                nonbasic_val[i] =
-                                    if movement > 0 { orig_lb[j] } else { orig_ub[j] };
+                                let ob = orig_bounds[j];
+                                nonbasic_val[i] = if movement > 0 { ob.lb } else { ob.ub };
                             }
                         }
                     }
@@ -2463,8 +2499,7 @@ fn solve_attempt_inner(
                     &nonbase_index,
                     &nonbasic_move,
                     &work_dual,
-                    &work_lb,
-                    &work_ub,
+                    &work_bounds,
                     num_col,
                     &scaling,
                     opts.dual_tol,
@@ -2494,12 +2529,13 @@ fn solve_attempt_inner(
 
         let out_col = base_index[row_out];
         let pivot_primal = basic_primal[row_out];
-        if pivot_primal < work_lb[out_col] {
+        let out_b = work_bounds[out_col];
+        if pivot_primal < out_b.lb {
             dual_row.move_dir = -1;
-            dual_row.work_delta = work_lb[out_col] - pivot_primal;
-        } else if pivot_primal > work_ub[out_col] {
+            dual_row.work_delta = out_b.lb - pivot_primal;
+        } else if pivot_primal > out_b.ub {
             dual_row.move_dir = 1;
-            dual_row.work_delta = pivot_primal - work_ub[out_col];
+            dual_row.work_delta = pivot_primal - out_b.ub;
         } else {
             dual_rhs.work_infeas[row_out] = 0.0;
             dual_rhs.mark_row_dirty(row_out);
@@ -2668,8 +2704,7 @@ fn solve_attempt_inner(
                     &nonbasic_move,
                     &nonbase_index,
                     &work_dual,
-                    &work_lb,
-                    &work_ub,
+                    &work_bounds,
                     &tie_priority,
                 )
             };
@@ -2704,12 +2739,12 @@ fn solve_attempt_inner(
                     }
                     let rate = coefficient * f64::from(movement);
                     if rate > 0.0 {
-                        let column = nonbase_index[i];
-                        if work_lb[column] <= -INF * 0.5 || work_ub[column] >= INF * 0.5 {
+                        let b = work_bounds[nonbase_index[i]];
+                        if !b.is_boxed() {
                             reachable = f64::INFINITY;
                             break;
                         }
-                        reachable += rate * (work_ub[column] - work_lb[column]);
+                        reachable += rate * (b.ub - b.lb);
                     }
                 }
                 if phase == 2 && reachable + opts.primal_tol < dual_row.work_delta {
@@ -2842,28 +2877,24 @@ fn solve_attempt_inner(
         // At a zero breakpoint, either side of an exactly zero-cost box is
         // dual feasible. Use these ties when the entrant alone would cross
         // its opposite bound and immediately become a new infeasible basic.
-        if theta_dual == 0.0
-            && work_dual[col_in_nb] == 0.0
-            && work_lb[entering_col] > -INF * 0.5
-            && work_ub[entering_col] < INF * 0.5
-        {
-            let capacity = alpha_p.abs() * (work_ub[entering_col] - work_lb[entering_col]);
+        let entering_b = work_bounds[entering_col];
+        if theta_dual == 0.0 && work_dual[col_in_nb] == 0.0 && entering_b.is_boxed() {
+            let capacity = alpha_p.abs() * (entering_b.ub - entering_b.lb);
             let mut remaining = dual_row.work_delta;
             if remaining > capacity {
                 debug_assert!(dual_row.flip_vars.is_empty());
                 for &slot in &alphar.index[..alphar.count] {
-                    let col = nonbase_index[slot];
+                    let b = work_bounds[nonbase_index[slot]];
                     if slot == col_in_nb
                         || work_dual[slot] != 0.0
                         || !matches!(nonbasic_move[slot], -1 | 1)
-                        || work_lb[col] <= -INF * 0.5
-                        || work_ub[col] >= INF * 0.5
+                        || !b.is_boxed()
                     {
                         continue;
                     }
                     let rate =
                         alphar.array[slot] * f64::from(dual_row.move_dir * nonbasic_move[slot]);
-                    let travel = rate * (work_ub[col] - work_lb[col]);
+                    let travel = rate * (b.ub - b.lb);
                     if rate > accepted_pivot_tol && travel > 0.0 && travel <= remaining {
                         dual_row.flip_vars.push(slot);
                         remaining -= travel;
@@ -2883,8 +2914,7 @@ fn solve_attempt_inner(
                 &nonbase_index,
                 &mut nonbasic_move,
                 &mut nonbasic_val,
-                &work_lb,
-                &work_ub,
+                &work_bounds,
                 &mut flip_sums,
                 &mut flip_rhs,
             ) {
@@ -2904,13 +2934,7 @@ fn solve_attempt_inner(
                 let r = flip_rhs.index[k];
                 basic_primal[r] -= flip_rhs.array[r];
             }
-            dual_rhs.update_infeas_and_list(
-                &flip_rhs,
-                &basic_primal,
-                &base_index,
-                &work_lb,
-                &work_ub,
-            );
+            dual_rhs.update_infeas_and_list(&flip_rhs, &basic_primal, &base_index, &work_bounds);
         }
 
         // 6b. Update dual values: d_N <- d_N - theta_dual * alphar.
@@ -2951,9 +2975,9 @@ fn solve_attempt_inner(
 
         // 6c. Update primal values for the pivot step.
         let out_bound = if dual_row.move_dir == -1 {
-            work_lb[out_col]
+            out_b.lb
         } else {
-            work_ub[out_col]
+            out_b.ub
         };
         let delta_primal_out = basic_primal[row_out] - out_bound;
         let theta_primal = delta_primal_out / alpha_p;
@@ -2968,8 +2992,7 @@ fn solve_attempt_inner(
             &mut inverse_nonbase,
             &mut nonbasic_val,
             &mut nonbasic_move,
-            &work_lb,
-            &work_ub,
+            &work_bounds,
             row_out,
             col_in_nb,
             out_bound,
@@ -3010,7 +3033,7 @@ fn solve_attempt_inner(
         basic_primal[row_out] = entering_value;
 
         // Update primal infeasibilities for rows touched by aq_vec.
-        dual_rhs.update_infeas_and_list(&aq_vec, &basic_primal, &base_index, &work_lb, &work_ub);
+        dual_rhs.update_infeas_and_list(&aq_vec, &basic_primal, &base_index, &work_bounds);
 
         // 6f. Update the FT representation, then compare accumulated solve
         // work with fresh LU work while retaining numerical/storage limits.
@@ -3632,8 +3655,7 @@ pub(crate) fn build_simplex_basis(
     inverse: &mut [i32],
     moves: &mut [i8],
     values: &mut [f64],
-    lower: &[f64],
-    upper: &[f64],
+    bounds: &[Bounds],
     allow_repair: bool,
     deadline: Option<Instant>,
     profile: &mut SimplexProfile,
@@ -3669,7 +3691,8 @@ pub(crate) fn build_simplex_basis(
             let j = nonbasic[slot];
             if previous != j {
                 replacements.push((slot, previous));
-                (moves[slot], values[slot]) = initial_bound(lower[j], upper[j]);
+                let b = bounds[j];
+                (moves[slot], values[slot]) = initial_bound(b.lb, b.ub);
             }
         }
         matrix.rebuild_partition(inverse);
@@ -3869,18 +3892,14 @@ pub(crate) fn compute_dual(
 
 /// Compare starting price vectors only. Basic reduced costs vanish, and the
 /// objective offset is common to both bounds. A missing endpoint gives −∞.
-fn starting_dual_bound(
-    nonbasic: &[usize],
-    dual: &[f64],
-    lower: &[f64],
-    upper: &[f64],
-) -> Option<f64> {
+fn starting_dual_bound(nonbasic: &[usize], dual: &[f64], bounds: &[Bounds]) -> Option<f64> {
     let mut bound = 0.;
     for (&j, &d) in nonbasic.iter().zip(dual) {
         if d == 0. {
             continue;
         }
-        let side = if d > 0. { lower[j] } else { upper[j] };
+        let b = bounds[j];
+        let side = if d > 0. { b.lb } else { b.ub };
         if side.abs() >= 0.5 * INF {
             return None;
         }
@@ -3893,20 +3912,18 @@ fn starting_dual_bound(
 pub(crate) fn align_nonbasics(
     nonbase_index: &[usize],
     dual: &[f64],
-    lb: &[f64],
-    ub: &[f64],
+    bounds: &[Bounds],
     moves: &mut [i8],
     values: &mut [f64],
 ) {
     for (i, &col) in nonbase_index.iter().enumerate() {
-        let lower = lb[col];
-        let upper = ub[col];
-        (moves[i], values[i]) = if upper == lower {
-            (0, lower)
-        } else if lower > -INF * 0.5 && (dual[i] >= 0.0 || upper >= INF * 0.5) {
-            (1, lower)
-        } else if upper < INF * 0.5 {
-            (-1, upper)
+        let b = bounds[col];
+        (moves[i], values[i]) = if b.is_fixed() {
+            (0, b.lb)
+        } else if b.has_lb() && (dual[i] >= 0.0 || !b.has_ub()) {
+            (1, b.lb)
+        } else if b.has_ub() {
+            (-1, b.ub)
         } else {
             (NONBASIC_MOVE_FREE, 0.0)
         };
@@ -3977,8 +3994,7 @@ fn cleanup_pricing_tolerance(
     nonbase_index: &[usize],
     nonbasic_move: &[i8],
     work_dual: &[f64],
-    work_lb: &[f64],
-    work_ub: &[f64],
+    work_bounds: &[Bounds],
     num_col: usize,
     scaling: &Scaling,
     dual_tol: f64,
@@ -4026,8 +4042,9 @@ fn cleanup_pricing_tolerance(
                     if viol <= polish_tol {
                         return false;
                     }
-                    (mv == 1 && work_ub[col] >= INF * 0.5)
-                        || (mv == -1 && work_lb[col] <= -INF * 0.5)
+                    let b = work_bounds[col];
+                    (mv == 1 && !b.has_ub())
+                        || (mv == -1 && !b.has_lb())
                         || mv == NONBASIC_MOVE_FREE
                 });
         if has_unbounded_violation {
@@ -4049,14 +4066,14 @@ pub(crate) enum PrimalStep {
 }
 
 /// Harris' two-pass ratio test for cleanup from a feasible primal basis.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn primal_ratio_test(
     column: &SparseVec,
     direction: f64,
     entering_step: f64,
     primal: &[f64],
     basis: &[usize],
-    lb: &[f64],
-    ub: &[f64],
+    work_bounds: &[Bounds],
     tolerance: f64,
     pivot_tol: f64,
 ) -> PrimalStep {
@@ -4064,11 +4081,11 @@ pub(crate) fn primal_ratio_test(
     let mut blockers = false;
     let bounds = column.index[..column.count].iter().filter_map(|&row| {
         let delta = -direction * column.array[row];
-        let var = basis[row];
-        if delta > 0.0 && ub[var] < INF * 0.5 {
-            Some((row, ub[var], -1, ub[var] - primal[row], delta))
-        } else if delta < 0.0 && lb[var] > -INF * 0.5 {
-            Some((row, lb[var], 1, primal[row] - lb[var], -delta))
+        let b = work_bounds[basis[row]];
+        if delta > 0.0 && b.has_ub() {
+            Some((row, b.ub, -1, b.ub - primal[row], delta))
+        } else if delta < 0.0 && b.has_lb() {
+            Some((row, b.lb, 1, primal[row] - b.lb, -delta))
         } else {
             None
         }
@@ -4715,8 +4732,7 @@ mod tests {
                 &nb,
                 &mut moves,
                 &mut values,
-                &[0.0; 3],
-                &[1.0; 3],
+                &[Bounds::new(0.0, 1.0); 3],
                 &mut sums,
                 &mut rhs,
             ));
@@ -5559,8 +5575,7 @@ mod tests {
     fn cleanup_pricing_tolerance_skips_within_dual_tol_and_respects_scaling() {
         let nonbase = [0usize];
         let moves = [1i8];
-        let lb = [0.0, 0.0];
-        let ub = [1.0, 1.0];
+        let bounds = [Bounds::new(0.0, 1.0); 2];
         let dual_tol = 1e-7;
         let cert_tol = CERTIFICATE_TOL;
 
@@ -5571,8 +5586,7 @@ mod tests {
                 &nonbase,
                 &moves,
                 &[-5e-9],
-                &lb,
-                &ub,
+                &bounds,
                 1,
                 &unscaled,
                 dual_tol,
@@ -5594,8 +5608,7 @@ mod tests {
                 &nonbase,
                 &moves,
                 &[-3e-8],
-                &lb,
-                &ub,
+                &bounds,
                 1,
                 &shrinking,
                 dual_tol,
@@ -5617,8 +5630,7 @@ mod tests {
             &nonbase,
             &moves,
             &[-3e-8],
-            &lb,
-            &ub,
+            &bounds,
             1,
             &magnifying,
             dual_tol,
@@ -5635,8 +5647,7 @@ mod tests {
                 &nonbase,
                 &moves,
                 &[-1e-4],
-                &lb,
-                &ub,
+                &bounds,
                 1,
                 &shrinking,
                 dual_tol,
@@ -5854,8 +5865,13 @@ mod tests {
             vec![0, 0, 1, 1],
             vec![1.0, 1.0, 1.0, 1.0],
         );
-        let orig_lb = vec![0.0, 0.0, 0.0, -1.0, -2.0];
-        let orig_ub = vec![10.0, 10.0, 10.0, -1.0, -2.0];
+        let orig_bounds = vec![
+            Bounds::new(0.0, 10.0),
+            Bounds::new(0.0, 10.0),
+            Bounds::new(0.0, 10.0),
+            Bounds::new(-1.0, -1.0),
+            Bounds::new(-2.0, -2.0),
+        ];
         let orig_cost = vec![100.0, 0.0, 0.0, 0.0, 0.0];
         let mut base = vec![3, 4];
         let mut nonbase = vec![0, 1, 2];
@@ -5872,8 +5888,7 @@ mod tests {
             &mut base,
             &mut nonbase,
             &mut inv,
-            &orig_lb,
-            &orig_ub,
+            &orig_bounds,
             &orig_cost,
             &mut moves,
             &mut vals,

@@ -18,6 +18,7 @@ pub use pass_manager::{
 use crate::dual_row::INF;
 use crate::ipm_form::ProductSum;
 use crate::mps::LpModel;
+use crate::vector::Bounds;
 use parallel::ParallelAxis;
 #[cfg(test)]
 use postsolve::supported_row_prices;
@@ -241,10 +242,8 @@ struct Presolver {
     num_col: usize,
     obj_offset: ProductSum,
     col_cost: Vec<f64>,
-    col_lb: Vec<f64>,
-    col_ub: Vec<f64>,
-    row_lb: Vec<f64>,
-    row_ub: Vec<f64>,
+    col_bounds: Vec<Bounds>,
+    row_bounds: Vec<Bounds>,
 
     active_rows: usize,
     active_cols: usize,
@@ -357,10 +356,18 @@ impl Presolver {
             num_col,
             obj_offset: residual_sum(model.obj_offset, std::iter::empty()),
             col_cost: model.col_cost.clone(),
-            col_lb: model.col_lb.clone(),
-            col_ub: model.col_ub.clone(),
-            row_lb: model.row_lb.clone(),
-            row_ub: model.row_ub.clone(),
+            col_bounds: model
+                .col_lb
+                .iter()
+                .zip(&model.col_ub)
+                .map(|(&lb, &ub)| Bounds::new(lb, ub))
+                .collect(),
+            row_bounds: model
+                .row_lb
+                .iter()
+                .zip(&model.row_ub)
+                .map(|(&lb, &ub)| Bounds::new(lb, ub))
+                .collect(),
             active_rows: num_row,
             active_cols: num_col,
             local_queue_enabled: true,
@@ -536,11 +543,12 @@ impl Presolver {
                 let entry = self.entries[e as usize];
                 let r = entry.row as usize;
                 let delta = entry.val * val;
-                if has_lb(self.row_lb[r]) {
-                    self.row_lb[r] -= delta;
+                let rb = &mut self.row_bounds[r];
+                if rb.has_lb() {
+                    rb.lb -= delta;
                 }
-                if has_ub(self.row_ub[r]) {
-                    self.row_ub[r] -= delta;
+                if rb.has_ub() {
+                    rb.ub -= delta;
                 }
             }
         }
@@ -561,16 +569,17 @@ impl Presolver {
         new_ub: f64,
         changed: &mut bool,
     ) -> bool {
-        if has_lb(new_lb) && new_lb > self.col_lb[c] {
-            self.col_lb[c] = new_lb;
-            if !clamp_interval(&mut self.col_lb[c], &mut self.col_ub[c]) {
+        let b = &mut self.col_bounds[c];
+        if has_lb(new_lb) && new_lb > b.lb {
+            b.lb = new_lb;
+            if !clamp_interval(&mut b.lb, &mut b.ub) {
                 return false;
             }
             *changed = true;
         }
-        if has_ub(new_ub) && new_ub < self.col_ub[c] {
-            self.col_ub[c] = new_ub;
-            if !clamp_interval(&mut self.col_lb[c], &mut self.col_ub[c]) {
+        if has_ub(new_ub) && new_ub < b.ub {
+            b.ub = new_ub;
+            if !clamp_interval(&mut b.lb, &mut b.ub) {
                 return false;
             }
             *changed = true;
@@ -579,16 +588,16 @@ impl Presolver {
     }
 
     fn initial_bound_check(&mut self) -> bool {
-        self.col_lb
+        self.col_bounds
             .iter_mut()
-            .zip(&mut self.col_ub)
-            .chain(self.row_lb.iter_mut().zip(&mut self.row_ub))
-            .all(|(lb, ub)| clamp_interval(lb, ub))
+            .chain(&mut self.row_bounds)
+            .all(|b| clamp_interval(&mut b.lb, &mut b.ub))
     }
 
     #[inline]
     fn is_eq_row(&self, r: usize) -> bool {
-        has_lb(self.row_lb[r]) && has_ub(self.row_ub[r]) && self.row_ub[r] == self.row_lb[r]
+        let rb = self.row_bounds[r];
+        rb.is_boxed() && rb.is_fixed()
     }
 
     /// Recheck a binding activity in exact binary64 arithmetic. Even an apparent
@@ -596,13 +605,11 @@ impl Presolver {
     fn exact_activity(&self, r: usize, maximum: bool) -> Option<f64> {
         self.row_entries[r].iter().try_fold(0.0, |sum, &e| {
             let entry = self.entries[e as usize];
-            let c = entry.col as usize;
+            let b = self.col_bounds[entry.col as usize];
             let value = if (entry.val > 0.0) == maximum {
-                let ub = self.col_ub[c];
-                has_ub(ub).then_some(ub)?
+                b.has_ub().then_some(b.ub)?
             } else {
-                let lb = self.col_lb[c];
-                has_lb(lb).then_some(lb)?
+                b.has_lb().then_some(b.lb)?
             };
             let term = entry.val * value;
             exact_product(entry.val, value, term).then_some(())?;
@@ -616,8 +623,8 @@ impl Presolver {
             return (LoopOutcome::Continue, false);
         }
         let nnz = self.row_entries[r].len();
-        let rl = self.row_lb[r];
-        let ru = self.row_ub[r];
+        let rb = self.row_bounds[r];
+        let (rl, ru) = (rb.lb, rb.ub);
 
         // Rule 1: Empty row
         if nnz == 0 {
@@ -652,7 +659,8 @@ impl Presolver {
             } else {
                 INF
             };
-            let (lb, ub) = (self.col_lb[c], self.col_ub[c]);
+            let cb = self.col_bounds[c];
+            let (lb, ub) = (cb.lb, cb.ub);
             let mut changed = false;
             if !self.tighten_col_bounds(c, new_lb, new_ub, &mut changed) {
                 return (LoopOutcome::Infeasible, false);
@@ -706,10 +714,9 @@ impl Presolver {
 
         for &e in &self.row_entries[r] {
             let entry = self.entries[e as usize];
-            let c = entry.col as usize;
             let a = entry.val;
-            let lb = self.col_lb[c];
-            let ub = self.col_ub[c];
+            let b = self.col_bounds[entry.col as usize];
+            let (lb, ub) = (b.lb, b.ub);
             if a > 0.0 {
                 if has_lb(lb) {
                     min_act += a * lb;
@@ -765,10 +772,11 @@ impl Presolver {
             for &e in &self.row_entries[r] {
                 let entry = self.entries[e as usize];
                 let c = entry.col as usize;
+                let b = self.col_bounds[c];
                 let target = if (entry.val > 0.0) == force_min {
-                    self.col_lb[c]
+                    b.lb
                 } else {
-                    self.col_ub[c]
+                    b.ub
                 };
                 to_fix.push((c, target));
             }
@@ -777,7 +785,7 @@ impl Presolver {
                 .map(|&e| {
                     let ent = self.entries[e as usize];
                     let c = ent.col as usize;
-                    (ent.col, ent.val, self.col_lb[c] == self.col_ub[c])
+                    (ent.col, ent.val, self.col_bounds[c].is_fixed())
                 })
                 .collect();
             self.ops.push(PostsolveOp::RestoreForcingRow {
@@ -806,11 +814,11 @@ impl Presolver {
         let mut progress = false;
         if has_lb(rl) && has_ub(ru) && (ru - rl) > FIX_TOL {
             if min_inf == 0 && min_act >= rl {
-                self.row_lb[r] = -INF;
+                self.row_bounds[r].lb = -INF;
                 self.enqueue_cols_of_row(r);
                 progress = true;
             } else if max_inf == 0 && max_act <= ru {
-                self.row_ub[r] = INF;
+                self.row_bounds[r].ub = INF;
                 self.enqueue_cols_of_row(r);
                 progress = true;
             }
@@ -830,8 +838,8 @@ impl Presolver {
                 if a.abs() < MIN_COEFF_IMPLIED {
                     continue;
                 }
-                let lb = self.col_lb[c];
-                let ub = self.col_ub[c];
+                let b = self.col_bounds[c];
+                let (lb, ub) = (b.lb, b.ub);
                 let mut imp_lb_opt = None;
                 let mut imp_ub_opt = None;
 
@@ -896,7 +904,8 @@ impl Presolver {
                     continue;
                 }
                 self.bound_propagation_budget -= degree;
-                let (old_lb, old_ub) = (self.col_lb[c], self.col_ub[c]);
+                let old_b = self.col_bounds[c];
+                let (old_lb, old_ub) = (old_b.lb, old_b.ub);
                 let mut changed = false;
                 if !self.tighten_col_bounds(
                     c,
@@ -942,8 +951,8 @@ impl Presolver {
         if !self.col_active[c] {
             return (LoopOutcome::Continue, false);
         }
-        let lb = self.col_lb[c];
-        let ub = self.col_ub[c];
+        let cb = self.col_bounds[c];
+        let (lb, ub) = (cb.lb, cb.ub);
 
         // Rule 3: Fixed column
         let width = ub - lb;
@@ -999,7 +1008,7 @@ impl Presolver {
             let r = entry.row as usize;
             let row_len = self.row_entries[r].len();
             if self.is_eq_row(r) && row_len >= 2 {
-                let rhs = self.row_lb[r];
+                let rhs = self.row_bounds[r].lb;
                 if row_len == 2 {
                     if self.aggregate(r, c, rhs, AGGREGATION_MAX_FILL) {
                         self.stats.dual_fixed_cols += 1;
@@ -1024,20 +1033,20 @@ impl Presolver {
         if can_fix_lb || can_fix_ub {
             for &e in &self.col_entries[c] {
                 let entry = self.entries[e as usize];
-                let r = entry.row as usize;
+                let rb = self.row_bounds[entry.row as usize];
                 let a = entry.val;
                 if a > 0.0 {
-                    if has_lb(self.row_lb[r]) {
+                    if rb.has_lb() {
                         can_fix_lb = false;
                     }
-                    if has_ub(self.row_ub[r]) {
+                    if rb.has_ub() {
                         can_fix_ub = false;
                     }
                 } else {
-                    if has_ub(self.row_ub[r]) {
+                    if rb.has_ub() {
                         can_fix_lb = false;
                     }
-                    if has_lb(self.row_lb[r]) {
+                    if rb.has_lb() {
                         can_fix_ub = false;
                     }
                 }
@@ -1116,16 +1125,9 @@ impl Presolver {
     fn run_dual_fixing(&mut self) -> (LoopOutcome, bool) {
         let mut bounds: Vec<_> = (0..self.num_row)
             .map(|r| {
-                let lower = if has_ub(self.row_ub[r]) {
-                    f64::NEG_INFINITY
-                } else {
-                    0.0
-                };
-                let upper = if has_lb(self.row_lb[r]) {
-                    f64::INFINITY
-                } else {
-                    0.0
-                };
+                let rb = self.row_bounds[r];
+                let lower = if rb.has_ub() { f64::NEG_INFINITY } else { 0.0 };
+                let upper = if rb.has_lb() { f64::INFINITY } else { 0.0 };
                 (lower, upper, u32::MAX, u32::MAX)
             })
             .collect();
@@ -1134,15 +1136,16 @@ impl Presolver {
             if c % 256 == 0 && expired(self.deadline) {
                 return (LoopOutcome::TimeLimit, false);
             }
-            let le = !has_ub(self.col_ub[c]);
-            let ge = !has_lb(self.col_lb[c]);
+            let cb = self.col_bounds[c];
+            let le = !cb.has_ub();
+            let ge = !cb.has_lb();
             if (!le && !ge) || self.col_entries[c].is_empty() {
                 continue;
             }
             let unbounded = |entry: Entry| {
-                let r = entry.row as usize;
-                let negative = has_ub(self.row_ub[r]);
-                let positive = has_lb(self.row_lb[r]);
+                let rb = self.row_bounds[entry.row as usize];
+                let negative = rb.has_ub();
+                let positive = rb.has_lb();
                 if entry.val > 0.0 {
                     (negative, positive)
                 } else {
@@ -1240,10 +1243,11 @@ impl Presolver {
                     break;
                 }
             }
-            let bound = if lo > COST_TOL && has_lb(self.col_lb[c]) {
-                self.col_lb[c]
-            } else if hi < -COST_TOL && has_ub(self.col_ub[c]) {
-                self.col_ub[c]
+            let cb = self.col_bounds[c];
+            let bound = if lo > COST_TOL && cb.has_lb() {
+                cb.lb
+            } else if hi < -COST_TOL && cb.has_ub() {
+                cb.ub
             } else {
                 continue;
             };
@@ -1279,9 +1283,10 @@ impl Presolver {
             shifted_rows[r] = c as u32;
             let delta = entry.val * value;
             let safe = |bound| exact_sum(bound, -delta).is_some_and(|b| b.abs() < INF_THRESH);
+            let rb = self.row_bounds[r];
             exact_product(entry.val, value, delta)
-                && (!has_lb(self.row_lb[r]) || safe(self.row_lb[r]))
-                && (!has_ub(self.row_ub[r]) || safe(self.row_ub[r]))
+                && (!rb.has_lb() || safe(rb.lb))
+                && (!rb.has_ub() || safe(rb.ub))
         })
     }
 
@@ -1337,8 +1342,9 @@ impl Presolver {
                 return None;
             }
             if self.row_active[r] {
+                let rb = self.row_bounds[r];
                 if self.row_entries[r].is_empty() {
-                    if !empty_row_feasible(self.row_lb[r], self.row_ub[r]) {
+                    if !empty_row_feasible(rb.lb, rb.ub) {
                         return self.finalize(PresolveStatus::Infeasible, start);
                     }
                     self.delete_row(r);
@@ -1346,8 +1352,8 @@ impl Presolver {
                     continue;
                 }
                 orig_to_red_row[r] = row_lb.len() as u32;
-                row_lb.push(self.row_lb[r]);
-                row_ub.push(self.row_ub[r]);
+                row_lb.push(rb.lb);
+                row_ub.push(rb.ub);
             }
         }
 
@@ -1371,8 +1377,9 @@ impl Presolver {
             }
             red_to_orig_col.push(c as u32);
             col_cost.push(self.col_cost[c]);
-            col_lb.push(self.col_lb[c]);
-            col_ub.push(self.col_ub[c]);
+            let cb = self.col_bounds[c];
+            col_lb.push(cb.lb);
+            col_ub.push(cb.ub);
             col_buf.clear();
             for &e in &self.col_entries[c] {
                 let ent = self.entries[e as usize];
@@ -1432,8 +1439,8 @@ impl Presolver {
                 ..
             } = op
             {
-                let c = *col as usize;
-                if has_lb(self.col_lb[c]) || has_ub(self.col_ub[c]) {
+                let cb = self.col_bounds[*col as usize];
+                if cb.has_lb() || cb.has_ub() {
                     for &(k, a) in terms {
                         gain[k as usize] = gain[k as usize].max((a / pivot_a).abs());
                     }

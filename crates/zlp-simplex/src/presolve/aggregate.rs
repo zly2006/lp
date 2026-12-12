@@ -1,6 +1,7 @@
 use super::{
-    AGGREGATION_MAX_FILL, AGGREGATION_PIVOT_THRESHOLD, Entry, INF, LoopOutcome, PostsolveOp,
-    Presolver, PriceRounding, TightenedSides, exact_product, exact_sum, expired, has_lb, has_ub,
+    AGGREGATION_MAX_FILL, AGGREGATION_PIVOT_THRESHOLD, Bounds, Entry, INF, LoopOutcome,
+    PostsolveOp, Presolver, PriceRounding, TightenedSides, exact_product, exact_sum, expired,
+    has_lb, has_ub,
 };
 
 /// Maximum Markowitz fill product `(row_len - 1) * (col_len - 1)` for non-doubleton,
@@ -29,18 +30,19 @@ impl Presolver {
         for &e in &self.row_entries[entry.row as usize] {
             let term = self.entries[e as usize];
             let c = term.col as usize;
+            let b = self.col_bounds[c];
             let value = if term.col == entry.col {
                 bound
             } else if (term.val > 0.0) == maximum {
-                if !has_ub(self.col_ub[c]) {
+                if !b.has_ub() {
                     return false;
                 }
-                self.col_ub[c]
+                b.ub
             } else {
-                if !has_lb(self.col_lb[c]) {
+                if !b.has_lb() {
                     return false;
                 }
-                self.col_lb[c]
+                b.lb
             };
             let product = term.val * value;
             if exact_product(term.val, value, product)
@@ -102,11 +104,8 @@ impl Presolver {
                 let entry = self.entries[e as usize];
                 let r = entry.row as usize;
                 let upper = (entry.val > 0.0) == increase;
-                let rhs = if upper {
-                    self.row_ub[r]
-                } else {
-                    self.row_lb[r]
-                };
+                let rb = self.row_bounds[r];
+                let rhs = if upper { rb.ub } else { rb.lb };
                 if (upper && has_ub(rhs)) || (!upper && has_lb(rhs)) {
                     if face.is_some() || self.is_eq_row(r) || self.row_entries[r].len() < 2 {
                         face = None;
@@ -129,12 +128,11 @@ impl Presolver {
             // improving-direction bound to be implied on the tight face; the
             // opposite bound transfers cleanly to the partner in `aggregate`.
             let inside = if is_singleton_doubleton {
+                let cb = self.col_bounds[c];
                 if increase {
-                    !has_ub(self.col_ub[c])
-                        || self.row_implies_bound(entry, (rhs, rhs), false, self.col_ub[c])
+                    !cb.has_ub() || self.row_implies_bound(entry, (rhs, rhs), false, cb.ub)
                 } else {
-                    !has_lb(self.col_lb[c])
-                        || self.row_implies_bound(entry, (rhs, rhs), true, self.col_lb[c])
+                    !cb.has_lb() || self.row_implies_bound(entry, (rhs, rhs), true, cb.lb)
                 }
             } else {
                 let mut budget = self.substitution_scan_budget;
@@ -181,8 +179,9 @@ impl Presolver {
         budget: &mut usize,
     ) -> bool {
         let c = pivot.col as usize;
-        let mut need_lb = has_lb(self.col_lb[c]);
-        let mut need_ub = has_ub(self.col_ub[c]);
+        let cb = self.col_bounds[c];
+        let mut need_lb = cb.has_lb();
+        let mut need_ub = cb.has_ub();
         if !need_lb && !need_ub {
             return true;
         }
@@ -196,7 +195,8 @@ impl Presolver {
             let sides = if entry.row == pivot.row {
                 (rhs, rhs)
             } else {
-                (self.row_lb[r], self.row_ub[r])
+                let rb = self.row_bounds[r];
+                (rb.lb, rb.ub)
             };
             let width = self.row_entries[r].len();
             if width > *budget {
@@ -204,8 +204,8 @@ impl Presolver {
             }
             *budget -= width;
             // At most two linear scans of this row.
-            need_lb = need_lb && !self.row_implies_bound(entry, sides, true, self.col_lb[c]);
-            need_ub = need_ub && !self.row_implies_bound(entry, sides, false, self.col_ub[c]);
+            need_lb = need_lb && !self.row_implies_bound(entry, sides, true, cb.lb);
+            need_ub = need_ub && !self.row_implies_bound(entry, sides, false, cb.ub);
             if !need_lb && !need_ub {
                 return true;
             }
@@ -290,28 +290,19 @@ impl Presolver {
             }
             let row_idx = row as usize;
             let shift = coefficient * alpha;
-            let lb = if has_lb(self.row_lb[row_idx]) {
-                self.row_lb[row_idx] - shift
-            } else {
-                -INF
-            };
-            let ub = if has_ub(self.row_ub[row_idx]) {
-                self.row_ub[row_idx] - shift
-            } else {
-                INF
-            };
+            let rb = self.row_bounds[row_idx];
+            let lb = if rb.has_lb() { rb.lb - shift } else { -INF };
+            let ub = if rb.has_ub() { rb.ub - shift } else { INF };
             numerical_ok &= shift.is_finite()
                 && lb.is_finite()
                 && ub.is_finite()
-                && (!has_lb(self.row_lb[row_idx]) || has_lb(lb))
-                && (!has_ub(self.row_ub[row_idx]) || has_ub(ub));
+                && (!rb.has_lb() || has_lb(lb))
+                && (!rb.has_ub() || has_ub(ub));
             if inequality {
                 numerical_ok &= exact_product(coefficient / pivot, pivot, coefficient)
                     && exact_product(coefficient, alpha, shift)
-                    && (!has_lb(self.row_lb[row_idx])
-                        || exact_sum(self.row_lb[row_idx], -shift).is_some())
-                    && (!has_ub(self.row_ub[row_idx])
-                        || exact_sum(self.row_ub[row_idx], -shift).is_some());
+                    && (!rb.has_lb() || exact_sum(rb.lb, -shift).is_some())
+                    && (!rb.has_ub() || exact_sum(rb.ub, -shift).is_some());
             }
             // A doubleton pivot needs one lookup per surviving row. Small
             // supports are also cheaper to scan directly than to scatter into
@@ -372,53 +363,51 @@ impl Presolver {
         // Only a doubleton (equality, or singleton column in an inequality row)
         // may transfer nonredundant eliminated bounds onto one retained variable.
         // Longer rows require an implied-free pivot.
+        let cb = self.col_bounds[c];
         let doubleton_eq = terms.len() == 1 && (self.is_eq_row(r) || column.is_empty());
         let keep_bounds = if doubleton_eq {
             let keep = terms[0].0 as usize;
             let beta = -terms[0].1 / pivot;
             let (lb, ub) = if beta > 0.0 {
                 (
-                    if has_lb(self.col_lb[c]) {
-                        (self.col_lb[c] - alpha) / beta
+                    if cb.has_lb() {
+                        (cb.lb - alpha) / beta
                     } else {
                         -INF
                     },
-                    if has_ub(self.col_ub[c]) {
-                        (self.col_ub[c] - alpha) / beta
+                    if cb.has_ub() {
+                        (cb.ub - alpha) / beta
                     } else {
                         INF
                     },
                 )
             } else {
                 (
-                    if has_ub(self.col_ub[c]) {
-                        (self.col_ub[c] - alpha) / beta
+                    if cb.has_ub() {
+                        (cb.ub - alpha) / beta
                     } else {
                         -INF
                     },
-                    if has_lb(self.col_lb[c]) {
-                        (self.col_lb[c] - alpha) / beta
+                    if cb.has_lb() {
+                        (cb.lb - alpha) / beta
                     } else {
                         INF
                     },
                 )
             };
-            if !lb.is_finite()
-                || !ub.is_finite()
-                || lb > self.col_ub[keep]
-                || ub < self.col_lb[keep]
-            {
+            let kb = &mut self.col_bounds[keep];
+            if !lb.is_finite() || !ub.is_finite() || lb > kb.ub || ub < kb.lb {
                 // Let row propagation diagnose infeasibility, without a partial
                 // substitution or tolerance-based midpoint repair here.
                 return false;
             }
             let sides = TightenedSides {
-                lower: lb > self.col_lb[keep],
-                upper: ub < self.col_ub[keep],
+                lower: lb > kb.lb,
+                upper: ub < kb.ub,
             };
             if sides.lower || sides.upper {
-                self.col_lb[keep] = self.col_lb[keep].max(lb);
-                self.col_ub[keep] = self.col_ub[keep].min(ub);
+                kb.lb = kb.lb.max(lb);
+                kb.ub = kb.ub.min(ub);
                 self.enqueue_rows_of_col(keep);
             }
             Some((keep as u32, sides))
@@ -433,8 +422,7 @@ impl Presolver {
         self.delete_row(r);
         self.delete_col(c);
         for (row, lb, ub, entries) in updates {
-            self.row_lb[row as usize] = lb;
-            self.row_ub[row as usize] = ub;
+            self.row_bounds[row as usize] = Bounds::new(lb, ub);
             for (k, old, value) in entries {
                 if let Some(e) = old {
                     if value == 0.0 {
@@ -450,7 +438,7 @@ impl Presolver {
             self.enqueue_row(row);
         }
         self.ops.push(PostsolveOp::SubstCol {
-            rounding: PriceRounding::for_bounds(self.col_lb[c], self.col_ub[c]),
+            rounding: PriceRounding::for_bounds(cb.lb, cb.ub),
             row: r as u32,
             col: c as u32,
             cost,
@@ -572,7 +560,7 @@ impl Presolver {
                 if self.row_entries[r].len() > 2
                     && !self.bounds_implied_on_face(
                         self.entries[e as usize],
-                        self.row_lb[r],
+                        self.row_bounds[r].lb,
                         &mut budget,
                     )
                 {
@@ -601,7 +589,7 @@ impl Presolver {
                     .iter()
                     .map(|&e| self.entries[e as usize].row as usize)
                     .collect();
-                if self.aggregate(r, c, self.row_lb[r], AGGREGATION_MAX_FILL) {
+                if self.aggregate(r, c, self.row_bounds[r].lb, AGGREGATION_MAX_FILL) {
                     let credit = reserve.min(work.saturating_mul(16));
                     reserve -= credit;
                     budget = budget.saturating_add(credit);

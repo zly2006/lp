@@ -1,6 +1,6 @@
 //! Bound-Flipping Ratio Test (BFRT) for Dual Simplex (replaces ZLPDualRow).
 
-use crate::vector::SparseVec;
+use crate::vector::{Bounds, SparseVec};
 
 pub use zlp_io::INF;
 /// `nonbasic_move` code for a free nonbasic variable (`-INF < x < +INF`),
@@ -112,8 +112,7 @@ impl DualRow {
         nonbasic_move: &[i8],
         nonbase_index: &[usize],
         work_dual: &[f64],
-        work_lb: &[f64],
-        work_ub: &[f64],
+        work_bounds: &[Bounds],
         tie_priority: &[u32],
     ) -> Option<usize> {
         let mut full_count = self.work_count;
@@ -165,7 +164,7 @@ impl DualRow {
                         INF
                     } else {
                         let col = nonbase_index[nb];
-                        (work_ub[col] - work_lb[col]).min(INF)
+                        work_bounds[col].span()
                     };
                     capacity += cand.pivot_abs * range;
                 }
@@ -259,7 +258,7 @@ impl DualRow {
                         INF
                     } else {
                         let orig = nonbase_index[nb];
-                        (work_ub[orig] - work_lb[orig]).min(INF)
+                        work_bounds[orig].span()
                     };
                     if work_count != i {
                         data.swap(work_count, i);
@@ -584,12 +583,11 @@ mod tests {
             let dual: Vec<_> = (0..n).map(|i| 1.0 + ((i * 37) % n) as f64 * 0.01).collect();
             let mapping: Vec<_> = (0..n).collect();
             let priority: Vec<_> = (0..n as u32).collect();
-            let lb = vec![0.0; n];
-            let ub = vec![1.0; n];
+            let bounds = vec![Bounds::new(0.0, 1.0); n];
             let start = Instant::now();
             for _ in 0..reps {
                 row.choose_possible(black_box(&alpha), &moves, &dual, 1e-8);
-                black_box(row.choose_final(&alpha, &moves, &mapping, &dual, &lb, &ub, &priority));
+                black_box(row.choose_final(&alpha, &moves, &mapping, &dual, &bounds, &priority));
             }
             eprintln!(
                 "BFRT {n} delta {delta}: {:.1} ns",
@@ -607,7 +605,8 @@ mod tests {
         for (dual, expected) in [(4., Some(-2.0_f64)), (-0., Some(0.)), (2e18, None)] {
             row.flip_vars.push(0);
             row.choose_possible(&alpha, &[1], &[dual], 1e-8);
-            let entrant = row.choose_final(&alpha, &[1], &[0], &[dual], &[0.], &[INF], &[3]);
+            let entrant =
+                row.choose_final(&alpha, &[1], &[0], &[dual], &[Bounds::new(0., INF)], &[3]);
             assert_eq!(entrant, expected.map(|_| 0));
             if let Some(step) = expected {
                 assert_eq!(row.work_theta.to_bits(), step.to_bits());
@@ -624,8 +623,7 @@ mod tests {
         let moves = [1; 3];
         let map = [0, 1, 2];
         let priority = [2, 1, 0];
-        let lb = [0.0; 3];
-        let ub = [1.0; 3];
+        let bounds = [Bounds::new(0.0, 1.0); 3];
         for (dual, delta, entering, flips) in [
             ([1.0, 2.0, 3.0], 2.5, 2, &[0, 1][..]),
             ([2.0, 1.0, 1.0], 0.5, 2, &[][..]),
@@ -634,7 +632,7 @@ mod tests {
             row.work_delta = delta;
             row.choose_possible(&alpha, &moves, &dual, 1e-8);
             assert_eq!(
-                row.choose_final(&alpha, &moves, &map, &dual, &lb, &ub, &priority),
+                row.choose_final(&alpha, &moves, &map, &dual, &bounds, &priority),
                 Some(entering)
             );
             assert_eq!(row.work_theta.to_bits(), dual[entering].to_bits());
@@ -663,8 +661,7 @@ mod tests {
             let mut ranges = vec![0.0; n];
             let mut priorities = vec![0; n];
             let mapping: Vec<_> = (0..n).rev().collect();
-            let lower = vec![0.0; n];
-            let mut upper = vec![0.0; n];
+            let mut bounds = vec![Bounds::new(0.0, 0.0); n];
             let mut priority_by_col = vec![0; n];
             for i in 0..n {
                 let pivot = [0.125, 0.99, 1.0, 2.0, 4.0][draw() % 5];
@@ -696,7 +693,7 @@ mod tests {
                     (draw() % 5) as f64 * 0.3
                 };
                 priorities[i] = (draw() % 7) as u32;
-                upper[mapping[i]] = ranges[i];
+                bounds[mapping[i]].ub = ranges[i];
                 priority_by_col[mapping[i]] = priorities[i];
             }
             alpha.count = n;
@@ -717,15 +714,8 @@ mod tests {
             if expected_theta == Some(0.0) {
                 flips.clear();
             }
-            let actual = row.choose_final(
-                &alpha,
-                &moves,
-                &mapping,
-                &dual,
-                &lower,
-                &upper,
-                &priority_by_col,
-            );
+            let actual =
+                row.choose_final(&alpha, &moves, &mapping, &dual, &bounds, &priority_by_col);
             assert_eq!(actual, expected, "trial {trial}");
             assert_eq!(row.flip_vars, flips, "trial {trial}");
             assert_eq!(row.work_count, flips.len());
@@ -751,8 +741,8 @@ mod tests {
         let moves = vec![1; n];
         let mapping: Vec<_> = (0..n).collect();
         let priorities: Vec<_> = (0..n as u32).rev().collect();
-        let lower = vec![0.0; n];
         let upper = vec![0.1; n];
+        let bounds = vec![Bounds::new(0.0, 0.1); n];
         let mut row = DualRow::new(n);
         let mut capacity = 1e-10;
         for _ in 0..33 {
@@ -764,7 +754,7 @@ mod tests {
             let (entering, flips) = full_sort_reference(&row, &upper, &priorities, &mapping);
             assert_eq!(flips.len(), expected_flips);
             assert_eq!(
-                row.choose_final(&alpha, &moves, &mapping, &dual, &lower, &upper, &priorities),
+                row.choose_final(&alpha, &moves, &mapping, &dual, &bounds, &priorities),
                 entering
             );
             assert_eq!(row.flip_vars, flips);
@@ -783,12 +773,11 @@ mod tests {
         let dual = [-0.9e-7, 2.5e-6];
         let nb_move = [NONBASIC_MOVE_FREE, 1];
         let nb_idx = [0, 1];
-        let lb = [-INF, 0.0];
-        let ub = [INF, INF];
+        let bounds = [Bounds::new(-INF, INF), Bounds::new(0.0, INF)];
         row.choose_possible(&alpha, &nb_move, &dual, 1e-8);
 
         assert_eq!(
-            row.choose_final(&alpha, &nb_move, &nb_idx, &dual, &lb, &ub, &[0, 1]),
+            row.choose_final(&alpha, &nb_move, &nb_idx, &dual, &bounds, &[0, 1]),
             Some(0)
         );
         assert_eq!(row.work_theta, 0.0);
@@ -801,8 +790,7 @@ mod tests {
         for (delta, ratio_max_drt) in [(0.5, 0.99), (0.5, 1.0), (2.5, 0.99), (2.5, 1.0)] {
             let moves = [1_i8; 4];
             let mapping = [10, 30, 20, 40];
-            let lb = vec![0.0; 41];
-            let ub = vec![1.0; 41];
+            let bounds = vec![Bounds::new(0.0, 1.0); 41];
             let mut priorities = vec![100_u32; 41];
             priorities[10] = 50;
             priorities[20] = 7;
@@ -823,7 +811,7 @@ mod tests {
             alpha.copy_from_slice(&alpha_vals);
             row.choose_possible(&alpha, &moves, &dual_vals, 1e-8);
             assert_eq!(
-                row.choose_final(&alpha, &moves, &mapping, &dual_vals, &lb, &ub, &priorities),
+                row.choose_final(&alpha, &moves, &mapping, &dual_vals, &bounds, &priorities),
                 Some(2),
                 "col 20 (slot 2) must deterministically beat col 30 (slot 1) on equal priority"
             );
