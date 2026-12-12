@@ -164,13 +164,15 @@ impl DseDrift {
 
 /// Count accepted, nearly stationary dual pivots. A long run on distinct
 /// variables (e.g. a zero-cost identity block) need not perturb the LP.
-struct DualStall {
+/// Shared with the incremental solver so cold starts escalate perturbations
+/// under the same evidence-based criteria as the command line's dual route.
+pub(crate) struct DualStall {
     last_pivot: Vec<usize>,
     consecutive: usize,
     window_pivots: usize,
     window_degenerate: usize,
     window_repeated: bool,
-    level: usize,
+    pub(crate) level: usize,
     pending: bool,
 }
 
@@ -180,7 +182,7 @@ impl DualStall {
     const MULTIPLIERS: [f64; 6] = [5.0, 50.0, 500.0, 2_000.0, 10_000.0, 10_000.0];
     const WINDOW_LEN: usize = 128;
 
-    fn new(rows: usize) -> Self {
+    pub(crate) fn new(rows: usize) -> Self {
         Self {
             last_pivot: vec![0; rows],
             consecutive: 0,
@@ -192,7 +194,7 @@ impl DualStall {
         }
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.consecutive = 0;
         self.window_pivots = 0;
         self.window_degenerate = 0;
@@ -201,7 +203,15 @@ impl DualStall {
         self.pending = false;
     }
 
-    fn record(&mut self, iteration: usize, row: usize, stationary: bool, warm: bool) {
+    /// Appended cut rows grow the basis row count; keep the repeat-detection
+    /// table covering every possible leaving row.
+    pub(crate) fn ensure_rows(&mut self, rows: usize) {
+        if rows > self.last_pivot.len() {
+            self.last_pivot.resize(rows, 0);
+        }
+    }
+
+    pub(crate) fn record(&mut self, iteration: usize, row: usize, stationary: bool, warm: bool) {
         if self.level == Self::MULTIPLIERS.len() {
             return;
         }
@@ -238,12 +248,12 @@ impl DualStall {
         }
     }
 
-    fn disable(&mut self) {
+    pub(crate) fn disable(&mut self) {
         self.pending = false;
         self.level = Self::MULTIPLIERS.len();
     }
 
-    fn take_multiplier(&mut self) -> Option<f64> {
+    pub(crate) fn take_multiplier(&mut self) -> Option<f64> {
         if !self.pending {
             return None;
         }
@@ -562,7 +572,9 @@ fn needs_ftran(rhs: &SparseVec, basis: &[usize], num_col: usize) -> bool {
 /// comparison and 50-update minimum. LuFactor exposes no operation counters,
 /// so triangular work and fresh build work are estimates in HiGHS tick units;
 /// FT row-ETA storage is counted on every solve, never just on insertion.
-struct ReinversionWork {
+/// Work-balance reinversion scheduler shared with the incremental solver so
+/// both dual-simplex entry points refactorize on the same policy.
+pub(crate) struct ReinversionWork {
     build_ticks: f64,
     triangular_entries: usize,
     solve_ticks: f64,
@@ -570,7 +582,7 @@ struct ReinversionWork {
 }
 
 impl ReinversionWork {
-    fn new(factor: &LuFactor, update_limit: usize) -> Self {
+    pub(crate) fn new(factor: &LuFactor, update_limit: usize) -> Self {
         let mut elimination_entries = 0.0;
         for k in 0..factor.num_row {
             let lower = factor.l_start[k + 1] - factor.l_start[k];
@@ -596,7 +608,7 @@ impl ReinversionWork {
         }
     }
 
-    fn record_solve(&mut self, factor: &LuFactor, input_count: usize, output_count: usize) {
+    pub(crate) fn record_solve(&mut self, factor: &LuFactor, input_count: usize, output_count: usize) {
         if input_count == 0 {
             return;
         }
@@ -608,7 +620,15 @@ impl ReinversionWork {
             + 5.0 * factor.pf_index.len() as f64;
     }
 
-    fn should_rebuild(&self, factor: &LuFactor, updates: usize) -> bool {
+    /// Whether accumulated triangular-solve work has caught up with the cost
+    /// of a fresh factorization. The incremental solver consults this for
+    /// large models, where the command line route's reinversion cadence also
+    /// becomes work-driven.
+    pub(crate) fn solve_ticks_due(&self) -> bool {
+        self.solve_ticks >= self.build_ticks
+    }
+
+    pub(crate) fn should_rebuild(&self, factor: &LuFactor, updates: usize) -> bool {
         // Scale-invariant FT storage budget: allow row-ETA entries up to the
         // size of the triangular factor itself (with a small floor for
         // identity bases), letting the continuous work-balance curve drive

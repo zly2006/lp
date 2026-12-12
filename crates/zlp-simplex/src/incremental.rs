@@ -16,7 +16,7 @@ use crate::factor::LuFactor;
 use crate::matrix::SparseMatrix;
 use crate::mps::LpModel;
 use crate::scaling::Scaling;
-use crate::simplex::{PrimalStep, dual_infeasibility, primal_ratio_test};
+use crate::simplex::{DualStall, PrimalStep, ReinversionWork, dual_infeasibility, primal_ratio_test};
 use crate::vector::{SparseVec, TINY};
 
 const LARGE_SPARSE_ROWS: usize = 5000;
@@ -119,6 +119,19 @@ pub struct IncrementalDualSimplex {
     refactor_freq: usize,
     updates_since_refactor: usize,
     refactor_count: usize,
+    // Same work-balance reinversion scheduling as the command line's dual
+    // route: FT chains may grow to the triangular factor size and reinversion
+    // is driven by accumulated solve work instead of a fixed small entry cap.
+    reinversion: ReinversionWork,
+    // Same evidence-based degeneracy tracking as the command line's dual
+    // route, so cold starts escalate cost perturbations identically.
+    stall: DualStall,
+    // Same DSE drift guards as the command line's dual route: the selected
+    // row's exact norm re-prices its weight and rejects bad selections, and a
+    // rotating nonpivot row sample re-prices recursively updated weights.
+    drift_next_check: usize,
+    drift_watch_until: usize,
+    drift_sample: usize,
     history_density_ftran: f64,
     history_density_btran: f64,
     history_density_dse: f64,
@@ -481,6 +494,19 @@ impl IncrementalDualSimplex {
         if large_boxed {
             factor.hyper_history_density = 0.15;
         }
+        let refactor_freq = {
+            let adaptive = if num_row >= LARGE_SPARSE_ROWS {
+                (num_row / 100).clamp(100, 750)
+            } else {
+                100
+            };
+            if large_boxed {
+                adaptive.max(320)
+            } else {
+                adaptive
+            }
+        };
+        let stall = DualStall::new(num_row);
         let mut refactor_count = 0usize;
         let factor_valid = if num_row > 0 && num_col > 0 {
             refactor_count += 1;
@@ -528,6 +554,9 @@ impl IncrementalDualSimplex {
         } else {
             true
         };
+        // Built from the actual initial factorization, matching the command
+        // line route's ReinversionWork placement after build_simplex_basis.
+        let reinversion = ReinversionWork::new(&factor, refactor_freq);
 
         let mut dual_row = DualRow::new(num_col);
         dual_row.dual_tol = 1e-7;
@@ -613,20 +642,14 @@ impl IncrementalDualSimplex {
             dense_buf: vec![0.0; num_row],
             primal_tol: 1e-7,
             dual_tol: 1e-7,
-            refactor_freq: {
-                let adaptive = if num_row >= LARGE_SPARSE_ROWS {
-                    (num_row / 100).clamp(100, 750)
-                } else {
-                    100
-                };
-                if large_boxed {
-                    adaptive.max(320)
-                } else {
-                    adaptive
-                }
-            },
+            refactor_freq,
             updates_since_refactor: 0,
             refactor_count,
+            reinversion,
+            stall,
+            drift_next_check: 256,
+            drift_watch_until: 0,
+            drift_sample: 0,
             history_density_ftran: 0.05,
             history_density_btran: 0.05,
             history_density_dse: 0.05,
@@ -1200,6 +1223,7 @@ impl IncrementalDualSimplex {
         let new_log_var = self.num_col + new_row;
         self.farkas_valid = false;
         self.num_row += 1;
+        self.stall.ensure_rows(self.num_row);
         self.invalid_intervals += usize::from(lb > ub);
 
         self.scaling.row_scale.push(row_scale);
@@ -1499,8 +1523,16 @@ impl IncrementalDualSimplex {
         }
         result?;
         self.updates_since_refactor = 0;
+        self.reinversion = ReinversionWork::new(&self.factor.lu, self.refactor_freq);
         self.factor_valid = true;
         Ok(())
+    }
+
+    /// Charge one triangular solve to the reinversion work balance, mirroring
+    /// the command line route's ReinversionWork::record_solve accounting.
+    #[inline]
+    fn record_solve_work(&mut self, input: usize, output: usize) {
+        self.reinversion.record_solve(&self.factor.lu, input, output);
     }
 
     fn solve_basic_values(&mut self) {
@@ -1540,7 +1572,9 @@ impl IncrementalDualSimplex {
         self.aq_vec.count = cnt;
         self.aq_vec.packed = false;
         let expected_density = self.aq_vec.density().max(self.history_density_ftran);
+        let input = self.aq_vec.count;
         self.factor.ftran(&mut self.aq_vec, expected_density);
+        self.record_solve_work(input, self.aq_vec.count);
     }
 
     fn recompute_primal(&mut self) {
@@ -1747,20 +1781,84 @@ impl IncrementalDualSimplex {
         self.refresh_primal_pricing();
     }
 
-    fn perturb_nonbasic_costs(&mut self, scale: f64) {
+    fn perturb_nonbasic_costs(&mut self, base: f64) {
+        // HiGHS compresses very large objective ranges before perturbing
+        // costs; scale in the same units as the factorization costs. A large
+        // cost in an unrelated column must not overwhelm the local objective.
+        let largest = self.orig_cost.iter().fold(0.0_f64, |m, c| m.max(c.abs()));
+        let magnitude = if largest == 0.0 {
+            1.0
+        } else if largest > 100.0 {
+            largest.sqrt().sqrt()
+        } else {
+            largest
+        };
+        let salt = self.next_rand_u32();
+        let relative = (base * magnitude).min(1e-3);
         for (i, &col) in self.nonbase_index.iter().enumerate() {
-            let movement = self.nonbasic_move[i];
-            if movement == 1 || movement == -1 {
-                let jitter = 0.5 + f64::from(self.tie_priority[col]) / f64::from(u32::MAX);
-                let margin = scale * jitter * (1.0 + self.orig_cost[col].abs()).min(100.0);
-                let shift = f64::from(movement) * margin;
-                self.work_cost[col] += shift;
-                self.work_dual[i] += shift;
+            if matches!(self.nonbasic_move[i], -1 | 1) {
+                let draw = (self.tie_priority[col] ^ salt).wrapping_mul(0x9e37_79b9);
+                let jitter = 1.0 + f64::from(draw) / f64::from(u32::MAX);
+                let shift =
+                    f64::from(self.nonbasic_move[i]) * jitter * relative * (1.0 + self.orig_cost[col].abs());
+                let shifted = self.work_cost[col] + shift;
+                if shifted.is_finite() {
+                    // Only nonbasic costs change, so B^-T c_B is still valid.
+                    self.work_dual[i] += shifted - self.work_cost[col];
+                    self.work_cost[col] = shifted;
+                }
             }
         }
         self.is_perturbed = true;
         self.original_dual_cached = false;
         self.nonbasics_aligned = false;
+    }
+
+    /// Deterministic xorshift draw for perturbation jitter, seeded from the
+    /// constructor's `rng_state` exactly like the command line route's seed.
+    fn next_rand_u32(&mut self) -> u32 {
+        self.rng_state ^= self.rng_state >> 12;
+        self.rng_state ^= self.rng_state << 25;
+        self.rng_state ^= self.rng_state >> 27;
+        self.rng_state.wrapping_mul(0x2545F4914F6CDD1D) as u32
+    }
+
+    /// HiGHS-style DSE drift guard, matching the command line route: store the
+    /// exact squared norm of the priced row and reject the selection when the
+    /// recursively updated weight made the row look over-attractive.
+    fn drift_correct(&mut self, row: usize, norm2: f64, iteration: usize) -> bool {
+        let exact = norm2.max(1e-4);
+        let updated = self.dual_rhs.work_weight[row];
+        self.dual_rhs.work_weight[row] = exact;
+        let underestimated = updated < 0.25 * exact;
+        if underestimated || updated * 0.25 > exact || !updated.is_finite() {
+            self.drift_watch_until = iteration.saturating_add(256);
+            self.drift_next_check = self.drift_next_check.min(iteration.saturating_add(16));
+        }
+        if updated != exact {
+            self.dual_rhs.mark_row_dirty(row);
+        }
+        underestimated || !updated.is_finite()
+    }
+
+    /// Check a rotating nonpivot row whose weight was updated recursively.
+    /// Singleton columns change only the pivot weight, already known exactly.
+    fn sample_drift_row(&mut self, iteration: usize, pivot: usize) -> Option<usize> {
+        if iteration < self.drift_next_check || self.aq_vec.count < 2 {
+            return None;
+        }
+        let interval = if iteration < self.drift_watch_until {
+            16
+        } else {
+            256
+        };
+        self.drift_next_check = iteration.saturating_add(interval);
+        let mut slot = self.drift_sample % self.aq_vec.count;
+        if self.aq_vec.index[slot] == pivot {
+            slot = (slot + 1) % self.aq_vec.count;
+        }
+        self.drift_sample = slot + 1;
+        Some(self.aq_vec.index[slot])
     }
 
     fn choose_entering(&mut self, pivot_tol: f64) -> Option<usize> {
@@ -1881,6 +1979,7 @@ impl IncrementalDualSimplex {
             self.history_density_btran,
             true,
         );
+        self.record_solve_work(1, self.rho_vec.count);
         self.history_density_btran =
             0.95 * self.history_density_btran + 0.05 * self.rho_vec.density();
     }
@@ -1898,12 +1997,14 @@ impl IncrementalDualSimplex {
 
     fn collect_pivot_column(&mut self, col: usize) {
         self.matrix.collect_col(col, &mut self.aq_vec);
+        let input = self.aq_vec.count;
         self.factor.solve(
             &mut self.aq_vec,
             Some(&mut self.aq_mid),
             self.history_density_ftran,
             false,
         );
+        self.record_solve_work(input, self.aq_vec.count);
         self.history_density_ftran =
             0.95 * self.history_density_ftran + 0.05 * self.aq_vec.density();
     }
@@ -1941,6 +2042,9 @@ impl IncrementalDualSimplex {
                     self.dse_btran.set_unit(r);
                     self.factor
                         .btran(&mut self.dse_btran, self.history_density_btran);
+                    let output = self.dse_btran.count;
+                    self.reinversion
+                        .record_solve(&self.factor.lu, 1, output);
                     let cross = if self.dse_btran.count <= self.rho_vec.count {
                         self.dse_btran.index[..self.dse_btran.count]
                             .iter()
@@ -1966,8 +2070,10 @@ impl IncrementalDualSimplex {
                 self.dse_vec.index[..self.rho_vec.count]
                     .copy_from_slice(&self.rho_vec.index[..self.rho_vec.count]);
                 self.dse_vec.count = self.rho_vec.count;
+                let input = self.dse_vec.count;
                 self.factor
                     .ftran(&mut self.dse_vec, self.history_density_dse);
+                self.record_solve_work(input, self.dse_vec.count);
                 self.history_density_dse =
                     0.95 * self.history_density_dse + 0.05 * self.dse_vec.density();
                 for &r in &self.aq_vec.index[..self.aq_vec.count] {
@@ -2080,12 +2186,6 @@ impl IncrementalDualSimplex {
         deadline: Option<std::time::Instant>,
     ) -> Result<bool, String> {
         self.updates_since_refactor += 1;
-        let lu = &mut self.factor.lu;
-        let pf_limit = if self.num_row < 200 {
-            ((lu.l_index.len() + lu.u_index.len()) / 2 + 256).clamp(512, 4096)
-        } else {
-            ((lu.l_index.len() + lu.u_index.len()) / 8 + 4096).clamp(4096, 16384)
-        };
         // A pivot out of an appended slack changes the triangular border.
         // Fold the active cut into the LU once. Core pivots still use FT.
         let physical = self
@@ -2093,10 +2193,19 @@ impl IncrementalDualSimplex {
             .edits
             .as_ref()
             .map_or(Some(row), |edit| edit.slots.get(row).copied());
+        // Reinversion policy parity with the command line's dual route: FT
+        // chains may grow to the triangular factor size, and on large models
+        // reinversion is driven by accumulated solve work (not by the fixed
+        // small entry cap that forced a refactor every few pivots there).
+        let lu = &self.factor.lu;
+        let pf_limit = (lu.l_index.len() + lu.u_index.len()).max(4096);
         let rebuild = self.updates_since_refactor >= self.refactor_freq
             || lu.pf_index.len() > pf_limit
+            || (self.num_row >= LARGE_SPARSE_ROWS
+                && self.updates_since_refactor >= 50
+                && self.reinversion.solve_ticks_due())
             || physical.is_none_or(|slot| {
-                lu.update_precomputed(&self.aq_mid, &self.btran_u_ep, slot)
+                self.factor.lu.update_precomputed(&self.aq_mid, &self.btran_u_ep, slot)
                     .is_err()
             });
         if !rebuild
@@ -2505,6 +2614,9 @@ impl IncrementalDualSimplex {
                 max_iter
             };
         let cold_entry = self.cold_start;
+        // The perturbation escalation ladder is per solve call, matching the
+        // command line route's per-attempt DualStall.
+        self.stall.reset();
         self.cold_start = false;
 
         if self.in_phase1 || self.is_perturbed {
@@ -2560,9 +2672,8 @@ impl IncrementalDualSimplex {
         let boxed_columns = self.unboxed_columns == 0;
         let large_boxed = self.num_row >= LARGE_SPARSE_ROWS && boxed_columns;
         let mut zero_steps = 0usize;
-        let mut degenerate_steps = 0usize;
-        let mut perturbation_level = 0usize;
-        let perturbation = [10.0, 100.0, 1000.0];
+        let mut consecutive_drift_rejects = 0usize;
+        let warm_solve = !cold_entry;
 
         let mut status = loop {
             if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
@@ -2732,7 +2843,7 @@ impl IncrementalDualSimplex {
 
             let Some(row_out) = self.dual_rhs.choose_out() else {
                 if self.is_perturbed && !self.in_phase1 {
-                    if retried_perturbed_basis || perturbation_level >= 2 {
+                    if retried_perturbed_basis || self.stall.level >= 2 {
                         // A repeated or heavily perturbed optimum can flip many
                         // nonbasics if realigned to unperturbed duals. Keep its
                         // primal-feasible bound positions while restoring the
@@ -2788,21 +2899,25 @@ impl IncrementalDualSimplex {
                         // Reoptimize with the true cost while all Phase 1 bounds
                         // are still finite, so reduced-cost violations can be flipped.
                         phase1_cleaned = true;
+                        self.stall.disable();
                         self.work_cost.copy_from_slice(&self.orig_cost);
                         self.is_perturbed = false;
                         self.refresh_dual_phase();
                         continue;
                     }
                     self.restore_original_problem();
-                    perturbation_level = 0;
-                    degenerate_steps = 0;
+                    self.stall.reset();
                     self.refresh_dual_phase();
                     continue;
                 }
                 if self.is_perturbed {
                     self.restore_original_problem();
                 } else if self.updates_since_refactor > 0 && iterations > 0 {
-                    self.primal_valid &= boxed_columns && iterations < 80;
+                    // Incremental primal updates drift, and one wide bound
+                    // flip can move a row by more than the tolerance. The
+                    // terminal check needs exact basic values, matching the
+                    // command line route's rebuild at its final stop.
+                    self.primal_valid = false;
                     self.dual_valid = false;
                 }
                 if !self.dual_valid {
@@ -2828,6 +2943,7 @@ impl IncrementalDualSimplex {
                 }
                 if violation > cleanup_dual_tol {
                     primal_cleanup = true;
+                    self.stall.disable();
                     // Primal cleanup can replace basic columns without DSE updates.
                     self.dual_rhs.reset_weights();
                     continue;
@@ -2858,11 +2974,20 @@ impl IncrementalDualSimplex {
                 self.refresh_dual_phase();
                 continue;
             }
-            let weight = weight.max(1e-4);
-            if self.dual_rhs.work_weight[row_out] != weight {
-                self.dual_rhs.work_weight[row_out] = weight;
-                self.dual_rhs.mark_row_dirty(row_out);
+            // Reject a row whose underestimated DSE weight made it look far
+            // more attractive than its exact pricing merit (max 8 in a row so
+            // a fresh unit-weight basis cannot stall). The exact norm stays
+            // stored either way.
+            const MAX_DRIFT_REJECTIONS: usize = 8;
+            if weight > 0.0
+                && self.drift_correct(row_out, weight, iterations)
+                && consecutive_drift_rejects < MAX_DRIFT_REJECTIONS
+            {
+                consecutive_drift_rejects += 1;
+                continue;
             }
+            consecutive_drift_rejects = 0;
+            let weight = weight.max(1e-4);
 
             let out_col = self.base_index[row_out];
             let pivot_primal = self.basic_primal[row_out];
@@ -2877,6 +3002,32 @@ impl IncrementalDualSimplex {
             };
             self.dual_row.move_dir = -movement;
             self.dual_row.work_delta = (out_bound - pivot_primal).abs();
+
+            // Adaptive perturbation on repeated degenerate plateaus, with the
+            // same evidence criteria and escalation ladder as the command
+            // line's dual route. A repricing pass restores the true costs
+            // between escalations so shifts never accumulate on stale prices.
+            if let Some(multiplier) = self.stall.take_multiplier() {
+                let refactor = self.stall.level > 1 && self.updates_since_refactor >= 24;
+                if refactor && self.refactor(deadline).is_err() {
+                    break IncLpStatus::NumericalError;
+                }
+                let reprice = self.is_perturbed || refactor;
+                if reprice {
+                    // Earlier shifts may now belong to basic variables. Restore
+                    // the original costs, realign the nonbasics, and reprice
+                    // before perturbing anew.
+                    self.work_cost.copy_from_slice(&self.orig_cost);
+                    self.recompute_dual();
+                    self.align_nonbasics_to_dual();
+                    self.shift_dual_infeasibilities();
+                    self.refresh_primal_pricing();
+                }
+                self.perturb_nonbasic_costs(self.dual_tol * multiplier);
+                if reprice {
+                    continue;
+                }
+            }
 
             let mut pivot_tol = 1e-8;
             let mut entering = self.choose_entering(pivot_tol);
@@ -2898,24 +3049,6 @@ impl IncrementalDualSimplex {
                 self.refresh_dual_phase();
                 continue;
             };
-
-            if self.work_dual[nb].abs() <= 2.0 * self.dual_tol {
-                degenerate_steps += 1;
-            } else {
-                degenerate_steps = 0;
-            }
-            if perturbation_level < perturbation.len()
-                && degenerate_steps >= 24 << perturbation_level
-                && (!self.in_phase1 || !phase1_cleaned)
-                && (!large_boxed
-                    || iterations >= 2 * self.num_row
-                    || (perturbation_level >= 1 && degenerate_steps >= 256))
-            {
-                self.perturb_nonbasic_costs(self.dual_tol * perturbation[perturbation_level]);
-                perturbation_level += 1;
-                degenerate_steps = 0;
-                continue;
-            }
 
             self.collect_pivot_column(self.nonbase_index[nb]);
             if !self.pivot_is_stable(row_out, nb, pivot_tol) {
@@ -2980,8 +3113,10 @@ impl IncrementalDualSimplex {
                     }
                 }
                 self.flip_rhs.count = cnt;
+                let input = self.flip_rhs.count;
                 self.factor
                     .ftran(&mut self.flip_rhs, self.history_density_ftran);
+                self.record_solve_work(input, self.flip_rhs.count);
                 for k in 0..self.flip_rhs.count {
                     let r = self.flip_rhs.index[k];
                     self.basic_primal[r] -= self.flip_rhs.array[r];
@@ -2997,7 +3132,7 @@ impl IncrementalDualSimplex {
 
             let theta = self.dual_row.work_theta;
             self.apply_pivot(row_out, nb, out_bound, movement, theta);
-            if large_boxed && !self.in_phase1 && !self.is_perturbed && perturbation_level == 0 {
+            if large_boxed && !self.in_phase1 && !self.is_perturbed && self.stall.level == 0 {
                 zero_steps = if theta.abs() <= 1e-12 {
                     zero_steps + 1
                 } else {
@@ -3014,16 +3149,37 @@ impl IncrementalDualSimplex {
                     }
                     self.is_perturbed = true;
                     self.original_dual_cached = false;
-                    perturbation_level = 1;
+                    self.stall.level = 1;
                 }
             }
             iterations += 1;
+            // |theta| * initial violation bounds the dual objective gain:
+            // each preceding BFRT flip reduces the remaining violation.
+            let stationary = theta.abs() * self.dual_row.work_delta.max(1.0) <= self.dual_tol;
+            self.stall.record(iterations, row_out, stationary, warm_solve);
             match self.update_factor(row_out, deadline) {
                 Ok(true) => {
                     self.refresh_after_pivot_refactor();
                 }
                 Ok(false) => {}
                 Err(_) => break IncLpStatus::NumericalError,
+            }
+            // Re-price one recursively updated nonpivot weight on a rotating
+            // schedule, exactly like the command line route's DseDrift sample.
+            if let Some(row) = self.sample_drift_row(iterations, row_out) {
+                self.pi_vec.set_unit(row);
+                self.factor
+                    .btran(&mut self.pi_vec, self.history_density_btran);
+                self.record_solve_work(1, self.pi_vec.count);
+                let exact = self.pi_vec.norm2();
+                if !exact.is_finite() || exact == 0.0 {
+                    if self.refactor(deadline).is_err() {
+                        break IncLpStatus::NumericalError;
+                    }
+                    self.refresh_dual_phase();
+                    continue;
+                }
+                self.drift_correct(row, exact, iterations);
             }
         };
 
@@ -4804,5 +4960,110 @@ ENDATA
         assert_eq!(res.status, IncLpStatus::Optimal);
         assert!((res.objective - 6.0).abs() < 1e-9);
         assert!(res.dual_bound.is_finite() && res.dual_bound <= 6.0 + 1e-9);
+    }
+
+    /// Deterministic degenerate transportation LP (the shape where the cold
+    /// incremental path used to diverge from the command line's dual route).
+    /// The cold incremental solve must land on the same optimum, must keep its
+    /// reinversion chains long on average (the Forrest-Tomlin storage cap may
+    /// not force refactoring every few pivots), and must not need many more
+    /// pivots than the command line route on the same model.
+    fn degenerate_transport_model(sources: usize) -> LpModel {
+        let sinks = sources;
+        let rows = sources + sinks;
+        let mut cost = Vec::with_capacity(sources * sinks);
+        let mut low = Vec::with_capacity(sources * sinks);
+        let mut high = Vec::with_capacity(sources * sinks);
+        let mut entries = Vec::with_capacity(2 * sources * sinks);
+        for i in 0..sources {
+            for j in 0..sinks {
+                let col = i * sinks + j;
+                cost.push((((i * 7 + j * 13) % 21) as f64) * 0.25);
+                low.push(0.0);
+                high.push(1.0);
+                entries.push((i, col, 1.0));
+                entries.push((sources + j, col, 1.0));
+            }
+        }
+        let mut row_lb = vec![-INF; rows];
+        let mut row_ub = vec![INF; rows];
+        for i in 0..sources {
+            row_ub[i] = 1.0; // supply <= 1
+        }
+        for j in 0..sinks {
+            row_lb[sources + j] = 1.0; // demand >= 1
+        }
+        make_model(cost, low, high, row_lb, row_ub, &entries)
+    }
+
+    #[test]
+    fn cold_incremental_matches_command_line_dual_route() {
+        let model = degenerate_transport_model(40);
+        let opts = DualSimplexOptions::default();
+        let cli = solve_lp(&model, &opts);
+        assert_eq!(cli.status, LpStatus::Optimal);
+
+        let mut inc = IncrementalDualSimplex::new(&model, true);
+        let cold = inc.solve(100_000, None);
+        assert_eq!(cold.status, IncLpStatus::Optimal);
+        let scale = cli.objective.abs().max(1.0);
+        assert!(
+            (cold.objective - cli.objective).abs() <= 1e-7 * scale,
+            "cold incremental objective {} vs command line {}",
+            cold.objective,
+            cli.objective
+        );
+        // Reinversion cadence parity: the work-balance policy keeps Forrest-
+        // Tomlin chains long instead of refactorizing every few pivots.
+        assert!(
+            inc.refactor_count() * 25 <= cold.iterations + 25,
+            "refactors {} for {} iterations",
+            inc.refactor_count(),
+            cold.iterations
+        );
+        // Pivot-count parity with the command line route on this model.
+        assert!(
+            cold.iterations * 3 <= cli.iterations.max(1) * 4,
+            "cold incremental {} iterations vs command line {}",
+            cold.iterations,
+            cli.iterations
+        );
+    }
+
+    #[test]
+    fn warm_bound_and_cut_sequence_stays_cheap_after_cold_solve() {
+        let model = degenerate_transport_model(40);
+        let mut inc = IncrementalDualSimplex::new(&model, true);
+        let cold = inc.solve(100_000, None);
+        assert_eq!(cold.status, IncLpStatus::Optimal);
+
+        // A series of sibling-style bound changes and appended rows: each
+        // re-solve must reuse the loaded basis instead of re-exploring.
+        let mut total_warm = 0usize;
+        for round in 1..=4usize {
+            for col in (0..model.num_col).step_by(round * 37 + 1) {
+                let (lb, ub) = inc.var_bounds(col);
+                if lb < ub {
+                    inc.set_col_bounds(col, lb, ub - 0.25);
+                }
+            }
+            let res = inc.solve(100_000, None);
+            assert_eq!(res.status, IncLpStatus::Optimal, "round {round}");
+            assert!(res.objective >= cold.objective - 1e-9 * cold.objective.abs().max(1.0));
+            total_warm += res.iterations;
+
+            let row = model.num_row + round - 1;
+            let cols: Vec<usize> = (0..model.num_col).filter(|&c| c % (round * 11 + 3) == 0).collect();
+            let vals: Vec<f64> = cols.iter().map(|&c| 1.0 + (c % 5) as f64 * 0.125).collect();
+            inc.add_row_cut(&cols, &vals, -INF, 1.0e4 + row as f64).unwrap();
+            let res = inc.solve(100_000, None);
+            assert_eq!(res.status, IncLpStatus::Optimal, "cut round {round}");
+            total_warm += res.iterations;
+        }
+        assert!(
+            total_warm * 4 <= cold.iterations,
+            "warm sequence took {total_warm} iterations after a cold solve of {}",
+            cold.iterations
+        );
     }
 }
