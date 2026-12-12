@@ -1801,6 +1801,7 @@ dependencies = [
 name = "zlp-telemetry"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "perf-event2",
 ]
 

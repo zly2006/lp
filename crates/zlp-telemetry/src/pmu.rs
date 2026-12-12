@@ -18,7 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-//! Safe hardware PMU counter capture backed by `perf-event2` on Linux.
+//! Cross-platform hardware PMU counter capture (`perf-event2` on Linux, `kperf` on macOS).
 
 use std::fmt::Write as _;
 
@@ -108,104 +108,29 @@ impl HwPmuSnapshot {
 }
 
 #[cfg(target_os = "linux")]
-mod platform {
-    use super::HwPmuSnapshot;
-    use perf_event::events::{Cache, CacheId, CacheOp, CacheResult, Event, Hardware};
-    use perf_event::{Builder, Counter};
+#[path = "pmu_linux.rs"]
+mod platform;
 
-    /// Open a single inherited user-space perf counter and enable it immediately.
-    fn open_counter(event: impl Event) -> Option<Counter> {
-        Builder::new(event)
-            .inherit(true)
-            .exclude_kernel(true)
-            .exclude_hv(true)
-            .enabled(true)
-            .build()
-            .ok()
-    }
+#[cfg(target_os = "macos")]
+#[path = "pmu_macos.rs"]
+mod platform;
 
-    /// RAII guard owning open Linux `perf_event` counters across a profiled scope.
-    ///
-    /// Counters are opened with `inherit = true` and user-space filtering
-    /// (`exclude_kernel = true`, `exclude_hv = true`), capturing child threads
-    /// created after [`HwPmuGuard::start`] even under `perf_event_paranoid = 2`.
-    #[derive(Debug)]
-    pub struct HwPmuGuard {
-        /// Retired instructions counter.
-        instructions: Option<Counter>,
-        /// Unhalted CPU cycles counter.
-        cycles: Option<Counter>,
-        /// L1 data-cache read-miss counter.
-        l1d_load_misses: Option<Counter>,
-        /// Last-level cache read-miss counter (falling back to generic cache misses).
-        llc_load_misses: Option<Counter>,
-        /// Data TLB read-miss counter.
-        dtlb_load_misses: Option<Counter>,
-        /// Branch misprediction counter.
-        branch_misses: Option<Counter>,
-    }
-
-    impl HwPmuGuard {
-        /// Start hardware PMU counting for the current thread and future child threads.
-        pub fn start() -> Self {
-            let l1d = Cache {
-                which: CacheId::L1D,
-                operation: CacheOp::READ,
-                result: CacheResult::MISS,
-            };
-            let llc = Cache {
-                which: CacheId::LL,
-                operation: CacheOp::READ,
-                result: CacheResult::MISS,
-            };
-            let dtlb = Cache {
-                which: CacheId::DTLB,
-                operation: CacheOp::READ,
-                result: CacheResult::MISS,
-            };
-            Self {
-                instructions: open_counter(Hardware::INSTRUCTIONS),
-                cycles: open_counter(Hardware::CPU_CYCLES),
-                l1d_load_misses: open_counter(l1d),
-                // Some CPUs (e.g. AMD Zen 5) return ENOENT for HW_CACHE_LL;
-                // fall back to generic hardware cache misses.
-                llc_load_misses: open_counter(llc).or_else(|| open_counter(Hardware::CACHE_MISSES)),
-                dtlb_load_misses: open_counter(dtlb),
-                branch_misses: open_counter(Hardware::BRANCH_MISSES),
-            }
-        }
-
-        /// Read all active counters and return a snapshot if any counter succeeded.
-        pub fn finish(mut self) -> Option<HwPmuSnapshot> {
-            let snap = HwPmuSnapshot {
-                instructions: self.instructions.as_mut().and_then(|c| c.read().ok()),
-                cycles: self.cycles.as_mut().and_then(|c| c.read().ok()),
-                l1d_load_misses: self.l1d_load_misses.as_mut().and_then(|c| c.read().ok()),
-                llc_load_misses: self.llc_load_misses.as_mut().and_then(|c| c.read().ok()),
-                dtlb_load_misses: self.dtlb_load_misses.as_mut().and_then(|c| c.read().ok()),
-                branch_misses: self.branch_misses.as_mut().and_then(|c| c.read().ok()),
-            };
-            if snap.is_empty() { None } else { Some(snap) }
-        }
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod platform {
     use super::HwPmuSnapshot;
 
-    /// No-op PMU guard on non-Linux platforms where `perf_event_open` is unavailable.
+    /// No-op PMU guard on platforms without a configured hardware PMU backend.
     #[derive(Debug)]
     pub struct HwPmuGuard;
 
     impl HwPmuGuard {
-        /// Start hardware PMU counting (no-op on non-Linux platforms).
+        /// Start hardware PMU counting (no-op on unsupported platforms).
         #[inline(always)]
         pub fn start() -> Self {
             Self
         }
 
-        /// Finish hardware PMU counting (returns `None` on non-Linux platforms).
+        /// Finish hardware PMU counting (returns `None` on unsupported platforms).
         #[inline(always)]
         pub fn finish(self) -> Option<HwPmuSnapshot> {
             None

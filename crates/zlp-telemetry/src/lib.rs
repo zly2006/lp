@@ -25,10 +25,16 @@
 //! stub (`size_of == 0`) with empty `#[inline(always)]` no-ops, adding zero
 //! runtime instructions, zero memory footprint, and zero extra dependencies.
 //!
-//! When `mem-telemetry` is enabled on Linux, [`HwPmuGuard`] opens safe
-//! `perf-event2` user-space hardware counters with `inherit = true` so child
-//! threads spawned after [`HwPmuGuard::start`] (such as Rayon worker pools) are
-//! captured automatically with zero hot-loop instrumentation.
+//! When `mem-telemetry` is enabled:
+//! - On **Linux**, [`HwPmuGuard`] opens safe `perf-event2` user-space hardware
+//!   counters with `inherit = true` so child threads spawned after
+//!   [`HwPmuGuard::start`] (such as Rayon worker pools) are captured
+//!   automatically with zero hot-loop instrumentation.
+//! - On **macOS**, [`HwPmuGuard`] dynamically loads `kperf.framework` and
+//!   `kperfdata.framework` (`kpc` / `kpep`) to read thread-level Apple Silicon
+//!   or Intel Mac hardware counters when run with root privileges (see
+//!   `docs/macos-pmu-profiling.md`), and degrades silently to a no-op when
+//!   unprivileged.
 
 #[cfg(feature = "mem-telemetry")]
 mod pmu;

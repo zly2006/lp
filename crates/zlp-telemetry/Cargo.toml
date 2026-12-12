@@ -9,10 +9,13 @@ description = "Opt-in developer hardware PMU performance telemetry"
 
 [features]
 default = []
-mem-telemetry = ["dep:perf-event2"]
+mem-telemetry = ["dep:perf-event2", "dep:libc"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 perf-event2 = { version = "0.7.4", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [lints]
 workspace = true
