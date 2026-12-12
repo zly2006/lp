@@ -75,9 +75,9 @@ const WIDE_DUAL_PUSH_MAX_L2_ROWS: usize = 131_072;
 /// Disjoint nonbasic slot chunk size for fused wide Column-CSC `dual_push` tasks.
 const WIDE_DUAL_PUSH_CHUNK: usize = 8_192;
 /// Minimum batch size for adaptive joint primal push chunks.
-const MIN_JOINT_PRIMAL_BATCH: usize = 32;
+const MIN_JOINT_PRIMAL_BATCH: usize = 8;
 /// Minimum batch size to attempt BTRAN blocker-peeling in joint primal push.
-const MIN_JOINT_PRIMAL_PEEL: usize = 64;
+const MIN_JOINT_PRIMAL_PEEL: usize = 32;
 /// Maximum chunk size for AIMD adaptive joint primal push sweeping.
 const MAX_JOINT_PRIMAL_CHUNK: usize = 8_192;
 /// Base FTRAN probe budget for adaptive joint primal push sweeping.
@@ -85,9 +85,13 @@ const BASE_JOINT_PRIMAL_PROBES: usize = 96;
 /// Hard cap on FTRAN probes in adaptive joint primal push sweeping.
 const MAX_JOINT_PRIMAL_PROBES: usize = 512;
 /// Maximum simultaneously violated basic rows for which BTRAN blocker-peeling runs.
-const MAX_PEEL_VIOLATED_ROWS: usize = 32;
-/// Maximum consecutive blocked minimum-size chunks before stopping an unproductive sweep.
-const MAX_JOINT_PRIMAL_SKIPS: usize = 16;
+const MAX_PEEL_VIOLATED_ROWS: usize = 48;
+/// Maximum consecutive blocked minimum-size chunks before advancing region or stopping.
+const MAX_JOINT_PRIMAL_SKIPS: usize = 8;
+/// Maximum strided regions probed across a wide pending queue in `joint_primal_push_batches`.
+const MAX_JOINT_PRIMAL_REGIONS: usize = 4;
+/// Maximum AIMD micro-batch size for free-push stretches during serial Pass-1 `primal_push`.
+const MAX_SERIAL_PRIMAL_MICRO_BATCH: usize = 128;
 const MAX_JOINT_PROBES: usize = 64;
 const JOINT_MAGNITUDE_BANDS: [f64; 3] = [1e-6, 1e-4, 1e-2];
 /// Progressive bound-displacement bands tested before adaptive chunking in `joint_primal_push`.
@@ -99,7 +103,11 @@ const FACE_MAX_ITER_MIN: usize = 2_000;
 const FACE_MAX_ITER_MAX: usize = 20_000;
 /// Deterministic per-method warm cleanup iteration bounds.
 const MIN_CLEANUP_BUDGET: usize = 2_000;
-const MAX_CLEANUP_BUDGET: usize = 100_000;
+const MAX_CLEANUP_BUDGET: usize = 25_000;
+/// Maximum large-basis FT update count before forcing a fresh LU factorization.
+const LARGE_BASIS_MAX_UPDATES: usize = 512;
+/// Maximum ETA nonzero budget before forcing a fresh LU factorization on large bases.
+const LARGE_BASIS_MAX_PF_NNZ: usize = 524_288;
 /// Tighter warm cleanup budget when a vertex remains moderately degraded after pruning.
 const DEGRADED_CLEANUP_BUDGET_MIN: usize = 500;
 const DEGRADED_CLEANUP_BUDGET_MAX: usize = 2_000;
@@ -768,12 +776,16 @@ impl Crossover {
             loop {
                 verify_pass += 1;
                 // Keep the strict threshold for two full pruning passes so
-                // genuine near-singularities are removed, then mildly relax to
-                // `verify_abs` to avoid long 1-column borderline cascades.
-                if verify_pass >= 3
-                    && let Some((_, rel, verify_abs)) = initial_thresholds
-                {
-                    self.factor.set_pivot_thresholds(verify_abs, rel);
+                // genuine near-singularities are removed, mildly relax to
+                // `verify_abs` on pass 3, and fall back to standard numerical
+                // thresholds from pass 4 onward to prevent long borderline
+                // rebuild cascades on large rank-deficient bases.
+                if verify_pass == 3 {
+                    if let Some((_, rel, verify_abs)) = initial_thresholds {
+                        self.factor.set_pivot_thresholds(verify_abs, rel);
+                    }
+                } else if verify_pass >= 4 && initial_thresholds.is_some() {
+                    self.factor.reset_pivot_thresholds();
                 }
                 let additional = self.build_basis(ctl)?;
                 if additional == 0 {
@@ -799,17 +811,16 @@ impl Crossover {
         });
         let m = self.base.len();
         self.rebuild_work = m.saturating_add(triangular).saturating_add(elim);
-        // Match simplex ReinversionWork's build-vs-ETA-scan calibration
-        // (160*m + 60*(L+U) + 80*elim vs 5*pf_nnz -> 32*m + 12*(L+U) + 16*elim
-        // vs 1*pf_nnz) on large bases so push phases don't trigger premature LU rebuilds.
+        // Calibrate large-basis build-vs-ETA-scan work so small-ETA wide LPs do
+        // not prematurely trigger LU rebuilds every 96 updates while `pf_limit`
+        // and `LARGE_BASIS_MAX_UPDATES` still cap ETA growth on huge high-fill bases.
         self.large_rebuild_work = m
-            .saturating_mul(32)
-            .saturating_add(triangular.saturating_mul(12))
+            .saturating_mul(64)
+            .saturating_add(triangular.saturating_mul(24))
             .saturating_add(elim.saturating_mul(16));
-        // Scale-invariant FT storage budget: proportional to L+U size rather
-        // than an arbitrary row-count step cap, letting the continuous
-        // update_work vs rebuild_work curve govern reinversion cadence.
-        self.pf_limit = triangular.max(4096);
+        // Cap ETA storage so `ftran_ft` never swamps hyper-sparse triangular
+        // solves or forces dense U-solves on 50k–100k+ row bases.
+        self.pf_limit = triangular.clamp(4096, LARGE_BASIS_MAX_PF_NNZ);
         (self.update_work, self.updates) = (0, 0);
         check_control(ctl)?;
         Ok(repaired)
@@ -853,7 +864,7 @@ impl Crossover {
             self.updates >= UPDATE_WINDOW
                 || (self.updates != 0 && self.update_work >= self.rebuild_work)
         } else {
-            let limit = (self.base.len() / 8).clamp(UPDATE_WINDOW, 2048);
+            let limit = (self.base.len() / 8).clamp(UPDATE_WINDOW, LARGE_BASIS_MAX_UPDATES);
             self.updates >= limit
                 || (self.updates >= UPDATE_WINDOW / 2
                     && (self.update_work >= self.large_rebuild_work
@@ -2971,22 +2982,34 @@ impl Crossover {
     fn primal_ratio_step(&self, p: usize, direction: f64) -> Option<(f64, f64, f64)> {
         let j = self.base[p];
         let rate = -direction * self.direction.array[p];
-        if rate == 0.0 {
+        let rate_abs = rate.abs();
+        if !(rate_abs > TINY) {
             return None;
         }
         let b = self.bounds[j];
         let target = if rate > 0.0 { b.ub } else { b.lb };
         target
             .is_finite()
-            .then(|| (target, (target - self.x[j]) / rate, rate.abs()))
+            .then(|| (target, (target - self.x[j]) / rate, rate_abs))
     }
 
-    fn harris_primal_limit(&self, direction: f64, max_step: f64, tol: f64) -> f64 {
+    fn harris_primal_limit(&self, direction: f64, max_step: f64, tol: f64, pivot_tol: f64) -> f64 {
         self.direction.index[..self.direction.count]
             .iter()
             .filter_map(|&p| self.primal_ratio_step(p, direction))
             .fold(max_step, |limit, (_, step, rate)| {
-                (step + tol / rate).clamp(0.0, limit)
+                // Earlier relaxed Harris steps can leave a basic variable a few
+                // tolerances past its bound. For eligible pivots (`rate > pivot_tol`)
+                // keep the exact signed `step` so Harris violations never accumulate;
+                // only for non-pivot entries (`rate <= pivot_tol`) floor a small
+                // drift (`<= 16 * tol`) at 0 so tiny coefficients do not collapse
+                // `limit` to 0 and trigger false `SmallPivot` failures.
+                let base_step = if rate <= pivot_tol && step < 0.0 && -step * rate <= 16.0 * tol {
+                    0.0
+                } else {
+                    step
+                };
+                (base_step + tol / rate).clamp(0.0, limit)
             })
     }
 
@@ -2999,7 +3022,7 @@ impl Crossover {
         pivot_tol: f64,
         bland: bool,
     ) -> Result<Option<(usize, f64)>, SmallPivot> {
-        let limit = self.harris_primal_limit(direction, max_step, tol);
+        let limit = self.harris_primal_limit(direction, max_step, tol, pivot_tol);
         // A full push that only meets another bound at its endpoint needs no exchange.
         if limit == max_step && max_step.is_finite() {
             return Ok(None);
@@ -3112,13 +3135,13 @@ impl Crossover {
                 // blockers before giving up on this direction. Filter weak pivots
                 // up front and cap weak-pivot fallbacks to avoid dense BTRAN storms.
                 if self.updates == 0 || self.large_partition() {
-                    let limit = self.harris_primal_limit(direction, max_step, tol);
+                    let limit = self.harris_primal_limit(direction, max_step, tol, pivot_tol);
                     let dir_max = sparse_max_abs(&self.direction);
                     let min_rel = PUSH_REL_PIVOT_TOL * dir_max;
                     let max_alts = if self.direction.array[p].abs() > PIVOT_ZERO_TOL {
-                        4
+                        6
                     } else {
-                        2
+                        4
                     };
                     let mut alts: Vec<_> = self.direction.index[..self.direction.count]
                         .iter()
@@ -3220,14 +3243,17 @@ impl Crossover {
                     PrimalPushStatus::BlockedSmallPivot
                 });
             }
-            if self.try_primal_push_direction(j, direction, target, tol, pivot_tol, ctl)? {
+            // On retry passes (`pivot_tol < PIVOT_ZERO_TOL`), first re-check the
+            // primary direction at `PIVOT_ZERO_TOL` (later exchanges may have
+            // unblocked it), then check the opposite direction at `PIVOT_ZERO_TOL`
+            // (preferring a strong opposite pivot over a weak primary pivot), and
+            // only then relax primary and opposite to `pivot_tol`.
+            if pivot_tol < PIVOT_ZERO_TOL
+                && self.try_primal_push_direction(j, direction, target, tol, PIVOT_ZERO_TOL, ctl)?
+            {
                 return Ok(PrimalPushStatus::Pushed);
             }
-            // On retry passes (after the primary nearest-bound direction failed
-            // at PIVOT_ZERO_TOL), try the opposite feasible direction using the
-            // same FTRAN column so large interior or free nonbasics enter the
-            // basis instead of being snapped.
-            if pivot_tol < PIVOT_ZERO_TOL {
+            let opp_candidate = (pivot_tol < PIVOT_ZERO_TOL).then(|| {
                 let opp_dir = -direction;
                 let b = self.bounds[j];
                 let opp_target = if opp_dir > 0.0 { b.ub } else { b.lb };
@@ -3245,12 +3271,27 @@ impl Crossover {
                                 && a != 0.
                                 && (!opp_max.is_finite() || a * opp_max > tol)
                         });
-                if !opp_blocks_priced
-                    && self
-                        .try_primal_push_direction(j, opp_dir, opp_target, tol, pivot_tol, ctl)?
-                {
-                    return Ok(PrimalPushStatus::Pushed);
-                }
+                (opp_dir, opp_target, opp_blocks_priced)
+            });
+            if let Some((opp_dir, opp_target, false)) = opp_candidate
+                && self.try_primal_push_direction(
+                    j,
+                    opp_dir,
+                    opp_target,
+                    tol,
+                    PIVOT_ZERO_TOL,
+                    ctl,
+                )?
+            {
+                return Ok(PrimalPushStatus::Pushed);
+            }
+            if self.try_primal_push_direction(j, direction, target, tol, pivot_tol, ctl)? {
+                return Ok(PrimalPushStatus::Pushed);
+            }
+            if let Some((opp_dir, opp_target, false)) = opp_candidate
+                && self.try_primal_push_direction(j, opp_dir, opp_target, tol, pivot_tol, ctl)?
+            {
+                return Ok(PrimalPushStatus::Pushed);
             }
             if self.updates != 0 && !self.large_partition() {
                 self.refactor(ctl)?;
@@ -3640,6 +3681,8 @@ impl Crossover {
             pending.len() / 2
         }
         .clamp(MIN_JOINT_PRIMAL_BATCH, 2048);
+        let region_stride = (pending.len() / MAX_JOINT_PRIMAL_REGIONS).max(MIN_JOINT_PRIMAL_BATCH);
+        let mut next_region = 1usize;
         let mut cursor = 0usize;
         let mut probes = 0usize;
         let mut probe_budget = BASE_JOINT_PRIMAL_PROBES;
@@ -3660,7 +3703,7 @@ impl Crossover {
                     consecutive_skips = 0;
                     cursor = end;
                     chunk_size = chunk_size.saturating_mul(2).min(MAX_JOINT_PRIMAL_CHUNK);
-                    probe_budget = (BASE_JOINT_PRIMAL_PROBES + retired_in_sweep / 256)
+                    probe_budget = (BASE_JOINT_PRIMAL_PROBES + retired_in_sweep / 64)
                         .min(MAX_JOINT_PRIMAL_PROBES);
                 }
                 outcome @ JointPrimalOutcome::Blocked {
@@ -3669,11 +3712,11 @@ impl Crossover {
                     worst_blocker,
                 } => {
                     if peel_budget > 0
-                        && violated_count <= 4
-                        && cur_len >= 128
+                        && violated_count <= 8
+                        && cur_len >= 64
                         && worst_blocker.is_some()
                     {
-                        let rounds_allowed = peel_budget.min(2);
+                        let rounds_allowed = peel_budget.min(3);
                         let (retired, used) = self.try_peel_joint_primal_batch(
                             &pending[cursor..end],
                             outcome,
@@ -3686,7 +3729,7 @@ impl Crossover {
                             retired_in_sweep += retired;
                             consecutive_skips = 0;
                             cursor = end;
-                            probe_budget = (BASE_JOINT_PRIMAL_PROBES + retired_in_sweep / 256)
+                            probe_budget = (BASE_JOINT_PRIMAL_PROBES + retired_in_sweep / 64)
                                 .min(MAX_JOINT_PRIMAL_PROBES);
                             continue;
                         }
@@ -3703,10 +3746,34 @@ impl Crossover {
                     } else {
                         cursor = end;
                         consecutive_skips += 1;
-                        if (retired_in_sweep == 0 && consecutive_skips >= MAX_JOINT_PRIMAL_SKIPS)
-                            || consecutive_skips >= MAX_JOINT_PRIMAL_SKIPS * 2
-                        {
-                            break;
+                        let skip_cap = if retired_in_sweep == 0 {
+                            MAX_JOINT_PRIMAL_SKIPS
+                        } else {
+                            MAX_JOINT_PRIMAL_SKIPS * 2
+                        };
+                        if consecutive_skips >= skip_cap {
+                            // A localized cluster of tight blockers near the front
+                            // of the sorted queue should not hide clean slices
+                            // further down a wide queue: advance deterministically
+                            // to the next strided region before giving up.
+                            let mut jumped = false;
+                            while next_region < MAX_JOINT_PRIMAL_REGIONS {
+                                let target = next_region.saturating_mul(region_stride);
+                                next_region += 1;
+                                if target > cursor
+                                    && target + MIN_JOINT_PRIMAL_BATCH <= pending.len()
+                                {
+                                    cursor = target;
+                                    consecutive_skips = 0;
+                                    chunk_size =
+                                        (MIN_JOINT_PRIMAL_BATCH * 4).min(pending.len() - cursor);
+                                    jumped = true;
+                                    break;
+                                }
+                            }
+                            if !jumped {
+                                break;
+                            }
                         }
                     }
                 }
@@ -3752,7 +3819,10 @@ impl Crossover {
         let init_pending = pending.len();
         let t_joint = xo_profile().then(Instant::now);
         if pending.len() >= UPDATE_WINDOW {
-            self.joint_primal_push_batches(&mut pending, tol, ctl, push_ctl)?;
+            // Leave half a primal tolerance of Harris headroom on basics moved
+            // by upfront joint batches so subsequent serial pushes do not
+            // immediately collide with boundary-drifted slacks.
+            self.joint_primal_push_batches(&mut pending, 0.5 * tol, ctl, push_ctl)?;
             if let Some(t0) = t_joint {
                 eprintln!(
                     "crossover primal_push joint: retired={}/{}, elapsed={:.3}s",
@@ -3768,11 +3838,19 @@ impl Crossover {
         } else if self.large_partition() && !pending.is_empty() {
             self.partition_dirty = true;
         }
+        let col_nnz = |j: usize| -> usize {
+            if j < self.matrix.num_col {
+                self.matrix.a_start[j + 1] - self.matrix.a_start[j]
+            } else {
+                1
+            }
+        };
         let cmp_primal = |&a: &usize, &b: &usize| {
             (self.x[b] - self.nearest_bound(b))
                 .abs()
                 .total_cmp(&(self.x[a] - self.nearest_bound(a)).abs())
                 .then_with(|| self.weight[b].total_cmp(&self.weight[a]))
+                .then_with(|| col_nnz(a).cmp(&col_nnz(b)))
                 .then(a.cmp(&b))
         };
         if self.threads > 1 && pending.len() >= PARALLEL_SCAN_MIN {
@@ -3792,6 +3870,7 @@ impl Crossover {
             mut total_passes,
         ) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
         let (mut sum_pf, mut sum_dir) = (0usize, 0usize);
+        let mut micro_buf: Vec<usize> = Vec::new();
         loop {
             total_passes += 1;
             let (pivot_tol, updates_before, lu_before, count) = (
@@ -3802,8 +3881,16 @@ impl Crossover {
             );
             let t_pass = prof.then(Instant::now);
             let (mut deferred, mut locked_deferred) = (Vec::new(), Vec::new());
-            for (step_idx, j) in pending.into_iter().enumerate() {
-                if (step_idx & 63) == 0 {
+            // During Pass 1 on wide queues, exchanges open up tight basic slacks
+            // and create long stretches of consecutive free pushes. Retire those
+            // stretches via AIMD micro-batches (4..=128 per FTRAN) once two
+            // consecutive free pushes confirm a free-push regime.
+            let enable_micro_batch = pivot_level == 0 && count >= UPDATE_WINDOW;
+            let mut free_streak = 0usize;
+            let mut micro_batch_sz = 4usize;
+            let mut idx = 0usize;
+            while idx < pending.len() {
+                if (idx & 63) == 0 {
                     check_control(ctl)?;
                     if push_ctl.is_stopped() {
                         if xo_profile() {
@@ -3814,6 +3901,86 @@ impl Crossover {
                         return Ok(self.snap_nonbasics());
                     }
                 }
+                if enable_micro_batch && free_streak >= 2 && pending.len() - idx >= 4 {
+                    micro_buf.clear();
+                    let mut scan = idx;
+                    while scan < pending.len() && micro_buf.len() < micro_batch_sz {
+                        let cand = pending[scan];
+                        if self.inverse[cand] >= 0 && !self.at_bound(cand) {
+                            micro_buf.push(cand);
+                        }
+                        scan += 1;
+                    }
+                    if micro_buf.len() >= 2 {
+                        total_calls += 1;
+                        sum_pf += self.factor.pf_index.len();
+                        let outcome = self.eval_joint_primal_push(&micro_buf, tol);
+                        sum_dir += self.direction.count;
+                        self.update_work =
+                            self.update_work.saturating_add(self.factor.pf_index.len());
+                        match outcome {
+                            JointPrimalOutcome::Committed => {
+                                let retired = micro_buf.len();
+                                total_pushed += retired;
+                                total_free += retired;
+                                free_streak = free_streak.saturating_add(retired);
+                                micro_batch_sz = micro_batch_sz
+                                    .saturating_mul(2)
+                                    .min(MAX_SERIAL_PRIMAL_MICRO_BATCH);
+                                idx = scan;
+                                self.refactor_if_due(ctl)?;
+                                continue;
+                            }
+                            JointPrimalOutcome::Blocked { alpha, .. } => {
+                                // If a larger micro-batch overshot positive slack,
+                                // test one alpha-guided prefix before dropping back
+                                // to serial pivoting on the blocking column.
+                                let sub_len =
+                                    if micro_buf.len() >= 8 && alpha > 0.0 && alpha < 0.75 {
+                                        ((micro_buf.len() as f64) * alpha * 0.8) as usize
+                                    } else if micro_buf.len() >= 8 {
+                                        micro_buf.len() / 2
+                                    } else {
+                                        0
+                                    }
+                                    .min(micro_buf.len() / 2);
+                                if sub_len >= 2 {
+                                    total_calls += 1;
+                                    sum_pf += self.factor.pf_index.len();
+                                    let sub_out =
+                                        self.eval_joint_primal_push(&micro_buf[..sub_len], tol);
+                                    sum_dir += self.direction.count;
+                                    self.update_work =
+                                        self.update_work.saturating_add(self.factor.pf_index.len());
+                                    if matches!(sub_out, JointPrimalOutcome::Committed) {
+                                        total_pushed += sub_len;
+                                        total_free += sub_len;
+                                        // Advance `idx` past the exact committed prefix in `pending`.
+                                        let last_committed = micro_buf[sub_len - 1];
+                                        while idx < scan {
+                                            let done = pending[idx] == last_committed;
+                                            idx += 1;
+                                            if done {
+                                                break;
+                                            }
+                                        }
+                                        micro_batch_sz =
+                                            (sub_len * 2).clamp(4, MAX_SERIAL_PRIMAL_MICRO_BATCH);
+                                        self.refactor_if_due(ctl)?;
+                                        continue;
+                                    }
+                                }
+                                micro_batch_sz = (micro_batch_sz / 2).max(4);
+                                free_streak = 0;
+                            }
+                        }
+                    }
+                }
+                let j = pending[idx];
+                idx += 1;
+                if self.inverse[j] < 0 || self.at_bound(j) {
+                    continue;
+                }
                 total_calls += 1;
                 sum_pf += self.factor.pf_index.len();
                 let u_before = self.updates;
@@ -3823,16 +3990,21 @@ impl Crossover {
                         total_pushed += 1;
                         if self.updates != u_before || self.lu_builds != l_before {
                             total_exch += 1;
+                            free_streak = 0;
+                            micro_batch_sz = (micro_batch_sz / 2).max(4);
                         } else {
                             total_free += 1;
+                            free_streak += 1;
                         }
                     }
                     PrimalPushStatus::BlockedSmallPivot => {
                         total_small += 1;
+                        free_streak = 0;
                         deferred.push(j);
                     }
                     PrimalPushStatus::BlockedLockedBasic => {
                         total_locked += 1;
+                        free_streak = 0;
                         locked_deferred.push(j);
                     }
                 }
@@ -4290,9 +4462,7 @@ impl Crossover {
             if attempt > 0 {
                 self.restore_partition(&orig_base, &orig_nonbase);
             }
-            self.factor.set_pivot_thresholds(abs_tol, 0.5);
-            let res = self.refactor(ctl);
-            self.factor.reset_pivot_thresholds();
+            let res = self.refactor_with_initial_thresholds(abs_tol, 0.5, 0.25 * abs_tol, ctl);
             if res.is_err() {
                 continue;
             }
@@ -4761,6 +4931,18 @@ impl Crossover {
             v = self.vertex_residuals(tol);
         }
         let mut cond = self.repair_ill_conditioned_vertex(tol, ctl, &mut v)?;
+        // If snapping unpushed interior nonbasics injected massive primal
+        // infeasibility relative to the IPM seed (even when `x_max` is large),
+        // mark the vertex Degraded so warm simplex cleanup uses a tight
+        // deterministic budget instead of burning tens of thousands of pivots.
+        if cond == VertexCondition::Healthy && snapped > 0 && v.primal_count >= 512 {
+            let snap_ref = 1.0_f64
+                .max(self.seed_scale.primal_max)
+                .max(0.01 * self.seed_scale.x_max);
+            if v.primal_max > 1.0e3 * snap_ref {
+                cond = VertexCondition::Degraded;
+            }
+        }
         let quick = if self.base.len() >= LARGE_BASIS_ROWS {
             if v.primal_max <= tol.primal_tol && v.dual_max <= tol.dual_tol {
                 QuickCleanup::Candidate(0)
@@ -5300,6 +5482,7 @@ fn warm_cleanup_with_cert_tol(
     let profile = xo_profile();
     let (mut repriced_support, mut dual_retries_after_primal, mut primal_retries_after_dual) =
         (false, 0usize, 0usize);
+    let mut certified_fallback: Option<BasicSolution> = None;
     let (mut dual_limit, mut primal_limit) = (opts.max_iter, opts.max_iter);
     // A plateau retry may move a violation along a chain at unchanged
     // objective. Keep following new basic variables, but yield to primal
@@ -5358,12 +5541,18 @@ fn warm_cleanup_with_cert_tol(
             } else {
                 primal_limit.saturating_sub(result.iterations)
             };
+            if thrashing && lp.num_row >= LARGE_BASIS_ROWS {
+                dual_limit = dual_limit.min(DEGRADED_CLEANUP_BUDGET_MAX);
+            }
         } else {
             dual_limit = if thrashing {
                 0
             } else {
                 dual_limit.saturating_sub(result.iterations)
             };
+            if thrashing && lp.num_row >= LARGE_BASIS_ROWS {
+                primal_limit = primal_limit.min(DEGRADED_CLEANUP_BUDGET_MAX);
+            }
         }
         if result.status == LpStatus::TimeLimit && opts.deadline != ctl.deadline {
             // A time-limited simplex call retains its incoming basis. An
@@ -5381,10 +5570,13 @@ fn warm_cleanup_with_cert_tol(
                     && result.dual_residual.is_finite()
                     && result.dual_residual > opts.dual_tol
             } else {
-                result
-                    .profile
-                    .warm_infeasibilities
-                    .is_some_and(|(p, d)| p > d && (d == 0 || result.profile.basis_pivots > 0))
+                let zero_pivot_clean = result.profile.basis_pivots == 0
+                    && result.profile.warm_infeasibilities == Some((0, 0));
+                (zero_pivot_clean
+                    || result
+                        .profile
+                        .warm_infeasibilities
+                        .is_some_and(|(p, d)| p > d && (d == 0 || result.profile.basis_pivots > 0)))
                     && result.dual_residual <= opts.dual_tol
                     && result.primal_residual.is_finite()
                     && result.primal_residual > opts.primal_tol
@@ -5414,6 +5606,11 @@ fn warm_cleanup_with_cert_tol(
                 Ok(()) => return Ok(solution),
                 Err(_) if !repriced_support && unsupported > 0. => {
                     check_control(ctl)?;
+                    if certified_fallback.is_none()
+                        && certify(lp, &mut solution, cert_tol, ctl).is_ok()
+                    {
+                        certified_fallback = Some(solution.clone());
+                    }
                     basis = solution.basis;
                     attempts.clear();
                     attempts.extend([
@@ -5421,8 +5618,11 @@ fn warm_cleanup_with_cert_tol(
                         (SimplexMethod::Primal, false),
                         (SimplexMethod::Dual, false),
                     ]);
-                    primal_limit = primal_limit.max(QUICK_CLEANUP_LIMIT);
-                    dual_limit = dual_limit.max(QUICK_CLEANUP_LIMIT);
+                    // Bound support-repricing retries to a deterministic polish
+                    // budget so chasing near-machine-epsilon one-sided roundoff
+                    // never burns tens of thousands of degenerate iterations.
+                    primal_limit = primal_limit.clamp(QUICK_CLEANUP_LIMIT, POLISH_ITER_LIMIT);
+                    dual_limit = dual_limit.clamp(QUICK_CLEANUP_LIMIT, POLISH_ITER_LIMIT);
                     opts.dual_tol = opts
                         .dual_tol
                         .min(support_tol)
@@ -5556,7 +5756,14 @@ fn warm_cleanup_with_cert_tol(
             }
             continue;
         }
-        return Err(last_error.unwrap());
+        return if let Some(fallback) = certified_fallback {
+            Ok(fallback)
+        } else {
+            Err(last_error.unwrap())
+        };
+    }
+    if let Some(fallback) = certified_fallback {
+        return Ok(fallback);
     }
     Err(last_error.unwrap_or_else(|| {
         "Crossover warm cleanup exhausted its deterministic iteration budget".into()
@@ -5588,6 +5795,41 @@ fn max_unsupported_dual(lp: &LpModel, solution: &BasicSolution) -> f64 {
     ))
 }
 
+/// Maximum scale-normalized unsupported reduced-cost residual across columns and rows.
+///
+/// Normalizing by `1 + |c_j| + sum_k |a_{kj} y_k|` (matching `OriginalKkt`'s
+/// `column_price_scale`) keeps genuine recession/unbounded-direction violations
+/// strictly below `SUPPORT_PRICING_TOL` while preventing IEEE-754 cancellation
+/// roundoff on `1e6..1e8`-scale models from triggering hopeless `1e-10` repricing.
+fn max_scaled_unsupported_dual(lp: &LpModel, solution: &BasicSolution) -> f64 {
+    let col_dual = super::form::original_reduced_costs(lp, &solution.row_dual);
+    let mut worst = 0.0_f64;
+    for (j, &v) in col_dual.iter().enumerate() {
+        let unsupported = (v > 0. && !lower_bound(lp.col_lb[j]).is_finite())
+            || (v < 0. && !upper_bound(lp.col_ub[j]).is_finite());
+        if unsupported {
+            let mut scale = 1.0 + lp.col_cost[j].abs();
+            for k in lp.a_start[j]..lp.a_start[j + 1] {
+                scale += (lp.a_value[k] * solution.row_dual[lp.a_index[k]]).abs();
+            }
+            worst = worst.max(v.abs() / scale);
+        }
+    }
+    let y_scale = 1.0
+        + solution
+            .row_dual
+            .iter()
+            .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    for (r, &v) in solution.row_dual.iter().enumerate() {
+        if (v > 0. && !lower_bound(lp.row_lb[r]).is_finite())
+            || (v < 0. && !upper_bound(lp.row_ub[r]).is_finite())
+        {
+            worst = worst.max(v.abs() / y_scale);
+        }
+    }
+    worst
+}
+
 fn certify_with_strict_support(
     lp: &LpModel,
     solution: &mut BasicSolution,
@@ -5595,14 +5837,12 @@ fn certify_with_strict_support(
     cert_tol: &Tolerances,
     ctl: &Control<'_>,
 ) -> Result<(), String> {
-    // Keep unsupported (unbounded-direction) reduced-cost violations under
-    // SUPPORT_PRICING_TOL (1e-10) so recession rays are never mistaken for optima.
-    let support_tol = strict_tol.dual_tol.min(SUPPORT_PRICING_TOL);
-    if max_unsupported_dual(lp, solution) > support_tol {
-        return Err("Unsupported dual residual exceeds strict certificate tolerance".into());
-    }
+    // Run `certify` first so `repair_basis_dual_support` / `repair_dual_support`
+    // can clean up floating-point roundoff on one-sided multipliers before checking
+    // scale-normalized unsupported residuals against `SUPPORT_PRICING_TOL`.
     certify(lp, solution, cert_tol, ctl)?;
-    if max_unsupported_dual(lp, solution) > support_tol {
+    let support_tol = strict_tol.dual_tol.min(SUPPORT_PRICING_TOL);
+    if max_scaled_unsupported_dual(lp, solution) > support_tol {
         return Err("Unsupported dual residual exceeds strict certificate tolerance".into());
     }
     Ok(())
@@ -9049,5 +9289,277 @@ mod tests {
             let b = state.bounds[j];
             assert!(state.x[j] >= b.lb - 1e-9 && state.x[j] <= b.ub + 1e-9);
         }
+    }
+
+    #[test]
+    fn primal_push_ignores_harris_drifted_sub_pivot_noise_without_snapping() {
+        // Row 0 has a basic slack already drifted 2*tol past its upper bound
+        // from an earlier relaxed Harris step, coupled to interior nonbasic x0
+        // by a tiny sub-pivot_tol coefficient (1e-12) and a sub-TINY noise row (1e-15).
+        // Row 2 has generous slack with coefficient 1.0.
+        // harris_primal_limit must not collapse `limit` to 0 on the drifted
+        // sub-pivot_tol entry; x0 must push cleanly to 0 with 0 snapped nonbasics.
+        let lp = model(
+            &[&[1e-12], &[1e-15], &[1.0]],
+            &[0.0],
+            &[0.0],
+            &[100.0],
+            &[-1e-11, -1e-14, -100.0],
+            &[0.0, 0.0, 100.0],
+        );
+        let ctl = Control::default();
+        let mut state = Crossover::new(&lp, &seed(&lp, &[10.0]), &ctl).unwrap();
+        let tol = 1e-8;
+        // Simulate basic logicals on rows 0 and 1 drifted 2*tol above their upper bound.
+        let log0 = lp.num_col;
+        let log1 = lp.num_col + 1;
+        state.x[log0] = state.bounds[log0].ub + 2.0 * tol;
+        state.x[log1] = state.bounds[log1].ub + 2.0 * tol;
+
+        let snapped = state.primal_push(tol, &ctl).unwrap();
+        assert_eq!(
+            snapped, 0,
+            "Harris-drifted sub-pivot_tol / TINY entries must not force primal_push to snap"
+        );
+        assert_eq!(state.x[0], 0.0);
+    }
+
+    #[test]
+    fn joint_primal_push_strided_regions_and_pass1_micro_batching_match_1t_mt() {
+        // Part A: strided region probing in joint_primal_push_batches.
+        // The first 400 smallest-displacement nonbasics all hit a tight equality
+        // on row 0 (causing cursor=0 skips), while the remaining 1,648 nonbasics
+        // have generous slack on rows 1..8 and are clean free pushes.
+        let m = 8usize;
+        let n = 2_048usize;
+        let mut a_start = Vec::with_capacity(n + 1);
+        let mut a_index = Vec::with_capacity(n);
+        let mut a_value = Vec::with_capacity(n);
+        a_start.push(0);
+        let mut x0 = Vec::with_capacity(n);
+        let mut row_act = vec![0.0; m];
+        for j in 0..n {
+            if j < 400 {
+                let v = 1e-3 + (j as f64) * 1e-6;
+                x0.push(v);
+                a_index.push(0);
+                a_value.push(1.0);
+                row_act[0] += v;
+            } else {
+                let v = 0.25 + ((j % 7) as f64) * 0.01;
+                x0.push(v);
+                let r = 1 + (j % (m - 1));
+                a_index.push(r);
+                a_value.push(1.0);
+                row_act[r] += v;
+            }
+            a_start.push(a_index.len());
+        }
+        let mut row_lb = vec![-1e4; m];
+        let mut row_ub = vec![1e4; m];
+        row_lb[0] = row_act[0];
+        row_ub[0] = row_act[0];
+        let lp_strided = LpModel {
+            name: String::new(),
+            num_row: m,
+            num_col: n,
+            a_start,
+            a_index,
+            a_value,
+            col_cost: vec![0.0; n],
+            col_lb: vec![0.0; n],
+            col_ub: vec![1.0; n],
+            col_is_int: vec![false; n],
+            row_lb,
+            row_ub,
+            obj_offset: 0.0,
+        };
+        let init_strided = seed(&lp_strided, &x0);
+        let run_strided = |threads: usize| {
+            let ctl = Control {
+                threads,
+                ..Control::default()
+            };
+            let mut state = Crossover::new(&lp_strided, &init_strided, &ctl).unwrap();
+            let builds_before = state.lu_builds;
+            let mut pending: Vec<usize> = state
+                .nonbase
+                .iter()
+                .copied()
+                .filter(|&j| !state.at_bound(j))
+                .collect();
+            state
+                .joint_primal_push_batches(&mut pending, 1e-10, &ctl, &ctl)
+                .unwrap();
+            let retired = n - pending.len();
+            assert_eq!(state.lu_builds, builds_before);
+            assert!(
+                retired >= 1_000,
+                "strided region probing must jump past front blocker cluster and retire >= 1000, got {retired}"
+            );
+            state.x.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        };
+        assert_eq!(run_strided(1), run_strided(4));
+
+        // Part B: Pass-1 adaptive micro-batching in primal_push_with_budget.
+        // Every column touches one of 16 tight-or-generous rows; large-displacement
+        // blockers at the front force exchanges, while the remaining 400+ columns
+        // form a long free-push stretch retired in micro-batches.
+        let m2 = 16usize;
+        let n2 = 512usize;
+        let mut a2_start = Vec::with_capacity(n2 + 1);
+        let mut a2_index = Vec::with_capacity(n2);
+        let mut a2_value = Vec::with_capacity(n2);
+        a2_start.push(0);
+        let mut x2 = Vec::with_capacity(n2);
+        let mut act2 = vec![0.0; m2];
+        for j in 0..n2 {
+            let r = j % m2;
+            let v = if j < 32 { 0.45 } else { 0.05 };
+            x2.push(v);
+            a2_index.push(r);
+            a2_value.push(1.0);
+            act2[r] += v;
+            a2_start.push(a2_index.len());
+        }
+        // Each row can move downward by 0.20 (blocking the initial 0.45 cols so
+        // they exchange into the basis, while leaving generous room once in).
+        let row_lb2: Vec<f64> = act2.iter().map(|&a| a - 100.0).collect();
+        let row_ub2: Vec<f64> = act2.iter().map(|&a| a + 100.0).collect();
+        let mut row_lb2_tight = row_lb2;
+        for (r, lb) in row_lb2_tight.iter_mut().enumerate().take(4) {
+            *lb = act2[r] - 0.10;
+        }
+        let lp_micro = LpModel {
+            name: String::new(),
+            num_row: m2,
+            num_col: n2,
+            a_start: a2_start,
+            a_index: a2_index,
+            a_value: a2_value,
+            col_cost: vec![0.0; n2],
+            col_lb: vec![0.0; n2],
+            col_ub: vec![1.0; n2],
+            col_is_int: vec![false; n2],
+            row_lb: row_lb2_tight,
+            row_ub: row_ub2,
+            obj_offset: 0.0,
+        };
+        let init_micro = seed(&lp_micro, &x2);
+        let run_micro = |threads: usize| {
+            let ctl = Control {
+                threads,
+                ..Control::default()
+            };
+            let mut state = Crossover::new(&lp_micro, &init_micro, &ctl).unwrap();
+            let snapped = state.primal_push(1e-8, &ctl).unwrap();
+            assert_eq!(snapped, 0);
+            state.prepare_vertex(&ctl).unwrap();
+            let v = state.vertex_residuals(&tolerances());
+            assert!(v.primal_max <= 1e-8, "primal_max={:.3e}", v.primal_max);
+            (
+                state.base.clone(),
+                state.x.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(run_micro(1), run_micro(4));
+    }
+
+    #[test]
+    fn large_basis_refactor_schedule_caps_updates_and_pf_fill() {
+        let block = model(&[&[1.0]], &[0.0], &[0.0], &[1.0], &[0.0], &[1.0]);
+        let lp = block_diagonal(&block, LARGE_BASIS_ROWS);
+        let ctl = Control::default();
+        let mut state =
+            Crossover::new(&lp, &seed(&lp, &vec![0.0; LARGE_BASIS_ROWS]), &ctl).unwrap();
+        assert!(state.pf_limit <= LARGE_BASIS_MAX_PF_NNZ);
+        state.updates = LARGE_BASIS_MAX_UPDATES - 1;
+        state.update_work = 0;
+        assert!(!state.is_refactor_due());
+        state.updates = LARGE_BASIS_MAX_UPDATES;
+        assert!(
+            state.is_refactor_due(),
+            "large basis must trigger refactor at LARGE_BASIS_MAX_UPDATES"
+        );
+    }
+
+    #[test]
+    fn certify_with_strict_support_accepts_large_scale_machine_roundoff() {
+        // One-sided [0, INF) variable at x0 = 0 with 1e7 cost/dual scale and
+        // pure IEEE-754 cancellation residual rc = -5e-10 (5e-17 relative).
+        let c = 1e7_f64;
+        let lp_large = model(
+            &[&[1.0, 1.0]],
+            &[c, c],
+            &[0.0, 0.0],
+            &[INF, 10.0],
+            &[1.0],
+            &[1.0],
+        );
+        let tol = Tolerances::default();
+        let strict_tol = Tolerances {
+            primal_tol: CERTIFICATE_TOL,
+            dual_tol: CERTIFICATE_TOL,
+            gap_tol: CERTIFICATE_TOL,
+        };
+        let ctl = Control::default();
+        let mut sol = BasicSolution {
+            objective: c,
+            col_value: vec![0.0, 1.0],
+            row_activity: vec![1.0],
+            row_dual: vec![c + 5e-10],
+            col_dual: vec![-5e-10, -5e-10],
+            basis: BasisSnapshot {
+                num_row: 1,
+                nonbasic_move: vec![1, 0],
+                base_index: vec![1],
+                nonbase_index: vec![0, 2],
+            },
+        };
+        assert!(
+            certify_with_strict_support(&lp_large, &mut sol, &strict_tol, &tol, &ctl).is_ok(),
+            "1e7-scale machine roundoff (-5e-10) on one-sided variable must certify cleanly"
+        );
+
+        // Contrast: unit-scale LP with a genuine -5e-8 unsupported reduced cost
+        // must still be strictly rejected.
+        let lp_unit = model(
+            &[&[1.0, 1.0]],
+            &[-5e-8, 0.0],
+            &[0.0, 0.0],
+            &[INF, 10.0],
+            &[1.0],
+            &[1.0],
+        );
+        let mut sol_unit = BasicSolution {
+            objective: 0.0,
+            col_value: vec![0.0, 1.0],
+            row_activity: vec![1.0],
+            row_dual: vec![0.0],
+            col_dual: vec![-5e-8, 0.0],
+            basis: BasisSnapshot {
+                num_row: 1,
+                nonbasic_move: vec![1, 0],
+                base_index: vec![1],
+                nonbase_index: vec![0, 2],
+            },
+        };
+        assert!(
+            certify_with_strict_support(&lp_unit, &mut sol_unit, &strict_tol, &tol, &ctl).is_err(),
+            "unit-scale unsupported reduced cost (-5e-8) must remain rejected"
+        );
+    }
+
+    #[test]
+    fn warm_cleanup_budget_bounds_large_bases_and_post_snap_degradation() {
+        // Huge 85k-row bases must cap warm cleanup at MAX_CLEANUP_BUDGET (25k),
+        // not 100k+, while medium bases still scale linearly with 4 * num_row.
+        assert_eq!(warm_cleanup_budget(85_115, false), MAX_CLEANUP_BUDGET);
+        assert_eq!(MAX_CLEANUP_BUDGET, 25_000);
+        assert_eq!(warm_cleanup_budget(18_440, false), MAX_CLEANUP_BUDGET);
+        assert_eq!(
+            warm_cleanup_budget(32_768, true),
+            DEGRADED_CLEANUP_BUDGET_MAX
+        );
     }
 }
