@@ -34,7 +34,6 @@ use super::kkt::{CsrMatrix, PARALLEL_SPMV_NNZ, spmv_row_tasks};
 use pulp::{Arch, Simd, WithSimd};
 use rayon::prelude::*;
 use std::sync::LazyLock;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// Cached runtime SIMD architecture descriptor for `pulp` vector dispatch.
@@ -588,7 +587,7 @@ fn fill_par(dst: &mut [f64], val: f64, threads: usize) {
 }
 
 fn stop_status(ctl: &Control<'_>) -> BarrierStatus {
-    if ctl.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+    if ctl.is_cancelled() {
         BarrierStatus::Cancelled
     } else {
         BarrierStatus::TimeLimit
@@ -3884,7 +3883,7 @@ mod tests {
         let mut kkt = DenseOracleNewton::from_form(f);
         let cancel = AtomicBool::new(true);
         let ctl = Control {
-            cancel: Some(&cancel),
+            cancel: crate::api::Cancel::new(&cancel),
             ..Default::default()
         };
         let result = run_barrier(f, &mut kkt, &tight_options(), &ctl);

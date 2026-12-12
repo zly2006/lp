@@ -34,7 +34,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use zlp_io::mps::LpModel;
 use zlp_ipm::{
-    Control, IpmOptions, IpmReport,
+    Cancel, Control, IpmOptions, IpmReport,
     api::{BarrierStatus, KktError, KktFormulation, Tolerances},
     estimate_simplex_bytes,
     form::{PreparedForm, ProductSum, verify_primal_dual},
@@ -252,7 +252,7 @@ pub fn solve_barrier_only(orig: &LpModel, opts: &BarrierOnlyOptions) -> Option<B
     let threads = opts.threads.max(1);
     let ctl = Control {
         deadline: opts.deadline,
-        cancel: opts.cancel.as_deref(),
+        cancel: Cancel::from_option(opts.cancel.as_deref()),
         threads,
         max_bytes: opts.max_bytes.unwrap_or(host_ctl.max_bytes),
     };
@@ -803,7 +803,7 @@ fn solve_auto_parallel(
                             };
                             let wctl = Control {
                                 deadline,
-                                cancel: Some(&flag),
+                                cancel: Cancel::new(&flag),
                                 threads: 1,
                                 max_bytes: simplex_budget,
                             };
@@ -818,7 +818,7 @@ fn solve_auto_parallel(
                         Worker::Ipm(n_threads) => {
                             let wctl = Control {
                                 deadline,
-                                cancel: Some(&flag),
+                                cancel: Cancel::new(&flag),
                                 threads: n_threads,
                                 max_bytes: ipm_budget,
                             };
@@ -862,8 +862,8 @@ fn solve_auto_parallel(
         let mut fallback: Option<SolveAttempt> = None;
         let mut any_ipm_memory_limit = false;
         loop {
-            let msg = if let Some(ext) = ctl.cancel {
-                if ext.load(Ordering::Relaxed) {
+            let msg = if ctl.cancel.is_some() {
+                if ctl.cancel.is_cancelled() {
                     cancel.store(true, Ordering::Release);
                     break;
                 }
@@ -1808,7 +1808,7 @@ fn dispatch_controlled<T: Send>(
             method,
             &Control {
                 deadline,
-                cancel: external_cancel,
+                cancel: Cancel::from_option(external_cancel),
                 threads,
                 max_bytes,
             },
@@ -1833,7 +1833,7 @@ fn dispatch_controlled<T: Send>(
             scope.spawn(move || {
                 let ctl = Control {
                     deadline,
-                    cancel: Some(&flag),
+                    cancel: Cancel::new(&flag),
                     threads: worker_threads,
                     max_bytes: worker_budget,
                 };
@@ -3313,7 +3313,7 @@ mod tests {
         assert!(dualize_eligible(&lp));
         let cancel = AtomicBool::new(true);
         let ctl = Control {
-            cancel: Some(&cancel),
+            cancel: Cancel::new(&cancel),
             ..Default::default()
         };
         let ipm_opts = IpmOptions::default();

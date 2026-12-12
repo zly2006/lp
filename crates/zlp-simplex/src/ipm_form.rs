@@ -1921,7 +1921,7 @@ mod tests {
         let lp = mixed_model();
         let cancelled = AtomicBool::new(true);
         let ctl = Control {
-            cancel: Some(&cancelled),
+            cancel: crate::ipm_api::Cancel::new(&cancelled),
             ..Control::default()
         };
         assert!(matches!(

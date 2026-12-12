@@ -35,7 +35,9 @@
 
 use crate::dual_row::INF;
 use crate::mps::LpModel;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 const INF_THRESH: f64 = INF * 0.5;
 const MAX_SAFE_SHIFT: f64 = 1e8;
@@ -81,10 +83,14 @@ impl DualizedLp {
     /// Attempt to construct the exact dual LP of `lp`, aborting promptly and
     /// returning `None` if either `cancel` or the thread-local simplex cancel
     /// flag (`crate::simplex::with_cancel_flag`) becomes `true`.
-    pub fn build_with_cancel(lp: &LpModel, cancel: Option<&AtomicBool>) -> Option<Self> {
+    pub fn build_with_cancel<'a>(
+        lp: &LpModel,
+        cancel: impl Into<crate::ipm_api::Cancel<'a>>,
+    ) -> Option<Self> {
+        let cancel = cancel.into();
         let tls_cancel = crate::simplex::current_cancel_flag();
         let is_cancelled = || -> bool {
-            cancel.is_some_and(|f| f.load(Ordering::Relaxed))
+            cancel.is_cancelled()
                 || tls_cancel
                     .as_ref()
                     .is_some_and(|f| f.load(Ordering::Relaxed))

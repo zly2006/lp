@@ -224,16 +224,19 @@ pub(crate) fn prepare_scaled_model(orig: &LpModel, enable_scaling: bool) -> Scal
 /// Amortized deadline + cooperative cancellation check for simplex pivot loops.
 pub(crate) struct StopCheck<'a> {
     deadline: Option<Instant>,
-    cancel: Option<&'a AtomicBool>,
+    cancel: crate::ipm_api::Cancel<'a>,
     tls_cancel: Option<Arc<AtomicBool>>,
     countdown: u32,
 }
 
 impl<'a> StopCheck<'a> {
-    pub(crate) fn new(deadline: Option<Instant>, cancel: Option<&'a AtomicBool>) -> Self {
+    pub(crate) fn new(
+        deadline: Option<Instant>,
+        cancel: impl Into<crate::ipm_api::Cancel<'a>>,
+    ) -> Self {
         Self {
             deadline,
-            cancel,
+            cancel: cancel.into(),
             tls_cancel: current_cancel_flag(),
             countdown: 0,
         }
@@ -241,7 +244,7 @@ impl<'a> StopCheck<'a> {
 
     #[inline]
     pub(crate) fn is_stopped(&mut self) -> bool {
-        if self.cancel.is_some_and(|f| f.load(Ordering::Relaxed))
+        if self.cancel.is_cancelled()
             || self
                 .tls_cancel
                 .as_ref()
@@ -1303,11 +1306,10 @@ pub(crate) fn check_warm_start_entry(
     lp: &LpModel,
     basis: &BasisSnapshot,
     opts: &DualSimplexOptions,
-    cancel: Option<&AtomicBool>,
+    cancel: crate::ipm_api::Cancel<'_>,
     start: Instant,
 ) -> Option<SolveResult> {
-    let stopped = opts.deadline.is_some_and(|end| start >= end)
-        || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    let stopped = opts.deadline.is_some_and(|end| start >= end) || cancel.is_cancelled();
     let status = if stopped {
         LpStatus::TimeLimit
     } else if opts.max_iter == 0 {
@@ -1342,12 +1344,13 @@ pub(crate) fn value_on_side(lo: f64, hi: f64, movement: i8) -> f64 {
 /// Refactor the supplied [A I] basis and return the final partition and native
 /// row multipliers on success. A guarded Phase 2 stall exports its last legal
 /// partition for primal recovery. Numerical failures retain the supplied basis.
-pub fn solve_dual_from_basis(
+pub fn solve_dual_from_basis<'a>(
     lp: &LpModel,
     basis: &mut BasisSnapshot,
     opts: &DualSimplexOptions,
-    cancel: Option<&AtomicBool>,
+    cancel: impl Into<crate::ipm_api::Cancel<'a>>,
 ) -> (SolveResult, Option<Vec<f64>>) {
+    let cancel = cancel.into();
     let start = Instant::now();
     if let Some(refusal) = check_warm_start_entry(lp, basis, opts, cancel, start) {
         return (refusal, None);
@@ -1368,7 +1371,7 @@ pub fn solve_dual_from_basis(
     let (result, dual) = attempt(false, 0, SimplexProfile::default());
     if opts.needs_certificate_retry(&result)
         && !opts.deadline.is_some_and(|end| Instant::now() >= end)
-        && !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+        && !cancel.is_cancelled()
     {
         attempt(true, result.iterations, result.profile)
     } else {
@@ -1378,7 +1381,7 @@ pub fn solve_dual_from_basis(
 
 struct WarmStart<'a> {
     basis: &'a mut BasisSnapshot,
-    cancel: Option<&'a AtomicBool>,
+    cancel: crate::ipm_api::Cancel<'a>,
 }
 
 /// Validate that `basis` is a consistent vertex partition for `lp`.
@@ -2120,7 +2123,11 @@ fn solve_attempt_inner(
         dual_rhs.use_complete_list_if_sparse();
     }
     prof.setup_secs += t_setup.elapsed().as_secs_f64() - initial_factor_secs;
-    let mut stop = StopCheck::new(opts.deadline, warm.as_ref().and_then(|start| start.cancel));
+    let mut stop = StopCheck::new(
+        opts.deadline,
+        warm.as_ref()
+            .map_or(crate::ipm_api::Cancel::NONE, |start| start.cancel),
+    );
 
     let mut consecutive_drift_rejects = 0usize;
     let mut loop_steps = 0usize;

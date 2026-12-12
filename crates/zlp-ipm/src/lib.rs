@@ -30,7 +30,7 @@ pub use zlp_simplex::ipm_form as form;
 pub mod kkt;
 
 use api::{BarrierStatus, BasicSolution, KktError, Tolerances};
-pub use api::{Control, IpmOptions};
+pub use api::{Cancel, Control, IpmOptions};
 use std::time::{Duration, Instant};
 use zlp_simplex::mps::LpModel;
 use zlp_simplex::primal::solve_primal_with_dual;
@@ -882,7 +882,7 @@ mod tests {
         );
         let cancel = AtomicBool::new(false);
         let control = Control {
-            cancel: Some(&cancel),
+            cancel: Cancel::new(&cancel),
             ..Default::default()
         };
         for lp in [&lp, &with_ray] {
@@ -1170,7 +1170,7 @@ mod tests {
         let flag = AtomicBool::new(true);
         for ctl in [
             Control {
-                cancel: Some(&flag),
+                cancel: Cancel::new(&flag),
                 ..Default::default()
             },
             Control {
@@ -1213,7 +1213,7 @@ mod tests {
         let lp = model(&[&[1.0]], &[1.0], &[(0.0, INF)], &[(1.0, INF)]);
         let flag = Arc::new(AtomicBool::new(true));
         let ctl = Control {
-            cancel: Some(&flag),
+            cancel: Cancel::new(&flag),
             ..Default::default()
         };
         assert_eq!(
@@ -1444,7 +1444,7 @@ mod tests {
         );
         let flag = AtomicBool::new(false);
         let ctl = Control {
-            cancel: Some(&flag),
+            cancel: Cancel::new(&flag),
             ..Default::default()
         };
         let res = solve_simplex_controlled_with_slice(

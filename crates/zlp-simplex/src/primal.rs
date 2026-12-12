@@ -39,7 +39,8 @@ use crate::simplex::{
     swap_basis_slot, value_on_side, xorshift64,
 };
 use crate::vector::{Bounds, SparseVec, TINY};
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 const BOUND_SHIFT_FACTORS: [f64; 4] = [1.0, 10.0, 100.0, 200.0];
@@ -105,24 +106,24 @@ enum PrimalStart<'a> {
     Vertex {
         basis: &'a mut WarmBasis,
         unscaled_restart: bool,
-        cancel: Option<&'a AtomicBool>,
+        cancel: crate::ipm_api::Cancel<'a>,
     },
 }
 
-fn stopped(opts: &DualSimplexOptions, cancel: Option<&AtomicBool>) -> bool {
-    opts.deadline.is_some_and(|end| Instant::now() >= end)
-        || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+fn stopped(opts: &DualSimplexOptions, cancel: crate::ipm_api::Cancel<'_>) -> bool {
+    opts.deadline.is_some_and(|end| Instant::now() >= end) || cancel.is_cancelled()
 }
 
 /// Refactor a crossover vertex in [A I] coordinates. Publish its final basis
 /// and original-unit row prices together after the optimality checks pass.
 /// On a Phase 2 plateau, publish just the partition for warm dual cleanup.
-pub fn solve_primal_from_basis(
+pub fn solve_primal_from_basis<'a>(
     lp: &LpModel,
     basis: &mut WarmBasis,
     opts: &DualSimplexOptions,
-    cancel: Option<&AtomicBool>,
+    cancel: impl Into<crate::ipm_api::Cancel<'a>>,
 ) -> (SolveResult, Option<Vec<f64>>) {
+    let cancel = cancel.into();
     // Both methods solve empty models analytically, retaining the supplied
     // bound side for zero-cost variables.
     if lp.num_row == 0 || lp.num_col == 0 {
@@ -188,14 +189,19 @@ fn primal_attempt(
     let t_setup = Instant::now();
     let tls_cancel = crate::simplex::current_cancel_flag();
     let (unscaled_restart, warm, cancel) = match start {
-        PrimalStart::Cold { unscaled_restart } => (unscaled_restart, None, None),
+        PrimalStart::Cold { unscaled_restart } => {
+            (unscaled_restart, None, crate::ipm_api::Cancel::NONE)
+        }
         PrimalStart::Vertex {
             unscaled_restart,
             basis,
             cancel,
         } => (unscaled_restart, Some(basis), cancel),
     };
-    let cancel = cancel.or(tls_cancel.as_deref());
+    let cancel = match tls_cancel.as_deref() {
+        Some(tls) => cancel.child(tls),
+        None => cancel,
+    };
     let strict_options = unscaled_restart.then(|| opts.for_unscaled_retry());
     let opts = strict_options.as_ref().unwrap_or(opts);
     let mut stable_pivots = unscaled_restart;

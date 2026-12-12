@@ -8050,7 +8050,7 @@ mod tests {
         let cancelled = AtomicBool::new(true);
         for ctl in [
             Control {
-                cancel: Some(&cancelled),
+                cancel: crate::api::Cancel::new(&cancelled),
                 ..Control::default()
             },
             Control {

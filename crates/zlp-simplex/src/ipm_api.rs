@@ -217,10 +217,91 @@ pub fn host_memory_budget_bytes() -> usize {
     default_budget_for_host_ram(total_ram)
 }
 
+/// Zero-allocation, `Copy` cooperative cancellation token supporting
+/// arbitrary parent-child nesting without mutating any ancestor flag.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Cancel<'a> {
+    flag: Option<&'a AtomicBool>,
+    parent: Option<&'a Cancel<'a>>,
+}
+
+impl<'a> Cancel<'a> {
+    /// Uncancellable token.
+    pub const NONE: Self = Self {
+        flag: None,
+        parent: None,
+    };
+
+    /// Create a cancellation token backed by a single `AtomicBool`.
+    #[inline]
+    pub const fn new(flag: &'a AtomicBool) -> Self {
+        Self {
+            flag: Some(flag),
+            parent: None,
+        }
+    }
+
+    /// Create a cancellation token from an optional `AtomicBool`.
+    #[inline]
+    pub const fn from_option(flag: Option<&'a AtomicBool>) -> Self {
+        Self { flag, parent: None }
+    }
+
+    /// Derive a child cancellation token that triggers when either `self` or
+    /// `flag` becomes `true`, without mutating any parent flag.
+    #[inline]
+    pub const fn child<'b>(&'b self, flag: &'b AtomicBool) -> Cancel<'b> {
+        Cancel {
+            flag: Some(flag),
+            parent: Some(self),
+        }
+    }
+
+    /// Returns `true` if this token or any ancestor carries a cancel flag.
+    #[inline]
+    pub const fn is_some(&self) -> bool {
+        self.flag.is_some() || self.parent.is_some()
+    }
+
+    /// Returns `true` if neither this token nor any ancestor carries a flag.
+    #[inline]
+    pub const fn is_none(&self) -> bool {
+        !self.is_some()
+    }
+
+    /// Returns `true` if this token or any ancestor has been cancelled.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            if node.flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return true;
+            }
+            cur = node.parent;
+        }
+        false
+    }
+}
+
+impl<'a> From<&'a AtomicBool> for Cancel<'a> {
+    #[inline]
+    fn from(flag: &'a AtomicBool) -> Self {
+        Self::new(flag)
+    }
+}
+
+impl<'a> From<Option<&'a AtomicBool>> for Cancel<'a> {
+    #[inline]
+    fn from(flag: Option<&'a AtomicBool>) -> Self {
+        Self::from_option(flag)
+    }
+}
+
 /// Cooperative cancellation, deadline, thread grant, and memory budget control.
+#[derive(Clone, Copy)]
 pub struct Control<'a> {
     pub deadline: Option<Instant>,
-    pub cancel: Option<&'a AtomicBool>,
+    pub cancel: Cancel<'a>,
     pub threads: usize,
     pub max_bytes: usize,
 }
@@ -229,7 +310,7 @@ impl<'a> Default for Control<'a> {
     fn default() -> Self {
         Self {
             deadline: None,
-            cancel: None,
+            cancel: Cancel::NONE,
             threads: 1,
             max_bytes: DEFAULT_MEMORY_BUDGET_BYTES,
         }
@@ -245,9 +326,27 @@ impl<'a> Control<'a> {
         }
     }
 
+    /// Derive a child `Control` whose cancellation stops when either `self` or
+    /// `flag` is triggered, preserving deadline, thread grant, and memory budget.
+    #[inline]
+    pub const fn with_cancel<'b>(&'b self, flag: &'b AtomicBool) -> Control<'b> {
+        Control {
+            deadline: self.deadline,
+            cancel: self.cancel.child(flag),
+            threads: self.threads,
+            max_bytes: self.max_bytes,
+        }
+    }
+
+    /// Returns `true` if this control's cancellation token (or any parent) fired.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
     #[inline]
     pub fn is_stopped(&self) -> bool {
-        if self.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        if self.cancel.is_cancelled() {
             return true;
         }
         self.deadline.is_some_and(|dl| Instant::now() >= dl)
@@ -451,4 +550,37 @@ pub enum IpmStatus {
     TimeLimit,
     MaxIterations,
     NumericalError,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_cancel_scope_isolates_child_and_propagates_parent() {
+        let outer = AtomicBool::new(false);
+        let inner = AtomicBool::new(false);
+        let parent_ctl = Control {
+            cancel: Cancel::new(&outer),
+            ..Control::default()
+        };
+        let child_ctl = parent_ctl.with_cancel(&inner);
+        assert!(parent_ctl.cancel.is_some());
+        assert!(child_ctl.cancel.is_some());
+        assert!(!parent_ctl.is_stopped());
+        assert!(!child_ctl.is_stopped());
+
+        // Cancelling the child scope stops only the child, never mutating outer.
+        inner.store(true, Ordering::Relaxed);
+        assert!(child_ctl.is_stopped());
+        assert!(!parent_ctl.is_stopped());
+        assert!(!outer.load(Ordering::Relaxed));
+
+        // Resetting inner and triggering outer stops both parent and child.
+        inner.store(false, Ordering::Relaxed);
+        assert!(!child_ctl.is_stopped());
+        outer.store(true, Ordering::Relaxed);
+        assert!(parent_ctl.is_stopped());
+        assert!(child_ctl.is_stopped());
+    }
 }

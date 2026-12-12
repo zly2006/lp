@@ -105,15 +105,6 @@ fn check_stop(ctl: &Control<'_>) -> Result<(), KktError> {
     }
 }
 
-#[inline]
-fn check_stop_with(ctl: &Control<'_>, local_cancel: Option<&AtomicBool>) -> Result<(), KktError> {
-    if ctl.is_stopped() || local_cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed)) {
-        Err(KktError::Interrupted)
-    } else {
-        Ok(())
-    }
-}
-
 fn budget(bytes: usize, ctl: &Control<'_>) -> Result<(), KktError> {
     check_stop(ctl)?;
     if bytes == usize::MAX || bytes > ctl.max_bytes {
@@ -148,7 +139,7 @@ fn prefix_sum(counts: &[usize]) -> Vec<usize> {
 /// (matches HiPO `kBlockSize = 128`). Swaps stay strictly inside each
 /// `BK_BLOCK_SIZE × BK_BLOCK_SIZE` diagonal block so the static supernodal
 /// sparsity pattern is 100% preserved.
-const BK_BLOCK_SIZE: usize = 128;
+const BK_BLOCK_SIZE: usize = 256;
 
 /// Schenk–Gärtner / HiPO Bunch–Kaufman pivot threshold (`kAlphaBK = 0.01`).
 const ALPHA_BK: f64 = 0.01;
@@ -736,7 +727,7 @@ fn factor_simplicial(
     perm: &[usize],
     primal: usize,
     ldlt: bool,
-    cancel: Option<&AtomicBool>,
+    cancel: Cancel<'_>,
     stack: &mut MemStack,
 ) -> Result<usize, &'static str> {
     let n = perm.len();
@@ -753,7 +744,7 @@ fn factor_simplicial(
     let mut reg_pivots = 0usize;
     let (ptr, rows) = (s.col_ptr(), s.row_idx());
     for k in 0..n {
-        if (k & 255) == 0 && cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed)) {
+        if (k & 255) == 0 && cancel.is_cancelled() {
             return Err("aborted");
         }
         for (&i, &v) in input
@@ -1569,8 +1560,10 @@ impl SupernodalEtree {
             }
             (subtree_flops[b], subtree_nnz[b]) = (fl, nz);
         }
-        // Coarsened parallel triangular solve task threshold: max(1% total_nnz, 32_768).
-        let solve_fork_nnz = (s.len_val() / 100).max(32_768);
+        // Coarsened parallel triangular solve task threshold: 1% of total_nnz,
+        // clamped to [32_768, 350_000] so medium factors enable parallel sweeps
+        // while giant 80M–150M factors do not disable/starve subtree forks.
+        let solve_fork_nnz = (s.len_val() / 100).clamp(32_768, 350_000);
         let has_parallel_solve = roots
             .iter()
             .filter(|&&r| subtree_nnz[r as usize] >= solve_fork_nnz)
@@ -1677,7 +1670,7 @@ fn apply_desc_updates_to_stripe<const LDLT: bool>(
     ld_scaled: &mut Vec<f64>,
     gemm_par: Par,
     abort: &AtomicBool,
-    cancel: Option<&AtomicBool>,
+    cancel: Cancel<'_>,
 ) -> Result<(), &'static str> {
     let (s_begin, s_end_arr, val_ptr) =
         (s.supernode_begin(), s.supernode_end(), s.col_ptr_for_val());
@@ -1695,10 +1688,7 @@ fn apply_desc_updates_to_stripe<const LDLT: bool>(
         },
     ) in descs.iter().enumerate()
     {
-        if (desc_idx & 63) == 0
-            && (abort.load(AtomicOrdering::Relaxed)
-                || cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed)))
-        {
+        if (desc_idx & 63) == 0 && (abort.load(AtomicOrdering::Relaxed) || cancel.is_cancelled()) {
             return Err("aborted");
         }
         // `descs` is sorted by `first_col`; once `first_col >= c1` no remaining
@@ -2134,14 +2124,13 @@ struct EtreeFactorCtx<'a> {
     singular_thresh: f64,
     reg_pivots: &'a AtomicUsize,
     abort: &'a AtomicBool,
-    cancel: Option<&'a AtomicBool>,
+    cancel: Cancel<'a>,
 }
 
 impl<'a> EtreeFactorCtx<'a> {
     #[inline]
     fn is_aborted(&self) -> bool {
-        self.abort.load(AtomicOrdering::Relaxed)
-            || self.cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed))
+        self.abort.load(AtomicOrdering::Relaxed) || self.cancel.is_cancelled()
     }
 
     fn factor_node<const LDLT: bool>(
@@ -2632,7 +2621,7 @@ fn factor_supernodal_etree(
     primal: usize,
     ldlt: bool,
     threads: usize,
-    cancel: Option<&AtomicBool>,
+    cancel: Cancel<'_>,
 ) -> Result<usize, &'static str> {
     let (hard_thresh, singular_thresh) = if ldlt {
         dynamic_reg_thresholds(sym_lower_scale_norm(input, bk_pivot_2x2))
@@ -3025,7 +3014,7 @@ impl NumericFactor {
         input: SparseColMatRef<'_, usize, f64>,
         perm: &[usize],
         primal: usize,
-        cancel: Option<&AtomicBool>,
+        cancel: Cancel<'_>,
     ) -> Result<usize, &'static str> {
         use SymbolicCholeskyRaw::*;
         let stack = MemStack::new(&mut self.scratch);
@@ -3878,16 +3867,12 @@ const ND_COARSE_TARGET: usize = 128;
 impl NdGraph {
     /// Coarsen via deterministic Heavy-Edge Matching (HEM) in ascending degree order.
     /// Returns `None` when coarsening achieves less than 10% vertex reduction.
-    fn coarsen_hem(
-        &self,
-        ctl: &Control<'_>,
-        local_cancel: Option<&AtomicBool>,
-    ) -> Result<Option<(Self, Vec<u32>)>, KktError> {
+    fn coarsen_hem(&self, ctl: &Control<'_>) -> Result<Option<(Self, Vec<u32>)>, KktError> {
         let n = self.nv;
         if n <= ND_COARSE_TARGET {
             return Ok(None);
         }
-        check_stop_with(ctl, local_cancel)?;
+        check_stop(ctl)?;
         let total_w: u64 = self.vwgt.iter().map(|&w| w as u64).sum();
         let max_vwgt = ((total_w / 32).max(2)).min(u32::MAX as u64) as u32;
 
@@ -3922,7 +3907,7 @@ impl NdGraph {
 
         for (step, &u) in order.iter().enumerate() {
             if (step & 4095) == 0 {
-                check_stop_with(ctl, local_cancel)?;
+                check_stop(ctl)?;
             }
             let ui = u as usize;
             if cmap[ui] != u32::MAX {
@@ -3979,7 +3964,7 @@ impl NdGraph {
 
         for (cu, &(u, v)) in match_pair.iter().enumerate() {
             if (cu & 4095) == 0 {
-                check_stop_with(ctl, local_cancel)?;
+                check_stop(ctl)?;
             }
             let cu_u32 = cu as u32;
             mark[cu] = cu_u32;
@@ -4673,21 +4658,17 @@ impl NdGraph {
     }
 
     /// Compute a multilevel vertex separator (`part[u] in {0, 1, 2}`).
-    fn ml_vertex_separator(
-        &self,
-        ctl: &Control<'_>,
-        local_cancel: Option<&AtomicBool>,
-    ) -> Result<Vec<u8>, KktError> {
+    fn ml_vertex_separator(&self, ctl: &Control<'_>) -> Result<Vec<u8>, KktError> {
         let mut levels: Vec<(Self, Vec<u32>)> = Vec::new();
         let mut cur_opt: Option<Self> = None;
 
         for _ in 0..20 {
-            check_stop_with(ctl, local_cancel)?;
+            check_stop(ctl)?;
             let g_ref = cur_opt.as_ref().unwrap_or(self);
             if g_ref.nv <= ND_COARSE_TARGET {
                 break;
             }
-            match g_ref.coarsen_hem(ctl, local_cancel)? {
+            match g_ref.coarsen_hem(ctl)? {
                 Some((coarse, cmap)) => {
                     if let Some(prev) = cur_opt.replace(coarse) {
                         levels.push((prev, cmap));
@@ -4719,7 +4700,7 @@ impl NdGraph {
         // extract an exact minimum-cardinality vertex separator via Hopcroft-Karp
         // + Konig's theorem and polish with 2-sided vertex-separator FM.
         while let Some((fine, cmap)) = levels.pop() {
-            check_stop_with(ctl, local_cancel)?;
+            check_stop(ctl)?;
             let fine_ref = if fine.nv == 0 { self } else { &fine };
             let mut next_part = vec![0u8; fine_ref.nv];
             for (u, &cu) in cmap.iter().enumerate() {
@@ -4770,12 +4751,8 @@ impl NdGraph {
     }
 
     /// Order a subgraph via interruptible AMD on its lower-triangular pattern.
-    fn order_amd(
-        &self,
-        ctl: &Control<'_>,
-        local_cancel: Option<&AtomicBool>,
-    ) -> Result<Vec<usize>, KktError> {
-        check_stop_with(ctl, local_cancel)?;
+    fn order_amd(&self, ctl: &Control<'_>) -> Result<Vec<usize>, KktError> {
+        check_stop(ctl)?;
         let n = self.nv;
         if n <= 2 {
             return Ok((0..n).collect());
@@ -4813,14 +4790,13 @@ impl NdGraph {
         depth: usize,
         threads: usize,
         ctl: &Control<'_>,
-        local_cancel: Option<&AtomicBool>,
     ) -> Result<Vec<usize>, KktError> {
-        check_stop_with(ctl, local_cancel)?;
+        check_stop(ctl)?;
         let n = self.nv;
         if n <= ND_LEAF_SIZE || depth >= 20 {
-            return self.order_amd(ctl, local_cancel);
+            return self.order_amd(ctl);
         }
-        let part = self.ml_vertex_separator(ctl, local_cancel)?;
+        let part = self.ml_vertex_separator(ctl)?;
         let (mut side_a, mut side_b, mut sep) = (Vec::new(), Vec::new(), Vec::new());
         for (u, &p) in part.iter().enumerate() {
             match p {
@@ -4830,7 +4806,7 @@ impl NdGraph {
             }
         }
         if side_a.is_empty() || side_b.is_empty() || sep.len() * 5 >= n * 2 {
-            return self.order_amd(ctl, local_cancel);
+            return self.order_amd(ctl);
         }
 
         let mut local_id = vec![u32::MAX; n];
@@ -4847,14 +4823,14 @@ impl NdGraph {
             let ta = (threads / 2).max(1);
             let tb = (threads - ta).max(1);
             let (ra, rb) = rayon::join(
-                || ga.nd_order_recursive(depth + 1, ta, ctl, local_cancel),
-                || gb.nd_order_recursive(depth + 1, tb, ctl, local_cancel),
+                || ga.nd_order_recursive(depth + 1, ta, ctl),
+                || gb.nd_order_recursive(depth + 1, tb, ctl),
             );
             (ra?, rb?)
         } else {
             (
-                ga.nd_order_recursive(depth + 1, 1, ctl, local_cancel)?,
-                gb.nd_order_recursive(depth + 1, 1, ctl, local_cancel)?,
+                ga.nd_order_recursive(depth + 1, 1, ctl)?,
+                gb.nd_order_recursive(depth + 1, 1, ctl)?,
             )
         };
 
@@ -4866,7 +4842,7 @@ impl NdGraph {
             out.push(side_b[loc] as usize);
         }
         if let Some(gs) = gs {
-            for loc in gs.order_amd(ctl, local_cancel)? {
+            for loc in gs.order_amd(ctl)? {
                 out.push(sep[loc] as usize);
             }
         } else {
@@ -4880,32 +4856,22 @@ impl NdGraph {
 
 /// Deterministic, cooperatively interruptible Multilevel Nested Dissection
 /// ordering for a sorted lower-triangular CSC `Pattern` with explicit diagonals.
-#[cfg(test)]
 fn mlnd_order_interruptible(
     pattern: &Pattern,
     ordering: amd::Control,
     ctl: &Control<'_>,
 ) -> Result<(Vec<usize>, Vec<usize>), KktError> {
-    mlnd_order_interruptible_with_cancel(pattern, ordering, ctl, None)
-}
-
-fn mlnd_order_interruptible_with_cancel(
-    pattern: &Pattern,
-    ordering: amd::Control,
-    ctl: &Control<'_>,
-    local_cancel: Option<&AtomicBool>,
-) -> Result<(Vec<usize>, Vec<usize>), KktError> {
     let n = pattern.dim;
     if n == 0 {
         return Ok((Vec::new(), Vec::new()));
     }
-    check_stop_with(ctl, local_cancel)?;
+    check_stop(ctl)?;
 
     // Compute symmetric off-diagonal degree for every vertex.
     let mut deg = vec![0usize; n];
     for j in 0..n {
         if (j & 4095) == 0 {
-            check_stop_with(ctl, local_cancel)?;
+            check_stop(ctl)?;
         }
         let s = pattern.ptr[j] + 1;
         let e = pattern.ptr[j + 1];
@@ -4958,7 +4924,7 @@ fn mlnd_order_interruptible_with_cancel(
     let mut adjncy = vec![0u32; xadj[na]];
     for j in 0..n {
         if (j & 4095) == 0 {
-            check_stop_with(ctl, local_cancel)?;
+            check_stop(ctl)?;
         }
         let aj = orig_to_active[j];
         if aj == u32::MAX {
@@ -5013,13 +4979,13 @@ fn mlnd_order_interruptible_with_cancel(
         if comp.len() == 1 {
             perm.push(active_orig[comp[0] as usize]);
         } else if comp.len() == na {
-            let ord = graph.nd_order_recursive(0, ctl.threads.max(1), ctl, local_cancel)?;
+            let ord = graph.nd_order_recursive(0, ctl.threads.max(1), ctl)?;
             for loc in ord {
                 perm.push(active_orig[loc]);
             }
         } else {
             let sub = graph.induced_subgraph(&comp, &mut local_id);
-            let ord = sub.nd_order_recursive(0, ctl.threads.max(1), ctl, local_cancel)?;
+            let ord = sub.nd_order_recursive(0, ctl.threads.max(1), ctl)?;
             for loc in ord {
                 perm.push(active_orig[comp[loc] as usize]);
             }
@@ -5550,12 +5516,7 @@ impl SparsePlan {
             let mlnd_cancel = AtomicBool::new(false);
             let mlnd_ctl = Control {
                 threads: ctl.threads.saturating_sub(1).max(1),
-                cancel: if ctl.cancel.is_none() {
-                    Some(&mlnd_cancel)
-                } else {
-                    ctl.cancel
-                },
-                ..*ctl
+                ..ctl.with_cancel(&mlnd_cancel)
             };
             let (amd_res, mlnd_res) = rayon::join(
                 || {
@@ -5571,14 +5532,7 @@ impl SparsePlan {
                     }
                     res
                 },
-                || {
-                    mlnd_order_interruptible_with_cancel(
-                        pattern,
-                        ordering,
-                        &mlnd_ctl,
-                        Some(&mlnd_cancel),
-                    )
-                },
+                || mlnd_order_interruptible(pattern, ordering, &mlnd_ctl),
             );
             let (permutation, upper, dest, etree, counts, fill, factor_flops, t_amd, t_cnt) =
                 amd_res?;
@@ -5604,7 +5558,7 @@ impl SparsePlan {
                 && factor_flops >= 80.0 * fill as f64
                 && !ctl.is_stopped()
             {
-                mlnd_order_interruptible_with_cancel(pattern, ordering, ctl, None).ok()
+                mlnd_order_interruptible(pattern, ordering, ctl).ok()
             } else {
                 None
             };
@@ -5895,13 +5849,13 @@ impl SparsePlan {
 impl SparseFactor {
     #[cfg(test)]
     fn factorize(&mut self, primal: usize) -> Result<usize, &'static str> {
-        self.factorize_with_cancel(primal, None)
+        self.factorize_with_cancel(primal, Cancel::NONE)
     }
 
     fn factorize_with_cancel(
         &mut self,
         primal: usize,
-        cancel: Option<&AtomicBool>,
+        cancel: Cancel<'_>,
     ) -> Result<usize, &'static str> {
         self.numeric.factorize(
             SparseColMatRef::new(self.input.as_ref(), &self.values),
@@ -9327,7 +9281,7 @@ mod tests {
         let f = p.form();
         let flag = AtomicBool::new(true);
         let stopped = Control {
-            cancel: Some(&flag),
+            cancel: Cancel::new(&flag),
             ..Control::default()
         };
         let expired = Control {
@@ -11432,7 +11386,7 @@ mod tests {
         // Cancellation exits immediately.
         let flag = AtomicBool::new(true);
         let cancelled = Control {
-            cancel: Some(&flag),
+            cancel: Cancel::new(&flag),
             ..ctl
         };
         let t_c = Instant::now();
@@ -11538,7 +11492,7 @@ mod tests {
             cancel_bg.store(true, AtomicOrdering::Relaxed);
         });
         let cancel_ctl = Control {
-            cancel: Some(&cancel),
+            cancel: Cancel::new(&cancel),
             ..Control::default()
         };
         let mut big_scratch = MemBuffer::new(amd_interruptible_scratch(big_n, big_pat.row.len()));
