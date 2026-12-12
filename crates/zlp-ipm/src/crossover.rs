@@ -2349,8 +2349,12 @@ impl Crossover {
                     t_btran += t.elapsed().as_secs_f64();
                 }
                 let t1 = prof.then(Instant::now);
-                self.matrix
-                    .collect_nonbasic_row(&self.direction, &self.inverse, &mut self.row, false);
+                self.matrix.collect_nonbasic_row(
+                    &self.direction,
+                    &self.inverse,
+                    &mut self.row,
+                    false,
+                );
                 if let Some(t) = t1 {
                     t_collect += t.elapsed().as_secs_f64();
                     sum_row_cnt += self.row.count;
@@ -3995,13 +3999,7 @@ impl Crossover {
                 let prev_infeas = v.primal_count.saturating_add(v.dual_count);
                 let prev_max = v.primal_max.max(v.dual_max);
                 let q = self.profile_phase("quick_cleanup", |s| {
-                    s.quick_cleanup_with_limits(
-                        tol,
-                        LARGE_QUICK_CLEANUP_LIMIT,
-                        false,
-                        true,
-                        ctl,
-                    )
+                    s.quick_cleanup_with_limits(tol, LARGE_QUICK_CLEANUP_LIMIT, false, true, ctl)
                 })?;
                 if matches!(q, QuickCleanup::Handoff(steps) if steps > 0) {
                     self.refresh_vertex();
@@ -6104,7 +6102,9 @@ mod tests {
                 } else {
                     state
                         .primal_cleanup_step(
-                            state.cleanup_entering(tolerances().dual_tol, false).unwrap(),
+                            state
+                                .cleanup_entering(tolerances().dual_tol, false)
+                                .unwrap(),
                             &tolerances(),
                             CLEANUP_PIVOT_TOL,
                             false,
@@ -7959,7 +7959,11 @@ mod tests {
         let mut state = Crossover::new(&lp, &initial, &ctl).unwrap();
         state.crash(&ctl).unwrap();
         let priced_basics = state.base.iter().filter(|&&j| state.z[j] != 0.0).count();
-        let interior_nonbasics = state.nonbase.iter().filter(|&&j| !state.at_bound(j)).count();
+        let interior_nonbasics = state
+            .nonbase
+            .iter()
+            .filter(|&&j| !state.at_bound(j))
+            .count();
         assert_eq!(priced_basics, 0);
         assert_eq!(interior_nonbasics, 0);
     }
