@@ -4,3 +4,6 @@
 .DS_Store
 .tmp/
 *.log
+/.idea/
+__pycache__
+/.worktrees/

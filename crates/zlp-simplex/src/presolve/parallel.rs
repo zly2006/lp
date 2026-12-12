@@ -26,10 +26,9 @@ impl ParallelAxis {
     }
 }
 
-
 impl Presolver {
-    // Use a signed largest coefficient, breaking ties by coordinate so that
-    // swap-removal order and negative scales do not affect the fingerprint.
+    /// Use a signed largest coefficient, breaking ties by coordinate so that
+    /// swap-removal order and negative scales do not affect the fingerprint.
     fn parallel_support(&self, axis: ParallelAxis, i: usize) -> Option<(u64, f64)> {
         let support = axis.support(self, i);
         let mut pivot = self.entries[support[0] as usize];
@@ -73,9 +72,9 @@ impl Presolver {
         hash
     }
 
-    // Scatter the representative and consume each coordinate once. This also
-    // rejects duplicate-index input and hash collisions. Scratch is zero on
-    // entry and exit, even after a mismatch.
+    /// Scatter the representative and consume each coordinate once. This also
+    /// rejects duplicate-index input and hash collisions. Scratch is zero on
+    /// entry and exit, even after a mismatch.
     fn parallel_matches(
         &self,
         axis: ParallelAxis,
@@ -239,9 +238,9 @@ impl Presolver {
         (LoopOutcome::Continue, None)
     }
 
-    // For same-support rows S and T, enclose T*x by scale*S*x plus
-    // extrema of (T-scale*S)*x on the column box. An eliminated row has
-    // multiplier zero, including when both original sides are tight.
+    /// For same-support rows S and T, enclose T*x by scale*S*x plus
+    /// extrema of (T-scale*S)*x on the column box. An eliminated row has
+    /// multiplier zero, including when both original sides are tight.
     fn row_dominates(&self, source: usize, target: usize, scale: f64, scratch: &mut [f64]) -> bool {
         let rep = &self.row_entries[source];
         let row = &self.row_entries[target];

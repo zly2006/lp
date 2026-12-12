@@ -1,3 +1,5 @@
+// Copyright (c) Liyan Zhao (zly2006), 2026, All rights reserved.
+
 //! Sparse, symbolically reusable Newton factorizations of the signed IPM system.
 //!
 //! The factors may use stronger regularization after a failed factorization, but
@@ -6,12 +8,55 @@
 
 use super::api::*;
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
+use faer::linalg::cholesky::ldlt::factor as dense_ldlt;
 use faer::linalg::cholesky::llt::factor as dense_llt;
+use faer::linalg::matmul::matmul as dense_matmul;
+use faer::linalg::triangular_solve;
 use faer::sparse::linalg::cholesky::{SymbolicCholeskyRaw, simplicial, supernodal};
 use faer::sparse::linalg::{amd, qr};
 use faer::sparse::{SparseColMatRef, SymbolicSparseColMat, SymbolicSparseColMatRef};
-use faer::{Conj, Mat, Par};
+use faer::{Accum, Conj, Mat, MatMut, MatRef, Par};
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+fn ipm_profile_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("ZLP_IPM_PROFILE").is_some())
+}
+
+#[derive(Default)]
+struct KktProf {
+    kind: &'static str,
+    n_refactor: usize,
+    n_factor_retries: usize,
+    n_direct: usize,
+    t_assemble: f64,
+    t_factor: f64,
+    t_border: f64,
+    t_direct: f64,
+    t_direct_tri: f64,
+}
+
+impl Drop for KktProf {
+    fn drop(&mut self) {
+        if ipm_profile_enabled() && (self.n_refactor > 0 || self.n_direct > 0) {
+            eprintln!(
+                "  [KKT prof {}] refactors={} (retries={}) direct={} | asm={:.3}s fac={:.3}s brd={:.3}s dir={:.3}s (tri={:.3}s)",
+                self.kind,
+                self.n_refactor,
+                self.n_factor_retries,
+                self.n_direct,
+                self.t_assemble,
+                self.t_factor,
+                self.t_border,
+                self.t_direct,
+                self.t_direct_tri,
+            );
+        }
+    }
+}
 
 #[inline]
 fn faer_par(threads: usize) -> Par {
@@ -46,12 +91,32 @@ fn budget(bytes: usize, ctl: &Control<'_>) -> Result<(), KktError> {
     }
 }
 
-// Saturation makes arithmetic overflow a budget rejection, never an allocation.
+/// Saturation makes arithmetic overflow a budget rejection, never an allocation.
 fn bytes(count: usize, width: usize) -> usize {
     count.saturating_mul(width)
 }
+
+/// Saturating byte addition for memory-budget accounting.
 fn sum(a: usize, b: usize) -> usize {
     a.saturating_add(b)
+}
+
+fn prefix_sum(counts: &[usize]) -> Vec<usize> {
+    let mut ptr = vec![0usize; counts.len() + 1];
+    for (i, &c) in counts.iter().enumerate() {
+        ptr[i + 1] = ptr[i] + c;
+    }
+    ptr
+}
+
+#[inline]
+fn bad_inertia(d: f64, orig_idx: usize, primal: usize) -> bool {
+    !d.is_finite()
+        || if orig_idx < primal {
+            d >= 0.0
+        } else {
+            d <= 0.0
+        }
 }
 
 fn validate(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<(), KktError> {
@@ -118,8 +183,8 @@ impl Pattern {
     }
 }
 
-// AMD changes both the column and the triangle of an entry. Build the inverse
-// scatter once so numeric assembly writes directly into the factor's input.
+/// AMD changes both the column and the triangle of an entry. Build the inverse
+/// scatter once so numeric assembly writes directly into the factor's input.
 fn permuted_upper(lower: &Pattern, inverse: &[usize]) -> (Pattern, Vec<usize>) {
     let n = lower.dim;
     let mut ptr = vec![0; n + 1];
@@ -141,12 +206,11 @@ fn permuted_upper(lower: &Pattern, inverse: &[usize]) -> (Pattern, Vec<usize>) {
             *next += 1;
         }
     }
-    let mut dest = vec![0; entries.len()];
-    let mut row = Vec::with_capacity(entries.len());
+    let (mut dest, mut row) = (vec![0; entries.len()], Vec::with_capacity(entries.len()));
     for col in ptr.windows(2) {
-        let entries = &mut entries[col[0]..col[1]];
-        entries.sort_unstable_by_key(|e| e.0);
-        for &(r, p) in entries.iter() {
+        let slice = &mut entries[col[0]..col[1]];
+        slice.sort_unstable_by_key(|e| e.0);
+        for &(r, p) in slice.iter() {
             dest[p] = row.len();
             row.push(r);
         }
@@ -154,8 +218,8 @@ fn permuted_upper(lower: &Pattern, inverse: &[usize]) -> (Pattern, Vec<usize>) {
     (Pattern { dim: n, ptr, row }, dest)
 }
 
-// Numeric kernels read the lower triangle. Transpose in linear
-// time and compose the scatter so refactors never transpose or permute.
+/// Numeric kernels read the lower triangle. Transpose in linear
+/// time and compose the scatter so refactors never transpose or permute.
 fn transpose_upper(upper: Pattern, dest: &mut [usize]) -> Pattern {
     let n = upper.dim;
     let mut ptr = vec![0; n + 1];
@@ -166,8 +230,7 @@ fn transpose_upper(upper: Pattern, dest: &mut [usize]) -> Pattern {
         ptr[i + 1] += ptr[i];
     }
     let mut cursor = ptr[..n].to_vec();
-    let mut remap = vec![0; upper.row.len()];
-    let mut row = vec![0; upper.row.len()];
+    let (mut remap, mut row) = (vec![0; upper.row.len()], vec![0; upper.row.len()]);
     for j in 0..n {
         for p in upper.ptr[j]..upper.ptr[j + 1] {
             let next = &mut cursor[upper.row[p]];
@@ -182,9 +245,9 @@ fn transpose_upper(upper: Pattern, dest: &mut [usize]) -> Pattern {
     Pattern { dim: n, ptr, row }
 }
 
-// Left-looking Cholesky. Bucket each previous column by its next nonzero row.
-// Thus refactorization follows L's existing pattern without an etree search.
-// Each active column streams a suffix of L into the current scatter vector.
+/// Left-looking Cholesky. Bucket each previous column by its next nonzero row.
+/// Thus refactorization follows L's existing pattern without an etree search.
+/// Each active column streams a suffix of L into the current scatter vector.
 fn factor_simplicial(
     s: &simplicial::SymbolicSimplicialCholesky<usize>,
     input: SparseColMatRef<'_, usize, f64>,
@@ -200,8 +263,7 @@ fn factor_simplicial(
     let (mut link, stack) = stack.make_with(n, |_| n);
     let (mut cursor, stack) = stack.make_with(n, |_| 0usize);
     let (mut scatter, _) = stack.make_with(n, |_| 0.0);
-    let ptr = s.col_ptr();
-    let rows = s.row_idx();
+    let (ptr, rows) = (s.col_ptr(), s.row_idx());
     for k in 0..n {
         for (&i, &v) in input
             .symbolic()
@@ -214,36 +276,31 @@ fn factor_simplicial(
         let mut pivot = std::mem::take(&mut scatter[k]);
         let mut j = head[k];
         while j < n {
-            let next = link[j];
-            let entry = cursor[j];
-            let end = ptr[j + 1];
+            let (next, entry, end) = (link[j], cursor[j], ptr[j + 1]);
             let lkj = values[entry];
             let weight = if ldlt { lkj * values[ptr[j]] } else { lkj };
             pivot -= lkj * weight;
             if entry + 1 < end {
                 let tail = entry + 1..end;
                 for (&i, &v) in rows[tail.clone()].iter().zip(&values[tail]) {
-                    // Symbolic Cholesky supplies row indices below s.nrows(),
+                    // SAFETY: Symbolic Cholesky supplies row indices below s.nrows(),
                     // which is the scatter length checked at entry.
                     unsafe { *scatter.get_unchecked_mut(i) -= v * weight };
                 }
-                let row = rows[entry + 1];
                 cursor[j] = entry + 1;
-                link[j] = std::mem::replace(&mut head[row], j);
+                link[j] = std::mem::replace(&mut head[rows[entry + 1]], j);
             }
             j = next;
         }
-        let start = ptr[k];
-        let end = ptr[k + 1];
-        if !pivot.is_finite() || pivot == 0.0 || (pivot < 0.0) != (perm[k] < primal) {
+        let (start, end) = (ptr[k], ptr[k + 1]);
+        if bad_inertia(pivot, perm[k], primal) {
             return Err("simplicial Cholesky pivot failure");
         }
         let diag = if ldlt { pivot } else { pivot.sqrt() };
         values[start] = diag;
         if start + 1 < end {
-            let row = rows[start + 1];
             cursor[k] = start + 1;
-            link[k] = std::mem::replace(&mut head[row], k);
+            link[k] = std::mem::replace(&mut head[rows[start + 1]], k);
             let inv = diag.recip();
             for (&i, v) in rows[start + 1..end].iter().zip(&mut values[start + 1..end]) {
                 *v = std::mem::take(&mut scatter[i]) * inv;
@@ -253,9 +310,9 @@ fn factor_simplicial(
     Ok(())
 }
 
-// Solve a diagonal tile and update its trailing panel. With one RHS these
-// are matrix-vector products: streaming four columns together reuses each
-// RHS entry, and avoids a general GEMM dispatch on every small supernode.
+/// Solve a diagonal tile and update its trailing panel. With one RHS these
+/// are matrix-vector products: streaming multiple columns together reuses each
+/// RHS entry, and avoids a general GEMM dispatch on every small supernode.
 #[inline]
 fn solve_panel<const WIDTH: usize, const TRANSPOSE: bool>(
     panel: &[f64],
@@ -264,23 +321,21 @@ fn solve_panel<const WIDTH: usize, const TRANSPOSE: bool>(
     x: &mut [f64],
     unit: bool,
 ) {
-    let columns: [&[f64]; WIDTH] = std::array::from_fn(|j| {
+    let cols: [&[f64]; WIDTH] = std::array::from_fn(|j| {
         let begin = (start + j) * stride + start;
         &panel[begin..begin + stride - start]
     });
     let (tile, tail) = x[start..].split_at_mut(WIDTH);
     if TRANSPOSE {
-        let (b_chunks, b_rem) = tail.as_chunks::<4>();
-        let n_chunks = b_chunks.len();
-        let n_rem = b_rem.len();
-        let col_chunks: [(&[[f64; 4]], &[f64]); WIDTH] =
-            columns.map(|col| col[WIDTH..][..tail.len()].as_chunks::<4>());
-        let mut sums = [[0.0_f64; 4]; WIDTH];
         // Stream `tail` once across all `WIDTH` columns with four independent
         // lanes per column to break FMA latency chains and expose SIMD loads.
+        let (b_chunks, b_rem) = tail.as_chunks::<4>();
+        let (nc, nr) = (b_chunks.len(), b_rem.len());
+        let col_chunks = cols.map(|col| col[WIDTH..][..tail.len()].as_chunks::<4>());
+        let mut sums = [[0.0_f64; 4]; WIDTH];
         for (idx, b) in b_chunks.iter().enumerate() {
             for j in 0..WIDTH {
-                let a = &col_chunks[j].0[..n_chunks][idx];
+                let a = &col_chunks[j].0[..nc][idx];
                 for lane in 0..4 {
                     sums[j][lane] = a[lane].mul_add(b[lane], sums[j][lane]);
                 }
@@ -288,7 +343,7 @@ fn solve_panel<const WIDTH: usize, const TRANSPOSE: bool>(
         }
         for j in 0..WIDTH {
             let mut v = tile[j] - ((sums[j][0] + sums[j][1]) + (sums[j][2] + sums[j][3]));
-            for (&a, &b) in col_chunks[j].1[..n_rem].iter().zip(b_rem) {
+            for (&a, &b) in col_chunks[j].1[..nr].iter().zip(b_rem) {
                 v -= a * b;
             }
             tile[j] = v;
@@ -296,30 +351,27 @@ fn solve_panel<const WIDTH: usize, const TRANSPOSE: bool>(
         for j in (0..WIDTH).rev() {
             let mut v = tile[j];
             for k in j + 1..WIDTH {
-                v -= columns[j][k] * tile[k];
+                v -= cols[j][k] * tile[k];
             }
-            tile[j] = if unit { v } else { v / columns[j][j] };
+            tile[j] = if unit { v } else { v / cols[j][j] };
         }
     } else {
         for j in 0..WIDTH {
             if !unit {
-                tile[j] /= columns[j][j];
+                tile[j] /= cols[j][j];
             }
             for k in j + 1..WIDTH {
-                tile[k] -= columns[j][k] * tile[j];
+                tile[k] -= cols[j][k] * tile[j];
             }
         }
         let weights: [f64; WIDTH] = std::array::from_fn(|j| tile[j]);
-        let tail_len = tail.len();
         let (tail_chunks, tail_rem) = tail.as_chunks_mut::<8>();
-        let n_chunks = tail_chunks.len();
-        let n_rem = tail_rem.len();
-        let col_chunks: [(&[[f64; 8]], &[f64]); WIDTH] =
-            columns.map(|col| col[WIDTH..][..tail_len].as_chunks::<8>());
+        let (nc, nr) = (tail_chunks.len(), tail_rem.len());
+        let col_chunks = cols.map(|col| col[WIDTH..][..nc * 8 + nr].as_chunks::<8>());
         for (idx, dst) in tail_chunks.iter_mut().enumerate() {
             let mut acc = *dst;
             for j in 0..WIDTH {
-                let c = &col_chunks[j].0[..n_chunks][idx];
+                let c = &col_chunks[j].0[..nc][idx];
                 let neg_w = -weights[j];
                 for lane in 0..8 {
                     acc[lane] = neg_w.mul_add(c[lane], acc[lane]);
@@ -330,10 +382,45 @@ fn solve_panel<const WIDTH: usize, const TRANSPOSE: bool>(
         for (i, dst) in tail_rem.iter_mut().enumerate() {
             let mut v = *dst;
             for j in 0..WIDTH {
-                v -= col_chunks[j].1[..n_rem][i] * weights[j];
+                v -= col_chunks[j].1[..nr][i] * weights[j];
             }
             *dst = v;
         }
+    }
+}
+
+#[inline]
+fn solve_supernode_local<const TRANSPOSE: bool>(
+    panel: &[f64],
+    width: usize,
+    stride: usize,
+    ldlt: bool,
+    local: &mut [f64],
+) {
+    if TRANSPOSE && ldlt {
+        for (j, v) in local[..width].iter_mut().enumerate() {
+            *v /= panel[j * stride + j];
+        }
+    }
+    let mut done = 0;
+    macro_rules! tile {
+        ($w:literal) => {{
+            let start = if TRANSPOSE { width - done - $w } else { done };
+            solve_panel::<$w, TRANSPOSE>(panel, stride, start, local, ldlt);
+            done += $w;
+        }};
+    }
+    while width - done >= 8 {
+        tile!(8);
+    }
+    if width - done >= 4 {
+        tile!(4);
+    }
+    if width - done >= 2 {
+        tile!(2);
+    }
+    if done < width {
+        solve_panel::<1, TRANSPOSE>(panel, stride, if TRANSPOSE { 0 } else { done }, local, ldlt);
     }
 }
 
@@ -344,18 +431,12 @@ fn supernodal_sweep<const TRANSPOSE: bool>(
     ldlt: bool,
     stack: &mut MemStack,
 ) {
-    for index in 0..s.n_supernodes() {
-        let b = if TRANSPOSE {
-            s.n_supernodes() - 1 - index
-        } else {
-            index
-        };
+    let n_sn = s.n_supernodes();
+    for index in 0..n_sn {
+        let b = if TRANSPOSE { n_sn - 1 - index } else { index };
         let node = s.supernode(b);
-        let first = node.start();
-        let end = s.supernode_end()[b];
-        let width = end - first;
-        let rows = node.pattern();
-        let stride = width + rows.len();
+        let (first, end, rows) = (node.start(), s.supernode_end()[b], node.pattern());
+        let (width, stride) = (end - first, end - first + rows.len());
         let panel = &values[s.col_ptr_for_val()[b]..s.col_ptr_for_val()[b + 1]];
         let (mut local, _) = stack.make_with(stride, |i| {
             if i < width {
@@ -366,41 +447,7 @@ fn supernodal_sweep<const TRANSPOSE: bool>(
                 0.0
             }
         });
-        if TRANSPOSE && ldlt {
-            for (j, v) in local[..width].iter_mut().enumerate() {
-                *v /= panel[j * stride + j];
-            }
-        }
-        let mut done = 0;
-        macro_rules! tile {
-            ($width:literal) => {{
-                let start = if TRANSPOSE {
-                    width - done - $width
-                } else {
-                    done
-                };
-                solve_panel::<$width, TRANSPOSE>(panel, stride, start, &mut local, ldlt);
-                done += $width;
-            }};
-        }
-        while width - done >= 8 {
-            tile!(8);
-        }
-        if width - done >= 4 {
-            tile!(4);
-        }
-        if width - done >= 2 {
-            tile!(2);
-        }
-        if done < width {
-            solve_panel::<1, TRANSPOSE>(
-                panel,
-                stride,
-                if TRANSPOSE { 0 } else { done },
-                &mut local,
-                ldlt,
-            );
-        }
+        solve_supernode_local::<TRANSPOSE>(panel, width, stride, ldlt, &mut local);
         x[first..end].copy_from_slice(&local[..width]);
         if !TRANSPOSE {
             for (&v, &i) in local[width..].iter().zip(rows) {
@@ -410,8 +457,906 @@ fn supernodal_sweep<const TRANSPOSE: bool>(
     }
 }
 
+#[derive(Clone, Copy)]
+struct DescUpdate {
+    d: u32,
+    pat_start: u32,
+    mid_len: u32,
+}
+
+#[derive(Clone, Copy)]
+struct SendMutFactor {
+    ptr: *mut f64,
+    len: usize,
+}
+// SAFETY: Every supernode `b` mutably accesses only its own disjoint slice
+// `val_ptr[b]..val_ptr[b+1]` (or RHS slice `first..end`) and immutably reads
+// completed descendant/ancestor slices synchronized by Rayon fork/join barriers
+// along the elimination tree.
+unsafe impl Send for SendMutFactor {}
+unsafe impl Sync for SendMutFactor {}
+
+impl SendMutFactor {
+    #[inline]
+    unsafe fn slice_mut(&self, start: usize, end: usize) -> &mut [f64] {
+        debug_assert!(start <= end && end <= self.len);
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(start), end - start) }
+    }
+    #[inline]
+    unsafe fn slice_ref(&self, start: usize, end: usize) -> &[f64] {
+        debug_assert!(start <= end && end <= self.len);
+        unsafe { std::slice::from_raw_parts(self.ptr.add(start), end - start) }
+    }
+}
+
+struct EtreeScratch {
+    g2l: Vec<u32>,
+    row_map: Vec<usize>,
+    tmp_mat: Vec<f64>,
+    ld_scaled: Vec<f64>,
+    chol_buf: MemBuffer,
+    solve_local: Vec<f64>,
+    solve_acc: Vec<f64>,
+    solve_touched: Vec<usize>,
+    solve_marked: Vec<u8>,
+}
+
+impl EtreeScratch {
+    fn new(n: usize, chol_req: StackReq) -> Self {
+        Self {
+            g2l: vec![u32::MAX; n],
+            row_map: Vec::new(),
+            tmp_mat: Vec::new(),
+            ld_scaled: Vec::new(),
+            chol_buf: MemBuffer::new(chol_req),
+            solve_local: Vec::new(),
+            solve_acc: Vec::new(),
+            solve_touched: Vec::new(),
+            solve_marked: Vec::new(),
+        }
+    }
+
+    fn ensure_solve_bufs(&mut self, n: usize, front: usize) {
+        if self.solve_local.len() < front {
+            self.solve_local.resize(front, 0.0);
+        }
+        if self.solve_acc.len() < n {
+            self.solve_acc.resize(n, 0.0);
+            self.solve_marked.resize(n, 0);
+        }
+    }
+}
+
+fn for_each_pat_run(pat: &[usize], col_to_sn: &[u32], mut visit: impl FnMut(usize, usize, usize)) {
+    let mut idx = 0;
+    while idx < pat.len() {
+        let b = col_to_sn[pat[idx]] as usize;
+        let mut end = idx + 1;
+        while end < pat.len() && col_to_sn[pat[end]] as usize == b {
+            end += 1;
+        }
+        visit(b, idx, end);
+        idx = end;
+    }
+}
+
+struct SupernodalEtree {
+    children_ptr: Vec<usize>,
+    children_idx: Vec<u32>,
+    roots: Vec<u32>,
+    desc_ptr: Vec<usize>,
+    desc_entries: Vec<DescUpdate>,
+    subtree_flops: Vec<f64>,
+    subtree_nnz: Vec<usize>,
+    node_update_flops: Vec<f64>,
+    max_front: usize,
+    has_parallel_solve: bool,
+    chol_req: StackReq,
+    scratch_pool: Mutex<Vec<EtreeScratch>>,
+}
+
+impl SupernodalEtree {
+    fn build(
+        s: &supernodal::SymbolicSupernodalCholesky<usize>,
+        ldlt: bool,
+        threads: usize,
+    ) -> Self {
+        let (n_sn, n) = (s.n_supernodes(), s.nrows());
+        let (s_begin, s_end) = (s.supernode_begin(), s.supernode_end());
+        let mut col_to_sn = vec![0u32; n];
+        for b in 0..n_sn {
+            col_to_sn[s_begin[b]..s_end[b]].fill(b as u32);
+        }
+        let (mut parent, mut child_counts, mut roots, mut max_ncols) =
+            (vec![u32::MAX; n_sn], vec![0usize; n_sn], Vec::new(), 0usize);
+        for b in 0..n_sn {
+            max_ncols = max_ncols.max(s_end[b] - s_begin[b]);
+            if let Some(&r0) = s.supernode(b).pattern().first() {
+                let p = col_to_sn[r0] as usize;
+                parent[b] = p as u32;
+                child_counts[p] += 1;
+            } else {
+                roots.push(b as u32);
+            }
+        }
+        let children_ptr = prefix_sum(&child_counts);
+        let (mut child_cur, mut children_idx) = (
+            children_ptr[..n_sn].to_vec(),
+            vec![0u32; children_ptr[n_sn]],
+        );
+        for (b, &p) in parent.iter().enumerate() {
+            if p != u32::MAX {
+                let slot = &mut child_cur[p as usize];
+                children_idx[*slot] = b as u32;
+                *slot += 1;
+            }
+        }
+        let mut desc_counts = vec![0usize; n_sn];
+        for d in 0..n_sn {
+            for_each_pat_run(s.supernode(d).pattern(), &col_to_sn, |b, _, _| {
+                desc_counts[b] += 1
+            });
+        }
+        let desc_ptr = prefix_sum(&desc_counts);
+        let mut desc_cur = desc_ptr[..n_sn].to_vec();
+        let mut desc_entries = vec![
+            DescUpdate {
+                d: 0,
+                pat_start: 0,
+                mid_len: 0
+            };
+            desc_ptr[n_sn]
+        ];
+        let mut node_update_flops = vec![0.0_f64; n_sn];
+        for d in 0..n_sn {
+            let (d_ncols, pat) = (s_end[d] - s_begin[d], s.supernode(d).pattern());
+            for_each_pat_run(pat, &col_to_sn, |b, idx, end| {
+                let slot = &mut desc_cur[b];
+                desc_entries[*slot] = DescUpdate {
+                    d: d as u32,
+                    pat_start: idx as u32,
+                    mid_len: (end - idx) as u32,
+                };
+                *slot += 1;
+                node_update_flops[b] += ((pat.len() - idx) * (end - idx) * d_ncols) as f64;
+            });
+        }
+        let (mut subtree_flops, mut subtree_nnz, mut max_front) =
+            (vec![0.0_f64; n_sn], vec![0usize; n_sn], 0);
+        for b in 0..n_sn {
+            let (width, pat_len) = (s_end[b] - s_begin[b], s.supernode(b).pattern().len());
+            max_front = max_front.max(width + pat_len);
+            let (w, p) = (width as f64, pat_len as f64);
+            let mut fl = w * w * w / 3.0 + w * w * p + node_update_flops[b];
+            let mut nz = width * (width + pat_len);
+            for &c in &children_idx[children_ptr[b]..children_ptr[b + 1]] {
+                fl += subtree_flops[c as usize];
+                nz += subtree_nnz[c as usize];
+            }
+            (subtree_flops[b], subtree_nnz[b]) = (fl, nz);
+        }
+        const PAR_SOLVE_BRANCH_NNZ: usize = 250_000;
+        let has_parallel_solve = roots
+            .iter()
+            .filter(|&&r| subtree_nnz[r as usize] >= PAR_SOLVE_BRANCH_NNZ)
+            .count()
+            >= 2
+            || (0..n_sn).any(|b| {
+                children_idx[children_ptr[b]..children_ptr[b + 1]]
+                    .iter()
+                    .filter(|&&c| subtree_nnz[c as usize] >= PAR_SOLVE_BRANCH_NNZ)
+                    .count()
+                    >= 2
+            });
+        let panel_par = faer_par(threads.max(1));
+        let chol_req = if ldlt {
+            dense_ldlt::cholesky_in_place_scratch::<f64>(max_ncols, panel_par, Default::default())
+        } else {
+            dense_llt::cholesky_in_place_scratch::<f64>(max_ncols, panel_par, Default::default())
+        };
+        Self {
+            children_ptr,
+            children_idx,
+            roots,
+            desc_ptr,
+            desc_entries,
+            subtree_flops,
+            subtree_nnz,
+            node_update_flops,
+            max_front,
+            has_parallel_solve,
+            chol_req,
+            scratch_pool: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_scratch(&self, n: usize) -> EtreeScratch {
+        if let Ok(mut pool) = self.scratch_pool.lock()
+            && let Some(buf) = pool.pop()
+        {
+            return buf;
+        }
+        EtreeScratch::new(n, self.chol_req)
+    }
+
+    fn put_scratch(&self, buf: EtreeScratch) {
+        if let Ok(mut pool) = self.scratch_pool.lock() {
+            pool.push(buf);
+        }
+    }
+
+    #[inline]
+    fn children(&self, b: usize) -> &[u32] {
+        &self.children_idx[self.children_ptr[b]..self.children_ptr[b + 1]]
+    }
+}
+
+#[inline]
+fn apply_desc_updates_to_stripe<const LDLT: bool>(
+    s: &supernodal::SymbolicSupernodalCholesky<usize>,
+    descs: &[DescUpdate],
+    l_vals: SendMutFactor,
+    s_start: usize,
+    s_end: usize,
+    s_nrows: usize,
+    c0: usize,
+    c1: usize,
+    stripe_buf: &mut [f64],
+    g2l: &[u32],
+    row_map: &mut Vec<usize>,
+    tmp_mat: &mut Vec<f64>,
+    ld_scaled: &mut Vec<f64>,
+) {
+    let (s_begin, s_end_arr, val_ptr) =
+        (s.supernode_begin(), s.supernode_end(), s.col_ptr_for_val());
+    let (col_lo, col_hi) = (s_start + c0, s_start + c1);
+    for &DescUpdate {
+        d,
+        pat_start,
+        mid_len,
+    } in descs
+    {
+        let (d, ps, ml) = (d as usize, pat_start as usize, mid_len as usize);
+        let d_pat = s.supernode(d).pattern();
+        let mid_pat = &d_pat[ps..ps + ml];
+        if mid_pat[ml - 1] < col_lo || mid_pat[0] >= col_hi {
+            continue;
+        }
+        let lo = if mid_pat[0] >= col_lo {
+            0
+        } else {
+            mid_pat.partition_point(|&r| r < col_lo)
+        };
+        let hi = if mid_pat[ml - 1] < col_hi {
+            ml
+        } else {
+            lo + mid_pat[lo..].partition_point(|&r| r < col_hi)
+        };
+        if lo >= hi {
+            continue;
+        }
+        let d_ncols = s_end_arr[d] - s_begin[d];
+        let d_nrows = d_ncols + d_pat.len();
+        // SAFETY: `d` is a completed descendant of `b`.
+        let ld = unsafe { l_vals.slice_ref(val_ptr[d], val_ptr[d + 1]) };
+        let (sub_rows, sub_cols, d_row_base) = (d_pat.len() - ps - lo, hi - lo, d_ncols + ps + lo);
+        row_map.clear();
+        row_map.extend(d_pat[ps + lo..].iter().map(|&r| {
+            if r >= s_end {
+                g2l[r] as usize
+            } else {
+                r - s_start
+            }
+        }));
+        if d_ncols <= 4 || sub_cols <= 4 || sub_rows * sub_cols * d_ncols < 8192 {
+            for c_rel in 0..sub_cols {
+                let dst_off = (mid_pat[lo + c_rel] - col_lo) * s_nrows;
+                let dst_col = &mut stripe_buf[dst_off..dst_off + s_nrows];
+                let r_slice = &row_map[c_rel..sub_rows];
+                for k in 0..d_ncols {
+                    let col_off = k * d_nrows + d_row_base;
+                    let w = -ld[col_off + c_rel] * if LDLT { ld[k * d_nrows + k] } else { 1.0 };
+                    if w == 0.0 {
+                        continue;
+                    }
+                    for (&ri, &v) in r_slice.iter().zip(&ld[col_off + c_rel..col_off + sub_rows]) {
+                        // SAFETY: `ri < s_nrows` from symbolic pattern.
+                        unsafe { *dst_col.get_unchecked_mut(ri) += w * v };
+                    }
+                }
+            }
+        } else {
+            let need = sub_rows * sub_cols;
+            if tmp_mat.len() < need {
+                tmp_mat.resize(need, 0.0);
+            }
+            let ld_mat = MatRef::from_column_major_slice(ld, d_nrows, d_ncols);
+            let ld_bot = ld_mat.submatrix(d_row_base, 0, sub_rows, d_ncols);
+            let dst_tmp =
+                MatMut::from_column_major_slice_mut(&mut tmp_mat[..need], sub_rows, sub_cols);
+            let ld_mid = if LDLT {
+                let need_s = sub_cols * d_ncols;
+                if ld_scaled.len() < need_s {
+                    ld_scaled.resize(need_s, 0.0);
+                }
+                for k in 0..d_ncols {
+                    let (dk, src_off, dst_off) =
+                        (ld[k * d_nrows + k], k * d_nrows + d_row_base, k * sub_cols);
+                    for i in 0..sub_cols {
+                        ld_scaled[dst_off + i] = ld[src_off + i] * dk;
+                    }
+                }
+                MatRef::from_column_major_slice(&ld_scaled[..need_s], sub_cols, d_ncols)
+            } else {
+                ld_mat.submatrix(d_row_base, 0, sub_cols, d_ncols)
+            };
+            dense_matmul(
+                dst_tmp,
+                Accum::Replace,
+                ld_bot,
+                ld_mid.transpose(),
+                1.0_f64,
+                Par::Seq,
+            );
+            for c_rel in 0..sub_cols {
+                let dst_off = (mid_pat[lo + c_rel] - col_lo) * s_nrows;
+                let dst_col = &mut stripe_buf[dst_off..dst_off + s_nrows];
+                let src_col = &tmp_mat[c_rel * sub_rows..(c_rel + 1) * sub_rows];
+                for (&ri, &v) in row_map[c_rel..sub_rows]
+                    .iter()
+                    .zip(&src_col[c_rel..sub_rows])
+                {
+                    // SAFETY: `ri < s_nrows` from symbolic pattern.
+                    unsafe { *dst_col.get_unchecked_mut(ri) -= v };
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EtreeFactorCtx<'a> {
+    s: &'a supernodal::SymbolicSupernodalCholesky<usize>,
+    etree: &'a SupernodalEtree,
+    input: SparseColMatRef<'a, usize, f64>,
+    l_vals: SendMutFactor,
+    perm: &'a [usize],
+    primal: usize,
+    abort: &'a AtomicBool,
+    cancel: Option<&'a AtomicBool>,
+}
+
+impl<'a> EtreeFactorCtx<'a> {
+    #[inline]
+    fn is_aborted(&self) -> bool {
+        self.abort.load(AtomicOrdering::Relaxed)
+            || self.cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed))
+    }
+
+    fn factor_node<const LDLT: bool>(
+        &self,
+        b: usize,
+        avail_threads: usize,
+        tls: &mut EtreeScratch,
+    ) -> Result<(), &'static str> {
+        let (s_start, s_end) = (self.s.supernode_begin()[b], self.s.supernode_end()[b]);
+        let (s_ncols, s_pat) = (s_end - s_start, self.s.supernode(b).pattern());
+        let (s_pat_len, s_nrows) = (s_pat.len(), s_ncols + s_pat.len());
+        let val_ptr = self.s.col_ptr_for_val();
+        // SAFETY: `b` owns `val_ptr[b]..val_ptr[b+1]` exclusively.
+        let ls_slice = unsafe { self.l_vals.slice_mut(val_ptr[b], val_ptr[b + 1]) };
+        ls_slice.fill(0.0);
+        for (i, &r) in s_pat.iter().enumerate() {
+            tls.g2l[r] = (i + s_ncols) as u32;
+        }
+        for j in s_start..s_end {
+            let col_base = (j - s_start) * s_nrows;
+            for (&i, &v) in self
+                .input
+                .symbolic()
+                .row_idx_of_col_raw(j)
+                .iter()
+                .zip(self.input.val_of_col(j))
+            {
+                if i >= j {
+                    let ix = if i >= s_end {
+                        tls.g2l[i] as usize
+                    } else {
+                        i - s_start
+                    };
+                    ls_slice[col_base + ix] += v;
+                }
+            }
+        }
+        let descs = &self.etree.desc_entries[self.etree.desc_ptr[b]..self.etree.desc_ptr[b + 1]];
+        if !descs.is_empty() {
+            if avail_threads > 1
+                && s_ncols >= 16
+                && descs.len() >= 8
+                && self.etree.node_update_flops[b] >= 500_000.0
+            {
+                let stripe_w = s_ncols.div_ceil(avail_threads.min(s_ncols / 4).max(1));
+                let g2l_ref: &[u32] = &tls.g2l;
+                ls_slice
+                    .par_chunks_mut(stripe_w * s_nrows)
+                    .enumerate()
+                    .for_each_init(
+                        || (Vec::new(), Vec::new(), Vec::new()),
+                        |(rm, tm, ls), (idx, buf)| {
+                            let c0 = idx * stripe_w;
+                            apply_desc_updates_to_stripe::<LDLT>(
+                                self.s,
+                                descs,
+                                self.l_vals,
+                                s_start,
+                                s_end,
+                                s_nrows,
+                                c0,
+                                (c0 + stripe_w).min(s_ncols),
+                                buf,
+                                g2l_ref,
+                                rm,
+                                tm,
+                                ls,
+                            );
+                        },
+                    );
+            } else {
+                apply_desc_updates_to_stripe::<LDLT>(
+                    self.s,
+                    descs,
+                    self.l_vals,
+                    s_start,
+                    s_end,
+                    s_nrows,
+                    0,
+                    s_ncols,
+                    ls_slice,
+                    &tls.g2l,
+                    &mut tls.row_map,
+                    &mut tls.tmp_mat,
+                    &mut tls.ld_scaled,
+                );
+            }
+        }
+        let res = if s_ncols == 1 {
+            let diag = ls_slice[0];
+            if bad_inertia(diag, self.perm[s_start], if LDLT { self.primal } else { 0 }) {
+                Err(if LDLT {
+                    "LDLT has incorrect inertia"
+                } else {
+                    "supernodal LLT pivot failure"
+                })
+            } else {
+                let d = if LDLT {
+                    diag
+                } else {
+                    let r = diag.sqrt();
+                    ls_slice[0] = r;
+                    r
+                };
+                let inv = d.recip();
+                for v in &mut ls_slice[1..] {
+                    *v *= inv;
+                }
+                Ok(())
+            }
+        } else {
+            let panel_par =
+                if avail_threads > 1 && (s_ncols >= 48 || (s_ncols >= 24 && s_nrows >= 512)) {
+                    faer_par(avail_threads)
+                } else {
+                    Par::Seq
+                };
+            let (mut ls_top, mut ls_bot) =
+                MatMut::from_column_major_slice_mut(ls_slice, s_nrows, s_ncols)
+                    .split_at_row_mut(s_ncols);
+            let stack = MemStack::new(&mut tls.chol_buf);
+            if !LDLT {
+                dense_llt::cholesky_in_place(
+                    ls_top.as_mut(),
+                    Default::default(),
+                    panel_par,
+                    stack,
+                    Default::default(),
+                )
+                .map_err(|_| "supernodal LLT pivot failure")
+                .map(|_| {
+                    if s_pat_len > 0 {
+                        triangular_solve::solve_lower_triangular_in_place(
+                            ls_top.as_ref(),
+                            ls_bot.as_mut().transpose_mut(),
+                            panel_par,
+                        );
+                    }
+                })
+            } else {
+                dense_ldlt::cholesky_in_place(
+                    ls_top.as_mut(),
+                    Default::default(),
+                    panel_par,
+                    stack,
+                    Default::default(),
+                )
+                .map_err(|_| "supernodal LDLT pivot failure")
+                .and_then(|_| {
+                    if (0..s_ncols)
+                        .any(|i| bad_inertia(ls_top[(i, i)], self.perm[s_start + i], self.primal))
+                    {
+                        return Err("LDLT has incorrect inertia");
+                    }
+                    for j in 1..s_ncols {
+                        for i in 0..j {
+                            ls_top[(i, j)] = 0.0;
+                        }
+                    }
+                    if s_pat_len > 0 {
+                        triangular_solve::solve_unit_lower_triangular_in_place(
+                            ls_top.as_ref(),
+                            ls_bot.as_mut().transpose_mut(),
+                            panel_par,
+                        );
+                        for j in 0..s_ncols {
+                            let inv = ls_top[(j, j)].recip();
+                            for i in 0..s_pat_len {
+                                ls_bot[(i, j)] *= inv;
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            }
+        };
+        for &r in s_pat {
+            tls.g2l[r] = u32::MAX;
+        }
+        res
+    }
+
+    fn factor_subtree<const LDLT: bool>(
+        &self,
+        b: usize,
+        avail_threads: usize,
+        tls: &mut EtreeScratch,
+    ) -> Result<(), &'static str> {
+        if self.is_aborted() {
+            return Err("aborted");
+        }
+        let children = self.etree.children(b);
+        let par_here = avail_threads > 1 && self.etree.subtree_flops[b] >= 1_000_000.0;
+        if !par_here {
+            for &c in children {
+                self.factor_subtree::<LDLT>(c as usize, 1, tls)?;
+            }
+        } else if children.len() == 1 {
+            self.factor_subtree::<LDLT>(children[0] as usize, avail_threads, tls)?;
+        } else if children.len() > 1 {
+            let total: f64 = children
+                .iter()
+                .map(|&c| self.etree.subtree_flops[c as usize])
+                .sum();
+            let heavy = children
+                .iter()
+                .filter(|&&c| self.etree.subtree_flops[c as usize] >= 250_000.0)
+                .count();
+            if total < 500_000.0 || heavy < 2 {
+                for &c in children {
+                    let c_idx = c as usize;
+                    let ct = if self.etree.subtree_flops[c_idx] >= 1_000_000.0 {
+                        avail_threads
+                    } else {
+                        1
+                    };
+                    self.factor_subtree::<LDLT>(c_idx, ct, tls)?;
+                }
+            } else {
+                children.par_iter().try_for_each(|&c| {
+                    let c_idx = c as usize;
+                    let share = ((self.etree.subtree_flops[c_idx] / total.max(1.0))
+                        * avail_threads as f64)
+                        .round() as usize;
+                    self.factor_subtree_root::<LDLT>(c_idx, share.clamp(1, avail_threads))
+                })?;
+            }
+        }
+        if self.is_aborted() {
+            return Err("aborted");
+        }
+        let r = self.factor_node::<LDLT>(b, if par_here { avail_threads } else { 1 }, tls);
+        if r.is_err() {
+            self.abort.store(true, AtomicOrdering::Relaxed);
+        }
+        r
+    }
+
+    fn factor_subtree_root<const LDLT: bool>(
+        &self,
+        b: usize,
+        threads: usize,
+    ) -> Result<(), &'static str> {
+        let mut tls = self.etree.take_scratch(self.s.nrows());
+        let res = self.factor_subtree::<LDLT>(b, threads, &mut tls);
+        self.etree.put_scratch(tls);
+        res
+    }
+}
+
+fn factor_supernodal_etree(
+    s: &supernodal::SymbolicSupernodalCholesky<usize>,
+    etree: &SupernodalEtree,
+    input: SparseColMatRef<'_, usize, f64>,
+    factor: &mut [f64],
+    perm: &[usize],
+    primal: usize,
+    ldlt: bool,
+    threads: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), &'static str> {
+    let abort = AtomicBool::new(false);
+    let ctx = EtreeFactorCtx {
+        s,
+        etree,
+        input,
+        l_vals: SendMutFactor {
+            ptr: factor.as_mut_ptr(),
+            len: factor.len(),
+        },
+        perm,
+        primal,
+        abort: &abort,
+        cancel,
+    };
+    fn run<const LDLT: bool>(ctx: EtreeFactorCtx<'_>, threads: usize) -> Result<(), &'static str> {
+        let roots = &ctx.etree.roots;
+        if threads <= 1 || roots.is_empty() {
+            let mut tls = ctx.etree.take_scratch(ctx.s.nrows());
+            let mut res = Ok(());
+            for &r in roots {
+                res = ctx.factor_subtree::<LDLT>(r as usize, 1, &mut tls);
+                if res.is_err() {
+                    break;
+                }
+            }
+            ctx.etree.put_scratch(tls);
+            res
+        } else if roots.len() == 1 {
+            ctx.factor_subtree_root::<LDLT>(roots[0] as usize, threads)
+        } else {
+            let total: f64 = roots
+                .iter()
+                .map(|&r| ctx.etree.subtree_flops[r as usize])
+                .sum();
+            roots.par_iter().try_for_each(|&r| {
+                let r_idx = r as usize;
+                let share = ((ctx.etree.subtree_flops[r_idx] / total.max(1.0)) * threads as f64)
+                    .round() as usize;
+                ctx.factor_subtree_root::<LDLT>(r_idx, share.clamp(1, threads))
+            })
+        }
+    }
+    if ldlt {
+        run::<true>(ctx, threads)
+    } else {
+        run::<false>(ctx, threads)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EtreeSolveCtx<'a> {
+    s: &'a supernodal::SymbolicSupernodalCholesky<usize>,
+    etree: &'a SupernodalEtree,
+    values: &'a [f64],
+    x: SendMutFactor,
+    ldlt: bool,
+}
+
+impl<'a> EtreeSolveCtx<'a> {
+    #[inline]
+    fn scatter(&self, limit_end: usize, tls: &mut EtreeScratch, i: usize, v: f64) {
+        if i < limit_end {
+            // SAFETY: post-order subtree `limit_end` owns `[sub_min..limit_end)`.
+            unsafe { *self.x.ptr.add(i) += v };
+        } else {
+            if tls.solve_marked[i] == 0 {
+                tls.solve_marked[i] = 1;
+                tls.solve_touched.push(i);
+            }
+            tls.solve_acc[i] += v;
+        }
+    }
+
+    #[inline]
+    fn solve_node<const TRANSPOSE: bool>(
+        &self,
+        b: usize,
+        limit_end: usize,
+        tls: &mut EtreeScratch,
+    ) {
+        let node = self.s.supernode(b);
+        let (first, end, rows) = (node.start(), self.s.supernode_end()[b], node.pattern());
+        let (width, stride) = (end - first, end - first + rows.len());
+        let panel = &self.values[self.s.col_ptr_for_val()[b]..self.s.col_ptr_for_val()[b + 1]];
+        let local = &mut tls.solve_local[..stride];
+        // SAFETY: `first..end` is exclusively owned by supernode `b`; in backward
+        // sweep `rows` are strictly in already-completed ancestors (`>= end`).
+        unsafe {
+            local[..width].copy_from_slice(self.x.slice_ref(first, end));
+            if TRANSPOSE {
+                for (dst, &r) in local[width..stride].iter_mut().zip(rows) {
+                    *dst = *self.x.ptr.add(r);
+                }
+            } else {
+                local[width..stride].fill(0.0);
+            }
+        }
+        solve_supernode_local::<TRANSPOSE>(panel, width, stride, self.ldlt, local);
+        // SAFETY: `first..end` is exclusively owned by supernode `b`.
+        unsafe {
+            self.x
+                .slice_mut(first, end)
+                .copy_from_slice(&local[..width]);
+        }
+        if !TRANSPOSE {
+            for k in 0..rows.len() {
+                let v = tls.solve_local[width + k];
+                self.scatter(limit_end, tls, rows[k], v);
+            }
+        }
+    }
+
+    fn sweep_subtree<const TRANSPOSE: bool>(
+        &self,
+        b: usize,
+        limit_end: usize,
+        avail_threads: usize,
+        tls: &mut EtreeScratch,
+    ) {
+        const FORK_CHILD_NNZ: usize = 150_000;
+        if TRANSPOSE {
+            self.solve_node::<true>(b, limit_end, tls);
+        }
+        let children = self.etree.children(b);
+        let par_here = avail_threads > 1 && self.etree.subtree_nnz[b] >= FORK_CHILD_NNZ * 2;
+        if !par_here || children.len() <= 1 {
+            let ct = if par_here { avail_threads } else { 1 };
+            if TRANSPOSE {
+                for &c in children.iter().rev() {
+                    self.sweep_subtree::<true>(c as usize, limit_end, ct, tls);
+                }
+            } else {
+                for &c in children {
+                    self.sweep_subtree::<false>(c as usize, limit_end, ct, tls);
+                }
+            }
+        } else {
+            let heavy = children
+                .iter()
+                .filter(|&&c| self.etree.subtree_nnz[c as usize] >= FORK_CHILD_NNZ)
+                .count();
+            if heavy < 2 {
+                let iter_child = |c: u32, tls: &mut EtreeScratch| {
+                    let c_idx = c as usize;
+                    let ct = if self.etree.subtree_nnz[c_idx] >= FORK_CHILD_NNZ * 2 {
+                        avail_threads
+                    } else {
+                        1
+                    };
+                    self.sweep_subtree::<TRANSPOSE>(c_idx, limit_end, ct, tls);
+                };
+                if TRANSPOSE {
+                    for &c in children.iter().rev() {
+                        iter_child(c, tls);
+                    }
+                } else {
+                    for &c in children {
+                        iter_child(c, tls);
+                    }
+                }
+            } else {
+                let total: usize = children
+                    .iter()
+                    .map(|&c| self.etree.subtree_nnz[c as usize])
+                    .sum();
+                let share = |c_idx: usize| {
+                    (((self.etree.subtree_nnz[c_idx] as f64 / total.max(1) as f64)
+                        * avail_threads as f64)
+                        .round() as usize)
+                        .clamp(1, avail_threads)
+                };
+                if TRANSPOSE {
+                    children.par_iter().for_each(|&c| {
+                        let c_idx = c as usize;
+                        self.sweep_root::<true>(c_idx, 0, share(c_idx));
+                    });
+                } else {
+                    let upds: Vec<Vec<(usize, f64)>> = children
+                        .par_iter()
+                        .map(|&c| {
+                            let c_idx = c as usize;
+                            self.sweep_root::<false>(
+                                c_idx,
+                                self.s.supernode_end()[c_idx],
+                                share(c_idx),
+                            )
+                        })
+                        .collect();
+                    for upd in upds {
+                        for (i, v) in upd {
+                            self.scatter(limit_end, tls, i, v);
+                        }
+                    }
+                }
+            }
+        }
+        if !TRANSPOSE {
+            self.solve_node::<false>(b, limit_end, tls);
+        }
+    }
+
+    fn sweep_root<const TRANSPOSE: bool>(
+        &self,
+        b: usize,
+        limit_end: usize,
+        threads: usize,
+    ) -> Vec<(usize, f64)> {
+        let mut tls = self.etree.take_scratch(self.s.nrows());
+        tls.ensure_solve_bufs(self.s.nrows(), self.etree.max_front);
+        self.sweep_subtree::<TRANSPOSE>(b, limit_end, threads, &mut tls);
+        let mut out = Vec::new();
+        if !TRANSPOSE {
+            out.reserve(tls.solve_touched.len());
+            for i in tls.solve_touched.drain(..) {
+                out.push((i, std::mem::take(&mut tls.solve_acc[i])));
+                tls.solve_marked[i] = 0;
+            }
+        }
+        self.etree.put_scratch(tls);
+        out
+    }
+}
+
+fn supernodal_sweep_par(
+    s: &supernodal::SymbolicSupernodalCholesky<usize>,
+    etree: &SupernodalEtree,
+    values: &[f64],
+    x: &mut [f64],
+    ldlt: bool,
+    threads: usize,
+) {
+    let ctx = EtreeSolveCtx {
+        s,
+        etree,
+        values,
+        x: SendMutFactor {
+            ptr: x.as_mut_ptr(),
+            len: x.len(),
+        },
+        ldlt,
+    };
+    if etree.roots.len() == 1 {
+        let r = etree.roots[0] as usize;
+        ctx.sweep_root::<false>(r, s.nrows(), threads);
+        ctx.sweep_root::<true>(r, 0, threads);
+    } else {
+        let total: usize = etree
+            .roots
+            .iter()
+            .map(|&r| etree.subtree_nnz[r as usize])
+            .sum();
+        etree.roots.par_iter().for_each(|&r| {
+            let r_idx = r as usize;
+            let t = (((etree.subtree_nnz[r_idx] as f64 / total.max(1) as f64) * threads as f64)
+                .round() as usize)
+                .clamp(1, threads);
+            ctx.sweep_root::<false>(r_idx, s.supernode_end()[r_idx], t);
+            ctx.sweep_root::<true>(r_idx, 0, t);
+        });
+    }
+}
+
 struct NumericFactor {
     symbolic: SymbolicCholeskyRaw<usize>,
+    etree: Option<SupernodalEtree>,
     factor: Vec<f64>,
     scratch: MemBuffer,
     ldlt: bool,
@@ -423,52 +1368,30 @@ impl NumericFactor {
         input: SparseColMatRef<'_, usize, f64>,
         perm: &[usize],
         primal: usize,
+        cancel: Option<&AtomicBool>,
     ) -> Result<(), &'static str> {
         use SymbolicCholeskyRaw::*;
         let stack = MemStack::new(&mut self.scratch);
-        let factor = &mut self.factor;
-        let par = faer_par(self.threads);
-        let wrong_sign = |i: usize, d: f64| if perm[i] < primal { d >= 0.0 } else { d <= 0.0 };
-        match (&self.symbolic, self.ldlt) {
+        match (&self.symbolic, &self.etree) {
             (Simplicial(s), _) => {
-                factor_simplicial(s, input, factor, perm, primal, self.ldlt, stack)?;
+                factor_simplicial(s, input, &mut self.factor, perm, primal, self.ldlt, stack)?;
             }
-            (Supernodal(s), false) => {
-                supernodal::factorize_supernodal_numeric_llt(
-                    factor,
-                    input,
-                    Default::default(),
+            (Supernodal(s), Some(etree)) => {
+                factor_supernodal_etree(
                     s,
-                    par,
-                    stack,
-                    Default::default(),
-                )
-                .map_err(|_| "supernodal LLT pivot failure")?;
-            }
-            (Supernodal(s), true) => {
-                supernodal::factorize_supernodal_numeric_ldlt(
-                    factor,
+                    etree,
                     input,
-                    Default::default(),
-                    s,
-                    par,
-                    stack,
-                    Default::default(),
-                )
-                .map_err(|_| "supernodal LDLT pivot failure")?;
-                let ldlt = supernodal::SupernodalLdltRef::new(s, factor);
-                for b in 0..s.n_supernodes() {
-                    let node = ldlt.supernode(b);
-                    let block = node.val();
-                    for i in 0..block.ncols() {
-                        if wrong_sign(node.start() + i, block[(i, i)]) {
-                            return Err("LDLT has incorrect inertia");
-                        }
-                    }
-                }
+                    &mut self.factor,
+                    perm,
+                    primal,
+                    self.ldlt,
+                    self.threads,
+                    cancel,
+                )?;
             }
+            (Supernodal(_), None) => unreachable!("supernodal factors always build etree"),
         }
-        if factor.iter().any(|v| !v.is_finite()) {
+        if self.factor.iter().any(|v| !v.is_finite()) {
             return Err("nonfinite sparse factor");
         }
         Ok(())
@@ -480,6 +1403,14 @@ impl NumericFactor {
         if cols == 1
             && let Supernodal(s) = &self.symbolic
         {
+            if self.threads > 1
+                && s.len_val() >= 2_500_000
+                && let Some(etree) = &self.etree
+                && etree.has_parallel_solve
+            {
+                supernodal_sweep_par(s, etree, &self.factor, rhs, self.ldlt, self.threads);
+                return;
+            }
             supernodal_sweep::<false>(s, &self.factor, rhs, self.ldlt, stack);
             supernodal_sweep::<true>(s, &self.factor, rhs, self.ldlt, stack);
             return;
@@ -509,16 +1440,18 @@ struct SparseFactor {
     nnz_l: usize,
     required: usize,
 }
-// Symbolic candidates own no numeric factor, solve workspace or Woodbury panel.
+/// Symbolic candidates own no numeric factor, solve workspace or Woodbury panel.
 enum PlannedCholesky {
-    // Counts suffice to score this factor. Expand the row indices only for a solver.
-    Simplicial { counts: Vec<usize> },
+    /// Counts suffice to score this factor. Expand the row indices only for a solver.
+    Simplicial {
+        counts: Vec<usize>,
+    },
     Supernodal(supernodal::SymbolicSupernodalCholesky<usize>),
 }
 
-// In row j of L the off-diagonals are the union of the etree paths from
-// the earlier neighbours to j (excluded). Count whole path segments, as in
-// HiPO's row-subtree column counts, without visiting every entry of L.
+/// In row j of L the off-diagonals are the union of the etree paths from
+/// the earlier neighbours to j (excluded). Count whole path segments, as in
+/// HiPO's row-subtree column counts, without visiting every entry of L.
 fn bounded_column_counts(
     upper: &Pattern,
     parents: &[isize],
@@ -532,11 +1465,9 @@ fn bounded_column_counts(
     // simplicial/supernodal index storage is charged once counts finish.
     budget(sum(base_bytes, bytes(n, 8)), ctl)?;
     let fill_limit = (ctl.max_bytes - base_bytes) / 8;
-
     // A path crosses at most log2(n) light edges if the largest child
     // subtree continues its parent's chain. Parent indices always increase.
-    let mut size = vec![1; n];
-    let mut heavy = vec![usize::MAX; n];
+    let (mut size, mut heavy) = (vec![1; n], vec![usize::MAX; n]);
     for (i, &parent) in parents.iter().enumerate() {
         if parent >= 0 {
             let p = parent as usize;
@@ -546,8 +1477,7 @@ fn bounded_column_counts(
             }
         }
     }
-    let mut head = size;
-    let mut depth = vec![0; n];
+    let (mut head, mut depth) = (size, vec![0; n]);
     for i in (0..n).rev() {
         head[i] = i;
         if parents[i] >= 0 {
@@ -558,10 +1488,7 @@ fn bounded_column_counts(
             }
         }
     }
-
-    let mut seen = vec![usize::MAX; n];
-    let mut deepest = heavy;
-    let mut delta = vec![0isize; n];
+    let (mut seen, mut deepest, mut delta) = (vec![usize::MAX; n], heavy, vec![0isize; n]);
     for j in 0..n {
         check_stop(ctl)?;
         for &start in &upper.row[upper.ptr[j]..upper.ptr[j + 1]] {
@@ -590,8 +1517,7 @@ fn bounded_column_counts(
                 }
                 delta[i] += 1;
                 delta[stop] -= 1;
-                seen[h] = j;
-                deepest[h] = i;
+                (seen[h], deepest[h]) = (j, i);
                 if joined {
                     break;
                 }
@@ -633,9 +1559,8 @@ impl SparsePlan {
 
     fn compact_amd(n: usize, nz: usize) -> bool {
         // AMD uses signed offsets into a workspace for the symmetric graph.
-        let symmetric_nz = bytes(nz, 2);
-        let workspace = sum(n, sum(symmetric_nz, symmetric_nz / 5));
-        n >= 65_536 && workspace < i32::MAX as usize
+        let sym = bytes(nz, 2);
+        n >= 65_536 && sum(n, sum(sym, sym / 5)) < i32::MAX as usize
     }
 
     fn analysis_scratch(n: usize, nz: usize) -> StackReq {
@@ -652,8 +1577,8 @@ impl SparsePlan {
         ])
     }
 
-    // Every input entry survives in L, even under a fill-free ordering.
-    // Analysis scratch is dropped before numeric factor values are allocated.
+    /// Every input entry survives in L, even under a fill-free ordering.
+    /// Analysis scratch is dropped before numeric factor values are allocated.
     fn minimum_bytes(n: usize, nz: usize, extra: usize) -> usize {
         let base = Self::base_bytes(n, nz, extra);
         if base == usize::MAX {
@@ -672,34 +1597,31 @@ impl SparsePlan {
         ordering: amd::Control,
         scratch: &mut MemStack,
     ) -> Result<(Vec<usize>, Vec<usize>), KktError> {
-        let n = pattern.dim;
-        let nz = pattern.row.len();
+        let (n, nz) = (pattern.dim, pattern.row.len());
         // When the lower triangle is already >= 35% dense (e.g. set-cover's 10k x 10k
         // near-clique normal equations with 50M edges), AMD cannot meaningfully reduce
         // fill-in and spends hundreds of seconds updating a dense quotient graph.
         let max_tri = n.saturating_mul(n.saturating_add(1)) / 2;
         if n >= 512 && max_tri > 0 && nz.saturating_mul(100) >= max_tri.saturating_mul(35) {
-            let identity: Vec<usize> = (0..n).collect();
-            return Ok((identity.clone(), identity));
+            let id: Vec<usize> = (0..n).collect();
+            return Ok((id.clone(), id));
         }
-        let error = |e| failed(format!("AMD ordering: {e:?}"));
+        let err = |e| failed(format!("AMD ordering: {e:?}"));
         if Self::compact_amd(n, nz) {
             let (ptr, scratch) = scratch.make_with(n + 1, |j| pattern.ptr[j] as u32);
             let (row, scratch) = scratch.make_with(nz, |p| pattern.row[p] as u32);
             let graph = SymbolicSparseColMatRef::new_checked(n, n, &ptr, None, &row);
             let (mut perm, scratch) = scratch.make_with(n, |_| 0u32);
-            let (mut inverse, scratch) = scratch.make_with(n, |_| 0u32);
-            amd::order(&mut perm, &mut inverse, graph, ordering, scratch).map_err(error)?;
+            let (mut inv, scratch) = scratch.make_with(n, |_| 0u32);
+            amd::order(&mut perm, &mut inv, graph, ordering, scratch).map_err(err)?;
             Ok((
                 perm.iter().map(|&i| i as usize).collect(),
-                inverse.iter().map(|&i| i as usize).collect(),
+                inv.iter().map(|&i| i as usize).collect(),
             ))
         } else {
-            let mut perm = vec![0; n];
-            let mut inverse = vec![0; n];
-            amd::order(&mut perm, &mut inverse, pattern.view(), ordering, scratch)
-                .map_err(error)?;
-            Ok((perm, inverse))
+            let (mut perm, mut inv) = (vec![0; n], vec![0; n]);
+            amd::order(&mut perm, &mut inv, pattern.view(), ordering, scratch).map_err(err)?;
+            Ok((perm, inv))
         }
     }
 
@@ -711,8 +1633,7 @@ impl SparsePlan {
         rhs_cols: usize,
         ctl: &Control<'_>,
     ) -> Result<Self, KktError> {
-        let n = pattern.dim;
-        let nz = pattern.row.len();
+        let (n, nz) = (pattern.dim, pattern.row.len());
         let base = Self::base_bytes(n, nz, extra);
         budget(base, ctl)?;
         let req = Self::analysis_scratch(n, nz);
@@ -735,17 +1656,16 @@ impl SparsePlan {
         // (about 32 multiply/subtract pairs), use dense frontal updates.
         let factor_flops: f64 = counts.iter().map(|&c| (c as f64).powi(2)).sum();
         let blocked = uses_blocked_factor(factor_flops, fill);
-        let factor_threads = if ctl.threads > 1 && factor_flops / (fill.max(1) as f64) < 350.0 {
-            1
-        } else {
+        let factor_threads = if ctl.threads > 1 && factor_flops >= 5_000_000.0 {
             ctl.threads.max(1)
+        } else {
+            1
         };
         let (symbolic, len, numeric_req, input, factor_bytes) = if blocked {
+            let mut panels = faer::sparse::linalg::SymbolicSupernodalParams::default();
             // Nearly filled bands can merge into wider BLAS panels cheaply.
             // Keep the compact layout when fill or the byte grant dominates.
-            let mut panels = faer::sparse::linalg::SymbolicSupernodalParams::default();
-            if fill <= nz.saturating_add(nz / 4) && sum(base, bytes(fill, 8)) <= ctl.max_bytes / 2
-            {
+            if fill <= nz.saturating_add(nz / 4) && sum(base, bytes(fill, 8)) <= ctl.max_bytes / 2 {
                 panels.relax = Some(&[(8, 1.0), (32, 0.4), (64, 0.15), (usize::MAX, 0.05)]);
             }
             let s = supernodal::factorize_supernodal_symbolic_cholesky(
@@ -777,7 +1697,6 @@ impl SparsePlan {
                 })
                 .max()
                 .unwrap_or(0);
-            let req = req.or(StackReq::new::<f64>(front));
             let len = s.len_val();
             // Supernodal Cholesky stores one row-index list per supernode, not
             // per nonzero value, so charging 16 bytes/val would double-count.
@@ -785,13 +1704,12 @@ impl SparsePlan {
                 bytes(s.row_idx().len(), size_of::<usize>()),
                 bytes(s.n_supernodes().saturating_add(1), 32),
             );
-            let factor_bytes = sum(bytes(len, 8), sym_bytes);
             (
                 PlannedCholesky::Supernodal(s),
                 len,
-                req,
+                req.or(StackReq::new::<f64>(front)),
                 transpose_upper(upper, &mut dest),
-                factor_bytes,
+                sum(bytes(len, 8), sym_bytes),
             )
         } else {
             // Simplicial factors store one f64 value + one usize row index per entry.
@@ -812,12 +1730,10 @@ impl SparsePlan {
             )
         };
         drop(scratch);
-        let analysis_peak = sum(analysis_bytes, bytes(n, 48));
-        let numeric_peak = sum(
+        let required = sum(analysis_bytes, bytes(n, 48)).max(sum(
             base,
             sum(factor_bytes, numeric_req.unaligned_bytes_required()),
-        );
-        let required = analysis_peak.max(numeric_peak);
+        ));
         budget(required, ctl)?;
         // Sum of squared symbolic column lengths estimates dense factor FLOPs.
         // HiPO weights sparse indexing by 30. Approximate index visits from fill
@@ -846,8 +1762,8 @@ impl SparsePlan {
         })
     }
 
+    /// One diagonal update per variable/row, then one forward/backward solve.
     fn augmented_work(&self) -> f64 {
-        // One diagonal update per variable/row, then one forward/backward solve.
         self.work + self.input.dim as f64 + 4.0 * self.fill as f64
     }
 
@@ -877,6 +1793,12 @@ impl SparsePlan {
             }
             PlannedCholesky::Supernodal(s) => SymbolicCholeskyRaw::Supernodal(s),
         };
+        let etree = match &symbolic {
+            SymbolicCholeskyRaw::Supernodal(s) => {
+                Some(SupernodalEtree::build(s, self.ldlt, self.threads))
+            }
+            SymbolicCholeskyRaw::Simplicial(_) => None,
+        };
         Ok((
             SparseFactor {
                 values: vec![0.0; self.input.row.len()],
@@ -886,6 +1808,7 @@ impl SparsePlan {
                 permutation: self.permutation,
                 numeric: NumericFactor {
                     symbolic,
+                    etree,
                     factor: vec![0.0; self.len],
                     scratch,
                     ldlt: self.ldlt,
@@ -900,17 +1823,27 @@ impl SparsePlan {
 }
 
 impl SparseFactor {
+    #[cfg(test)]
     fn factorize(&mut self, primal: usize) -> Result<(), &'static str> {
+        self.factorize_with_cancel(primal, None)
+    }
+
+    fn factorize_with_cancel(
+        &mut self,
+        primal: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), &'static str> {
         self.numeric.factorize(
             SparseColMatRef::new(self.input.as_ref(), &self.values),
             &self.permutation,
             primal,
+            cancel,
         )
     }
 
-    // Always start with the requested system. If it fails, shift each pivot
-    // in the direction of its expected sign, by at least a local roundoff
-    // allowance. A large diagonal therefore changes on the first retry.
+    /// Always start with the requested system. If it fails, shift each pivot
+    /// in the direction of its expected sign, by at least a local roundoff
+    /// allowance. A large diagonal therefore changes on the first retry.
     fn regularize(
         &mut self,
         primal: usize,
@@ -936,11 +1869,12 @@ impl SparseFactor {
                 self.values[p] = value;
                 changed += usize::from(value != base);
             }
-            match self.factorize(primal) {
+            match self.factorize_with_cancel(primal, ctl.cancel) {
                 Ok(()) => {
                     check_stop(ctl)?;
                     return Ok(changed);
                 }
+                Err(_) if ctl.is_stopped() => return Err(KktError::Interrupted),
                 Err(e) if attempt == 5 => return Err(failed(e)),
                 Err(_) => delta = (delta * 10.0).max(1.0),
             }
@@ -949,7 +1883,7 @@ impl SparseFactor {
     }
 }
 
-// Iterate without materializing logical columns or copying the input matrix.
+/// Iterate without materializing logical columns or copying the input matrix.
 #[inline]
 fn column(f: Form<'_>, j: usize, mut visit: impl FnMut(usize, f64)) {
     let a = f.structural;
@@ -962,9 +1896,9 @@ fn column(f: Form<'_>, j: usize, mut visit: impl FnMut(usize, f64)) {
     }
 }
 
+/// Borrowed input plus diagonal, RHS, correction, residual and denominator
+/// vectors, including temporaries alive simultaneously during refinement.
 fn common_bytes(f: Form<'_>) -> usize {
-    // Borrowed input plus diagonal, RHS, correction, residual and denominator
-    // vectors, including temporaries alive simultaneously during refinement.
     sum(
         sum(
             bytes(f.structural.value.len(), 12),
@@ -985,14 +1919,15 @@ fn dense_columns(f: Form<'_>, opt: &KktOptions) -> Vec<usize> {
     degrees.sort_unstable();
     let mut fallback = None;
     for j in 1..degrees.len() {
-        let degree = degrees[j].0;
-        let rank = degrees.len() - j;
+        let (degree, rank) = (degrees[j].0, degrees.len() - j);
         if rank > 1000 || degree <= 40 || degree == degrees[j - 1].0 {
             continue;
         }
         if degree > degrees[j - 1].0.saturating_mul(10) {
-            let start = fallback.unwrap_or(j);
-            return degrees[start..].iter().map(|&(_, col)| col).collect();
+            return degrees[fallback.unwrap_or(j)..]
+                .iter()
+                .map(|&(_, col)| col)
+                .collect();
         }
         // A few long columns can dominate even without a sharp degree jump.
         // Compare the clique area to the row-length panel and bound its rank.
@@ -1004,14 +1939,13 @@ fn dense_columns(f: Form<'_>, opt: &KktOptions) -> Vec<usize> {
             fallback = Some(j);
         }
     }
-    if let Some(j) = fallback {
-        return degrees[j..].iter().map(|&(_, col)| col).collect();
-    }
-    Vec::new()
+    fallback.map_or_else(Vec::new, |j| {
+        degrees[j..].iter().map(|&(_, col)| col).collect()
+    })
 }
 
-// Each CSR entry points to its structural column and position in the input
-// CSC. Only the suffix starting at that position contributes to this triangle.
+/// Each CSR entry points to its structural column and position in the input
+/// CSC. Only the suffix starting at that position contributes to this triangle.
 enum NormalEntries {
     Compact(Vec<(u32, u32)>),
     Wide(Vec<(usize, usize)>),
@@ -1026,20 +1960,42 @@ impl NormalRows {
     fn is_compact(a: Csc<'_>) -> bool {
         a.cols <= u32::MAX as usize && a.row.len() <= u32::MAX as usize
     }
-
     fn entry_width(a: Csc<'_>) -> usize {
         if Self::is_compact(a) {
-            std::mem::size_of::<(u32, u32)>()
+            size_of::<(u32, u32)>()
         } else {
-            std::mem::size_of::<(usize, usize)>()
+            size_of::<(usize, usize)>()
         }
     }
-
     fn len(&self) -> usize {
         match &self.entries {
             NormalEntries::Compact(e) => e.len(),
             NormalEntries::Wide(e) => e.len(),
         }
+    }
+    #[inline]
+    fn try_for_each_row(
+        entries: &NormalEntries,
+        range: std::ops::Range<usize>,
+        mut f: impl FnMut(usize, usize) -> Result<bool, KktError>,
+    ) -> Result<(), KktError> {
+        match entries {
+            NormalEntries::Compact(e) => {
+                for &(j, q) in &e[range] {
+                    if f(j as usize, q as usize)? {
+                        break;
+                    }
+                }
+            }
+            NormalEntries::Wide(e) => {
+                for &(j, q) in &e[range] {
+                    if f(j, q)? {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1052,10 +2008,11 @@ struct AssemblyPattern {
 
 impl AssemblyPattern {
     fn from_pattern(pattern: Pattern) -> Self {
-        let dim = pattern.dim;
-        let ptr = pattern.ptr;
-        let row = pattern.row.into_iter().map(|r| r as u32).collect();
-        Self { dim, ptr, row }
+        Self {
+            dim: pattern.dim,
+            ptr: pattern.ptr,
+            row: pattern.row.into_iter().map(|r| r as u32).collect(),
+        }
     }
 }
 
@@ -1100,24 +2057,23 @@ impl CompactDest {
 const PARALLEL_ASSEMBLY_ROWS: usize = 8_000;
 const PARALLEL_ASSEMBLY_MIN_ROWS_FOR_NNZ: usize = 256;
 const PARALLEL_ASSEMBLY_NNZ: usize = 100_000;
-const PARALLEL_SPMV_NNZ: usize = 100_000;
+pub(crate) const PARALLEL_SPMV_NNZ: usize = 100_000;
 
-fn spmv_row_tasks(m: usize, cols: usize, nnz: usize, threads: usize) -> usize {
+pub(crate) fn spmv_row_tasks(m: usize, cols: usize, nnz: usize, threads: usize) -> usize {
     if threads <= 1 || nnz < PARALLEL_SPMV_NNZ || cols < 256 || m == 0 {
         return 1;
     }
     let mut tasks = threads.min(rayon::current_num_threads()).min(cols / 64);
     while tasks > 1
-        && (m.saturating_mul(tasks).saturating_mul(8) > nnz
-            || m.saturating_mul(tasks) > 2_000_000)
+        && (m.saturating_mul(tasks).saturating_mul(8) > nnz || m.saturating_mul(tasks) > 2_000_000)
     {
         tasks /= 2;
     }
     tasks
 }
 
-// Each lane owns consecutive unpermuted output columns. Its accumulator
-// covers only the row span actually touched by those columns.
+/// Each lane owns consecutive unpermuted output columns. Its accumulator
+/// covers only the row span actually touched by those columns.
 struct AssemblyLane {
     first: usize,
     end: usize,
@@ -1154,16 +2110,12 @@ impl AssemblyLane {
         let mut ranges = Vec::with_capacity(count);
         let mut first = 0;
         for k in 1..count {
-            let remaining_lanes = count - k;
             if first >= dim {
                 break;
             }
             let target = ((total as u128 * k as u128) / count as u128) as usize;
-            let mut end = ptr[first..=dim].partition_point(|&p| p < target) + first;
-            end = end.clamp(
-                first + 1,
-                dim.saturating_sub(remaining_lanes).max(first + 1),
-            );
+            let end = (ptr[first..=dim].partition_point(|&p| p < target) + first)
+                .clamp(first + 1, dim.saturating_sub(count - k).max(first + 1));
             if end >= dim {
                 break;
             }
@@ -1183,8 +2135,7 @@ impl AssemblyLane {
         end: usize,
     ) -> (usize, usize) {
         let slots = ptr[first]..ptr[end];
-        let span = row_max(slots.clone()) - first + 1;
-        (span, slots.len())
+        (row_max(slots.clone()) - first + 1, slots.len())
     }
 
     fn layout_with(
@@ -1195,9 +2146,9 @@ impl AssemblyLane {
         ctl: &Control<'_>,
         row_max: impl Fn(std::ops::Range<usize>) -> usize,
     ) -> (Vec<(usize, usize)>, usize) {
-        let work_nz = ptr[dim].max(rows_nz);
         let parallel_eligible = dim >= PARALLEL_ASSEMBLY_ROWS
-            || (dim >= PARALLEL_ASSEMBLY_MIN_ROWS_FOR_NNZ && work_nz >= PARALLEL_ASSEMBLY_NNZ);
+            || (dim >= PARALLEL_ASSEMBLY_MIN_ROWS_FOR_NNZ
+                && ptr[dim].max(rows_nz) >= PARALLEL_ASSEMBLY_NNZ);
         let mut count = if parallel_eligible && ctl.threads > 1 {
             ctl.threads.min(rayon::current_num_threads()).min(dim)
         } else {
@@ -1205,7 +2156,6 @@ impl AssemblyLane {
         };
         while count > 1 {
             let ranges = Self::partition(ptr, dim, count);
-            let lanes = ranges.len();
             // The baseline budget already includes one length-m accumulator.
             let entries = ranges
                 .iter()
@@ -1213,7 +2163,7 @@ impl AssemblyLane {
                 .fold(0, |total, (span, nz)| sum(total, sum(span, nz)));
             let extra = sum(
                 bytes(entries.saturating_sub(dim), 8),
-                bytes(lanes, size_of::<Self>()),
+                bytes(ranges.len(), size_of::<Self>()),
             );
             let peak = sum(required, extra);
             if peak != usize::MAX && peak <= ctl.max_bytes {
@@ -1247,7 +2197,6 @@ impl AssemblyLane {
     }
 
     fn prepare(pattern: &AssemblyPattern, ranges: &[(usize, usize)]) -> Vec<Self> {
-        let m = pattern.dim;
         if ranges.len() > 1 {
             return ranges
                 .par_iter()
@@ -1269,8 +2218,8 @@ impl AssemblyLane {
         }
         vec![Self {
             first: 0,
-            end: m,
-            accumulator: vec![0.0; m],
+            end: pattern.dim,
+            accumulator: vec![0.0; pattern.dim],
             values: Vec::new(),
         }]
     }
@@ -1288,45 +2237,22 @@ impl NormalRows {
         ctl: &Control<'_>,
     ) -> Result<(), KktError> {
         let first = lane.start;
-        match &self.entries {
-            NormalEntries::Compact(entries) => {
-                for i in lane {
-                    if (i - first) % 256 == 0 {
-                        check_stop(ctl)?;
-                    }
-                    for &(j, q) in &entries[self.ptr[i]..self.ptr[i + 1]] {
-                        let (j, q) = (j as usize, q as usize);
-                        let scale = a.value[q] * d[j];
-                        for p in q..a.start[j + 1] {
-                            accumulator[a.row[p] as usize - first] += scale * a.value[p];
-                        }
-                    }
-                    for p in pattern.ptr[i]..pattern.ptr[i + 1] {
-                        write(
-                            p,
-                            std::mem::take(&mut accumulator[pattern.row[p] as usize - first]),
-                        );
-                    }
-                }
+        for i in lane {
+            if (i - first) % 256 == 0 {
+                check_stop(ctl)?;
             }
-            NormalEntries::Wide(entries) => {
-                for i in lane {
-                    if (i - first) % 256 == 0 {
-                        check_stop(ctl)?;
-                    }
-                    for &(j, q) in &entries[self.ptr[i]..self.ptr[i + 1]] {
-                        let scale = a.value[q] * d[j];
-                        for p in q..a.start[j + 1] {
-                            accumulator[a.row[p] as usize - first] += scale * a.value[p];
-                        }
-                    }
-                    for p in pattern.ptr[i]..pattern.ptr[i + 1] {
-                        write(
-                            p,
-                            std::mem::take(&mut accumulator[pattern.row[p] as usize - first]),
-                        );
-                    }
+            Self::try_for_each_row(&self.entries, self.ptr[i]..self.ptr[i + 1], |j, q| {
+                let scale = a.value[q] * d[j];
+                for p in q..a.start[j + 1] {
+                    accumulator[a.row[p] as usize - first] += scale * a.value[p];
                 }
+                Ok(false)
+            })?;
+            for p in pattern.ptr[i]..pattern.ptr[i + 1] {
+                write(
+                    p,
+                    std::mem::take(&mut accumulator[pattern.row[p] as usize - first]),
+                );
             }
         }
         Ok(())
@@ -1339,8 +2265,7 @@ fn normal_pattern(
     extra: usize,
     ctl: &Control<'_>,
 ) -> Result<(Pattern, NormalRows, usize), KktError> {
-    let m = f.num_rows();
-    let a = f.structural;
+    let (m, a) = (f.num_rows(), f.structural);
     // Row adjacency of the sparse structural matrix. Never store a scatter map
     // for every coefficient pair: a single dense column could make it quadratic.
     let base = sum(
@@ -1353,8 +2278,7 @@ fn normal_pattern(
     // lower bound to an entry limit once, outside the pair-enumeration loop.
     let required = |nz| sum(base, bytes(nz, 48)).max(SparsePlan::minimum_bytes(m, nz, extra));
     budget(required(m), ctl)?;
-    let mut lo = m;
-    let mut hi = (ctl.max_bytes - base) / 48;
+    let (mut lo, mut hi) = (m, (ctl.max_bytes - base) / 48);
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
         let need = required(mid);
@@ -1365,9 +2289,7 @@ fn normal_pattern(
         }
     }
     let entry_limit = lo;
-    let mut rp = vec![0usize; m + 1];
-    let mut suffix = vec![1; m];
-    let mut guaranteed = m;
+    let (mut rp, mut suffix, mut guaranteed) = (vec![0usize; m + 1], vec![1; m], m);
     for j in 0..a.cols {
         if !dense[j] {
             check_stop(ctl)?;
@@ -1395,61 +2317,60 @@ fn normal_pattern(
     }
     let mut cursor = rp.clone();
     let entries = if NormalRows::is_compact(a) {
-        let mut entries = vec![(0u32, 0u32); rp[m]];
+        let mut e = vec![(0u32, 0u32); rp[m]];
         for j in 0..a.cols {
             if !dense[j] {
                 for p in a.start[j]..a.start[j + 1] {
                     let r = a.row[p] as usize;
-                    entries[cursor[r]] = (j as u32, p as u32);
+                    e[cursor[r]] = (j as u32, p as u32);
                     cursor[r] += 1;
                 }
             }
         }
-        NormalEntries::Compact(entries)
+        NormalEntries::Compact(e)
     } else {
-        let mut entries = vec![(0usize, 0usize); rp[m]];
+        let mut e = vec![(0usize, 0usize); rp[m]];
         for j in 0..a.cols {
             if !dense[j] {
                 for p in a.start[j]..a.start[j + 1] {
                     let r = a.row[p] as usize;
-                    entries[cursor[r]] = (j, p);
+                    e[cursor[r]] = (j, p);
                     cursor[r] += 1;
                 }
             }
         }
-        NormalEntries::Wide(entries)
+        NormalEntries::Wide(e)
     };
-    let par_workers = if ctl.threads > 1 && m >= 512 && m < u32::MAX as usize && a.row.len() >= 20_000
-    {
-        let mut w = ctl.threads.min(rayon::current_num_threads()).min(m);
-        while w > 1 && sum(base, bytes(m, 4 * w)) > ctl.max_bytes {
-            w /= 2;
-        }
-        w
-    } else {
-        1
-    };
-
+    let par_workers =
+        if ctl.threads > 1 && m >= 512 && m < u32::MAX as usize && a.row.len() >= 20_000 {
+            let mut w = ctl.threads.min(rayon::current_num_threads()).min(m);
+            while w > 1 && sum(base, bytes(m, 4 * w)) > ctl.max_bytes {
+                w /= 2;
+            }
+            w
+        } else {
+            1
+        };
     if par_workers > 1 {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         drop(cursor);
-        let next_row = AtomicUsize::new(0);
-        let total_entries = AtomicUsize::new(guaranteed);
-        let failed_budget = AtomicBool::new(false);
+        let (next_row, total_entries, failed_budget) = (
+            AtomicUsize::new(0),
+            AtomicUsize::new(guaranteed),
+            AtomicBool::new(false),
+        );
         const ROW_BATCH: usize = 32;
         let parts: Vec<Vec<(usize, Vec<usize>)>> = (0..par_workers)
             .into_par_iter()
             .map(|_| -> Result<Vec<(usize, Vec<usize>)>, KktError> {
-                let mut marker = vec![u32::MAX; m];
-                let mut touched = Vec::new();
-                let mut local_cols = Vec::new();
+                let (mut marker, mut touched, mut local_cols) =
+                    (vec![u32::MAX; m], Vec::new(), Vec::new());
                 loop {
                     let start = next_row.fetch_add(ROW_BATCH, Ordering::Relaxed);
                     if start >= m {
                         break;
                     }
-                    let end = (start + ROW_BATCH).min(m);
-                    for i in start..end {
+                    for i in start..(start + ROW_BATCH).min(m) {
                         check_stop(ctl)?;
                         if failed_budget.load(Ordering::Relaxed) {
                             return Err(KktError::MemoryBudget {
@@ -1457,22 +2378,20 @@ fn normal_pattern(
                                 limit_bytes: ctl.max_bytes,
                             });
                         }
-                        let max_len = m - i;
-                        let stamp = i as u32;
-                        let row_suffix = suffix[i];
-                        let mut budget_slack =
+                        let (max_len, stamp, row_suffix) = (m - i, i as u32, suffix[i]);
+                        let mut slack =
                             entry_limit.saturating_sub(total_entries.load(Ordering::Relaxed));
                         touched.clear();
                         touched.push(i);
                         marker[i] = stamp;
-                        let mut visit = |j: usize, q: usize| -> Result<bool, KktError> {
+                        NormalRows::try_for_each_row(&entries, rp[i]..rp[i + 1], |j, q| {
                             for p in (q + 1)..a.start[j + 1] {
                                 let r = a.row[p] as usize;
                                 if marker[r] != stamp {
                                     marker[r] = stamp;
                                     touched.push(r);
                                     if touched.len() > row_suffix
-                                        && touched.len() - row_suffix > budget_slack
+                                        && touched.len() - row_suffix > slack
                                     {
                                         let cur = total_entries.load(Ordering::Relaxed);
                                         let count = sum(cur, touched.len() - row_suffix);
@@ -1483,32 +2402,16 @@ fn normal_pattern(
                                                 limit_bytes: ctl.max_bytes,
                                             });
                                         }
-                                        budget_slack = entry_limit - cur;
+                                        slack = entry_limit - cur;
                                     }
                                 }
                             }
                             Ok(touched.len() == max_len)
-                        };
-                        match &entries {
-                            NormalEntries::Compact(e) => {
-                                for &(j, q) in &e[rp[i]..rp[i + 1]] {
-                                    if visit(j as usize, q as usize)? {
-                                        break;
-                                    }
-                                }
-                            }
-                            NormalEntries::Wide(e) => {
-                                for &(j, q) in &e[rp[i]..rp[i + 1]] {
-                                    if visit(j, q)? {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
+                        })?;
                         let delta = touched.len().saturating_sub(row_suffix);
                         if delta > 0 {
-                            let prev = total_entries.fetch_add(delta, Ordering::Relaxed);
-                            let count = sum(prev, delta);
+                            let count =
+                                sum(total_entries.fetch_add(delta, Ordering::Relaxed), delta);
                             if count > entry_limit {
                                 failed_budget.store(true, Ordering::Relaxed);
                                 return Err(KktError::MemoryBudget {
@@ -1529,8 +2432,7 @@ fn normal_pattern(
                 Ok(local_cols)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut cols: Vec<Vec<usize>> = vec![Vec::new(); m];
-        let mut total_nz = 0usize;
+        let (mut cols, mut total_nz) = (vec![Vec::new(); m], 0usize);
         for part in parts {
             for (i, col) in part {
                 total_nz = sum(total_nz, col.len());
@@ -1539,9 +2441,8 @@ fn normal_pattern(
         }
         peak = sum(base, bytes(total_nz, 48));
         budget(peak, ctl)?;
-        let mut ptr = Vec::with_capacity(m + 1);
+        let (mut ptr, mut row) = (Vec::with_capacity(m + 1), Vec::new());
         ptr.push(0);
-        let mut row = Vec::new();
         row.try_reserve(total_nz)
             .map_err(|_| failed("normal pattern allocation failed"))?;
         for col in cols {
@@ -1554,13 +2455,10 @@ fn normal_pattern(
             peak,
         ));
     }
-
     let mut marker = cursor;
     marker.fill(usize::MAX);
-    let mut ptr = Vec::with_capacity(m + 1);
+    let (mut ptr, mut row, mut touched) = (Vec::with_capacity(m + 1), Vec::new(), Vec::new());
     ptr.push(0);
-    let mut row = Vec::new();
-    let mut touched = Vec::new();
     for i in 0..m {
         check_stop(ctl)?;
         guaranteed -= suffix[i];
@@ -1568,7 +2466,7 @@ fn normal_pattern(
         touched.clear();
         touched.push(i);
         marker[i] = i;
-        let visit = |j: usize, q: usize, marker: &mut [usize], touched: &mut Vec<usize>| {
+        NormalRows::try_for_each_row(&entries, rp[i]..rp[i + 1], |j, q| {
             for p in (q + 1)..a.start[j + 1] {
                 let r = a.row[p] as usize;
                 if marker[r] != i {
@@ -1584,26 +2482,8 @@ fn normal_pattern(
                     touched.push(r);
                 }
             }
-            Ok(())
-        };
-        match &entries {
-            NormalEntries::Compact(e) => {
-                for &(j, q) in &e[rp[i]..rp[i + 1]] {
-                    visit(j as usize, q as usize, &mut marker, &mut touched)?;
-                    if touched.len() == max_len {
-                        break;
-                    }
-                }
-            }
-            NormalEntries::Wide(e) => {
-                for &(j, q) in &e[rp[i]..rp[i + 1]] {
-                    visit(j, q, &mut marker, &mut touched)?;
-                    if touched.len() == max_len {
-                        break;
-                    }
-                }
-            }
-        }
+            Ok(touched.len() == max_len)
+        })?;
         peak = sum(base, bytes(sum(row.len(), touched.len()), 48));
         budget(peak, ctl)?;
         row.try_reserve(touched.len())
@@ -1639,11 +2519,12 @@ pub struct NormalEquationsKkt<'a> {
     reg: Reg,
     refinement: Refinement,
     ready: bool,
+    prof: KktProf,
 }
 
-// U and W share AMD row order. U keeps the structural sparsity of E_d,
-// sorted by AMD row index for sequential gathers and a contiguous SIMD path
-// when the column covers every row.
+/// U and W share AMD row order. U keeps the structural sparsity of E_d,
+/// sorted by AMD row index for sequential gathers and a contiguous SIMD path
+/// when the column covers every row.
 struct BorderColumn {
     variable: usize,
     row: Vec<u32>,
@@ -1652,111 +2533,95 @@ struct BorderColumn {
 }
 impl BorderColumn {
     #[inline]
-    fn dot(&self, x: &[f64]) -> f64 {
+    fn dot_n<const K: usize>(&self, xs: [&[f64]; K]) -> [f64; K] {
         let len = self.row.len().min(self.scaled.len());
         let vals = &self.scaled[..len];
-        if len == x.len() {
+        if xs.iter().all(|x| x.len() == len) {
             let (vc, vr) = vals.as_chunks::<4>();
-            let (xc, xr) = x.as_chunks::<4>();
-            let mut sums = [0.0_f64; 4];
-            for (v, xv) in vc.iter().zip(xc) {
-                for lane in 0..4 {
-                    sums[lane] = v[lane].mul_add(xv[lane], sums[lane]);
+            let x_chunks = xs.map(|x| x.as_chunks::<4>());
+            let mut sums = [[0.0_f64; 4]; K];
+            for (i, v) in vc.iter().enumerate() {
+                for c in 0..K {
+                    let a = x_chunks[c].0[i];
+                    for lane in 0..4 {
+                        sums[c][lane] = v[lane].mul_add(a[lane], sums[c][lane]);
+                    }
                 }
             }
-            let mut acc = (sums[0] + sums[1]) + (sums[2] + sums[3]);
-            for (&v, &xv) in vr.iter().zip(xr) {
-                acc += v * xv;
-            }
-            return acc;
-        }
-        let rows = &self.row[..len];
-        let (rc, rr) = rows.as_chunks::<4>();
-        let (vc, vr) = vals.as_chunks::<4>();
-        let mut s0 = 0.0;
-        let mut s1 = 0.0;
-        let mut s2 = 0.0;
-        let mut s3 = 0.0;
-        for (r, v) in rc.iter().zip(vc) {
-            s0 = v[0].mul_add(x[r[0] as usize], s0);
-            s1 = v[1].mul_add(x[r[1] as usize], s1);
-            s2 = v[2].mul_add(x[r[2] as usize], s2);
-            s3 = v[3].mul_add(x[r[3] as usize], s3);
-        }
-        let mut acc = (s0 + s1) + (s2 + s3);
-        for (&r, &v) in rr.iter().zip(vr) {
-            acc += v * x[r as usize];
-        }
-        acc
-    }
-
-    #[inline]
-    fn dot4(&self, x0: &[f64], x1: &[f64], x2: &[f64], x3: &[f64]) -> [f64; 4] {
-        let len = self.row.len().min(self.scaled.len());
-        let vals = &self.scaled[..len];
-        if len == x0.len() && len == x1.len() && len == x2.len() && len == x3.len() {
-            let (vc, vr) = vals.as_chunks::<4>();
-            let (c0, r0) = x0.as_chunks::<4>();
-            let (c1, r1) = x1.as_chunks::<4>();
-            let (c2, r2) = x2.as_chunks::<4>();
-            let (c3, r3) = x3.as_chunks::<4>();
-            let mut s0 = [0.0_f64; 4];
-            let mut s1 = [0.0_f64; 4];
-            let mut s2 = [0.0_f64; 4];
-            let mut s3 = [0.0_f64; 4];
-            let n = vc.len();
-            for i in 0..n {
-                let v = vc[i];
-                let a0 = c0[i];
-                let a1 = c1[i];
-                let a2 = c2[i];
-                let a3 = c3[i];
-                for lane in 0..4 {
-                    s0[lane] = v[lane].mul_add(a0[lane], s0[lane]);
-                    s1[lane] = v[lane].mul_add(a1[lane], s1[lane]);
-                    s2[lane] = v[lane].mul_add(a2[lane], s2[lane]);
-                    s3[lane] = v[lane].mul_add(a3[lane], s3[lane]);
+            let mut out =
+                std::array::from_fn(|c| (sums[c][0] + sums[c][1]) + (sums[c][2] + sums[c][3]));
+            for (i, &v) in vr.iter().enumerate() {
+                for c in 0..K {
+                    out[c] += v * x_chunks[c].1[i];
                 }
-            }
-            let mut out = [
-                (s0[0] + s0[1]) + (s0[2] + s0[3]),
-                (s1[0] + s1[1]) + (s1[2] + s1[3]),
-                (s2[0] + s2[1]) + (s2[2] + s2[3]),
-                (s3[0] + s3[1]) + (s3[2] + s3[3]),
-            ];
-            for i in 0..vr.len() {
-                let v = vr[i];
-                out[0] += v * r0[i];
-                out[1] += v * r1[i];
-                out[2] += v * r2[i];
-                out[3] += v * r3[i];
             }
             return out;
         }
-        let rows = &self.row[..len];
-        let (rc, rr) = rows.as_chunks::<4>();
+        let (rc, rr) = self.row[..len].as_chunks::<4>();
         let (vc, vr) = vals.as_chunks::<4>();
-        let mut out = [0.0_f64; 4];
+        let mut out = [0.0_f64; K];
         for (r, v) in rc.iter().zip(vc) {
-            let (i0, i1, i2, i3) = (r[0] as usize, r[1] as usize, r[2] as usize, r[3] as usize);
-            out[0] += (v[0] * x0[i0] + v[1] * x0[i1]) + (v[2] * x0[i2] + v[3] * x0[i3]);
-            out[1] += (v[0] * x1[i0] + v[1] * x1[i1]) + (v[2] * x1[i2] + v[3] * x1[i3]);
-            out[2] += (v[0] * x2[i0] + v[1] * x2[i1]) + (v[2] * x2[i2] + v[3] * x2[i3]);
-            out[3] += (v[0] * x3[i0] + v[1] * x3[i1]) + (v[2] * x3[i2] + v[3] * x3[i3]);
+            let idx = [r[0] as usize, r[1] as usize, r[2] as usize, r[3] as usize];
+            for c in 0..K {
+                let x = xs[c];
+                out[c] +=
+                    (v[0] * x[idx[0]] + v[1] * x[idx[1]]) + (v[2] * x[idx[2]] + v[3] * x[idx[3]]);
+            }
         }
         for (&r, &v) in rr.iter().zip(vr) {
             let i = r as usize;
-            out[0] += v * x0[i];
-            out[1] += v * x1[i];
-            out[2] += v * x2[i];
-            out[3] += v * x3[i];
+            for c in 0..K {
+                out[c] += v * xs[c][i];
+            }
         }
         out
+    }
+
+    #[inline]
+    fn dot(&self, x: &[f64]) -> f64 {
+        self.dot_n([x])[0]
+    }
+}
+
+/// CSR view of the structural constraint matrix for lock-free row-parallel SpMV.
+pub(crate) struct CsrMatrix {
+    pub(crate) row_ptr: Vec<usize>,
+    pub(crate) col_idx: Vec<u32>,
+    pub(crate) value: Vec<f64>,
+}
+
+impl CsrMatrix {
+    pub(crate) fn from_csc(a: Csc<'_>) -> Self {
+        let (m, nnz) = (a.rows, a.row.len());
+        let mut row_ptr = vec![0usize; m + 1];
+        for &r in a.row {
+            row_ptr[r as usize + 1] += 1;
+        }
+        for i in 0..m {
+            row_ptr[i + 1] += row_ptr[i];
+        }
+        let mut cursor = row_ptr[..m].to_vec();
+        let (mut col_idx, mut value) = (vec![0u32; nnz], vec![0.0_f64; nnz]);
+        for j in 0..a.cols {
+            for p in a.start[j]..a.start[j + 1] {
+                let r = a.row[p] as usize;
+                let dst = cursor[r];
+                col_idx[dst] = j as u32;
+                value[dst] = a.value[p];
+                cursor[r] = dst + 1;
+            }
+        }
+        Self {
+            row_ptr,
+            col_idx,
+            value,
+        }
     }
 }
 
 struct NormalSolve<'a> {
     form: Form<'a>,
+    csr: Option<CsrMatrix>,
     sparse: SparseFactor,
     dense: Vec<BorderColumn>,
     d: Vec<f64>,
@@ -1767,8 +2632,9 @@ struct NormalSolve<'a> {
     threads: usize,
 }
 
-// Bound the supernodal solve scratch while reusing each factor block across RHS.
+/// Bound the supernodal solve scratch while reusing each factor block across RHS.
 const WOODBURY_BATCH: usize = 32;
+
 struct NormalLayout {
     dense: Vec<usize>,
     extra: usize,
@@ -1781,42 +2647,37 @@ struct NormalLayout {
 impl NormalLayout {
     fn new(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<Self, KktError> {
         let mut dense = dense_columns(f, opt);
-        let k = dense.len();
-        let m = f.num_rows();
-        let threads = ctl.threads.max(1);
+        let (k, m, threads) = (dense.len(), f.num_rows(), ctl.threads.max(1));
         let border_req =
             dense_llt::cholesky_in_place_scratch::<f64>(k, faer_par(threads), Default::default());
-        // Budget W and the dense Schur factor before allocating row-sized storage.
-        let extra = sum(
-            common_bytes(f),
-            sum(
-                bytes(bytes(m, k), 8),
-                sum(bytes(bytes(k, k), 16), bytes(f.structural.cols, 24)),
-            ),
-        );
         let dense_nnz: usize = dense
             .iter()
             .map(|&j| f.structural.start[j + 1] - f.structural.start[j])
             .sum();
-        let extra = sum(extra, bytes(dense_nnz, 20));
-        let extra = sum(
-            extra,
+        // Budget W and the dense Schur factor before allocating row-sized storage.
+        let extra = [
+            common_bytes(f),
+            bytes(bytes(m, k), 8),
+            bytes(bytes(k, k), 16),
+            bytes(f.structural.cols, 24),
+            bytes(dense_nnz, 20),
             bytes(
                 f.structural.row.len() - dense_nnz,
                 NormalRows::entry_width(f.structural),
             ),
-        );
-        let extra = sum(extra, border_req.unaligned_bytes_required());
+            border_req.unaligned_bytes_required(),
+        ]
+        .into_iter()
+        .fold(0, sum);
         budget(extra, ctl)?;
         dense.sort_unstable();
         let mut excluded = dense.iter().copied().peekable();
-        let mut assembly = f.logical_row.len() as f64;
-        let mut largest_clique = 0;
+        let (mut assembly, mut largest_clique) = (f.logical_row.len() as f64, 0);
         for (j, span) in f.structural.start.windows(2).enumerate() {
             if excluded.next_if_eq(&j).is_none() {
-                let degree = span[1] - span[0];
-                largest_clique = largest_clique.max(degree);
-                let d = degree as f64;
+                let deg = span[1] - span[0];
+                largest_clique = largest_clique.max(deg);
+                let d = deg as f64;
                 assembly += d + d * (d + 1.0);
             }
         }
@@ -1838,14 +2699,14 @@ impl NormalLayout {
         })
     }
 
+    /// Forward and backward sweeps, one ordinary RHS plus k columns of W.
     fn solve_work(&self, fill: usize) -> f64 {
-        // Forward and backward sweeps, one ordinary RHS plus k columns of W.
         4.0 * fill as f64 * (1 + self.dense.len()) as f64
     }
 
+    /// Even perfect ordering must eliminate the largest retained clique.
+    /// Outside it each of the remaining columns has at least a diagonal.
     fn lower_bound(&self, m: usize) -> f64 {
-        // Even perfect ordering must eliminate the largest retained clique.
-        // Outside it each of the remaining columns has at least a diagonal.
         let d = self.largest_clique as f64;
         self.assembly_and_border
             + self.solve_work(m)
@@ -1864,11 +2725,11 @@ impl NormalPlan {
     fn analyze(f: Form<'_>, layout: &NormalLayout, ctl: &Control<'_>) -> Result<Self, KktError> {
         // All original diagonals and the largest clique must reach SparsePlan.
         let d = layout.largest_clique;
-        let off_diagonal = (d as u128 * d.saturating_sub(1) as u128 / 2)
+        let off_diag = (d as u128 * d.saturating_sub(1) as u128 / 2)
             .try_into()
             .unwrap_or(usize::MAX);
         budget(
-            SparsePlan::minimum_bytes(f.num_rows(), sum(f.num_rows(), off_diagonal), layout.extra),
+            SparsePlan::minimum_bytes(f.num_rows(), sum(f.num_rows(), off_diag), layout.extra),
             ctl,
         )?;
         let mut is_dense = vec![false; f.structural.cols];
@@ -1941,12 +2802,13 @@ impl<'a> NormalEquationsKkt<'a> {
             && m * m * 8 <= ctl.max_bytes / 16
         {
             let mut excluded = dense.iter().copied().peekable();
-            let mut cols = Vec::with_capacity(f.structural.cols.saturating_sub(dense.len()));
-            for j in 0..f.structural.cols {
-                if excluded.next_if_eq(&j).is_none() && f.structural.start[j] < f.structural.start[j + 1] {
-                    cols.push(j as u32);
-                }
-            }
+            let cols = (0..f.structural.cols)
+                .filter(|&j| {
+                    excluded.next_if_eq(&j).is_none()
+                        && f.structural.start[j] < f.structural.start[j + 1]
+                })
+                .map(|j| j as u32)
+                .collect();
             (cols, vec![0.0_f64; m * m])
         } else {
             (Vec::new(), Vec::new())
@@ -1968,12 +2830,7 @@ impl<'a> NormalEquationsKkt<'a> {
                     .map(|(&i, &v)| (inverse[i as usize] as u32, v))
                     .collect();
                 pairs.sort_unstable_by_key(|&(r, _)| r);
-                let mut row = Vec::with_capacity(pairs.len());
-                let mut coefficients = Vec::with_capacity(pairs.len());
-                for (r, v) in pairs {
-                    row.push(r);
-                    coefficients.push(v);
-                }
+                let (row, coefficients): (Vec<u32>, Vec<f64>) = pairs.into_iter().unzip();
                 let scaled = vec![0.0; row.len()];
                 BorderColumn {
                     variable: j,
@@ -1999,6 +2856,8 @@ impl<'a> NormalEquationsKkt<'a> {
             refinement: Refinement::new(f),
             solve_state: NormalSolve {
                 form: f,
+                csr: (threads > 1 && f.structural.row.len() >= PARALLEL_SPMV_NNZ)
+                    .then(|| CsrMatrix::from_csc(f.structural)),
                 sparse,
                 dense,
                 d: vec![0.0; f.num_vars()],
@@ -2009,45 +2868,39 @@ impl<'a> NormalEquationsKkt<'a> {
                     .map_err(|_| failed("border workspace allocation failed"))?,
                 threads,
             },
+            prof: KktProf {
+                kind: "NE",
+                ..Default::default()
+            },
         })
     }
 
     fn assemble(&mut self, ctl: &Control<'_>) -> Result<(), KktError> {
-        let a = self.form.structural;
-        let d = &self.solve_state.d;
+        let (a, d) = (self.form.structural, &self.solve_state.d);
         let sparse = &mut self.solve_state.sparse;
-        let values = &mut sparse.values;
-        let pattern = &self.pattern;
-        let rows = &self.rows;
-        let dest = &self.dest;
+        let (values, pattern, rows, dest) =
+            (&mut sparse.values, &self.pattern, &self.rows, &self.dest);
         if !self.col_major_gram.is_empty() && ctl.threads <= 1 {
-            let m = pattern.dim;
-            let gram = &mut self.col_major_gram;
+            let (m, gram) = (pattern.dim, &mut self.col_major_gram);
             gram.fill(0.0);
             for (step, &j_u32) in self.col_major_cols.iter().enumerate() {
                 if (step & 255) == 0 {
                     check_stop(ctl)?;
                 }
                 let j = j_u32 as usize;
-                let dj = d[j];
-                let beg = a.start[j];
-                let end = a.start[j + 1];
-                let rows_j = &a.row[beg..end];
-                let vals_j = &a.value[beg..end];
-                let len = rows_j.len();
-                for p in 0..len {
-                    let rp = rows_j[p] as usize;
-                    let scale = vals_j[p] * dj;
+                let (beg, end) = (a.start[j], a.start[j + 1]);
+                let (rows_j, vals_j, dj) = (&a.row[beg..end], &a.value[beg..end], d[j]);
+                for p in 0..rows_j.len() {
+                    let (rp, scale) = (rows_j[p] as usize, vals_j[p] * dj);
                     let dst = &mut gram[rp * m..rp * m + m];
                     let mut q = p;
-                    while q + 4 <= len {
-                        dst[rows_j[q] as usize] += scale * vals_j[q];
-                        dst[rows_j[q + 1] as usize] += scale * vals_j[q + 1];
-                        dst[rows_j[q + 2] as usize] += scale * vals_j[q + 2];
-                        dst[rows_j[q + 3] as usize] += scale * vals_j[q + 3];
+                    while q + 4 <= rows_j.len() {
+                        for o in 0..4 {
+                            dst[rows_j[q + o] as usize] += scale * vals_j[q + o];
+                        }
                         q += 4;
                     }
-                    while q < len {
+                    while q < rows_j.len() {
                         dst[rows_j[q] as usize] += scale * vals_j[q];
                         q += 1;
                     }
@@ -2079,11 +2932,10 @@ impl<'a> NormalEquationsKkt<'a> {
             } else {
                 self.lanes
                     .par_chunks_mut(group)
-                    .try_for_each(|lanes| lanes.iter_mut().try_for_each(assemble))?;
+                    .try_for_each(|l| l.iter_mut().try_for_each(assemble))?;
             }
             for lane in &self.lanes {
-                let offset = pattern.ptr[lane.first];
-                dest.scatter_slice(offset, &lane.values, values);
+                dest.scatter_slice(pattern.ptr[lane.first], &lane.values, values);
             }
         }
         for (&p, &i) in sparse.diagonal_slots.iter().zip(&sparse.permutation) {
@@ -2105,8 +2957,7 @@ impl<'a> NormalEquationsKkt<'a> {
 
 impl NormalSolve<'_> {
     fn build_border(&mut self, ctl: &Control<'_>) -> Result<(), KktError> {
-        let m = self.form.num_rows();
-        let k = self.dense.len();
+        let (m, k) = (self.form.num_rows(), self.dense.len());
         if k == 0 {
             return Ok(());
         }
@@ -2131,47 +2982,35 @@ impl NormalSolve<'_> {
         // Stream one W column at a time; compute only the lower triangle of the
         // symmetric Gram matrix (dense_llt reads only the lower triangle).
         if ctl.threads > 1 && k >= 16 {
-            let dense = &self.dense;
-            let w_all = &self.w;
-            self.border_l
-                .par_col_iter_mut()
-                .enumerate()
-                .try_for_each(|(c, mut col_out)| -> Result<(), KktError> {
+            let (dense, w_all) = (&self.dense, &self.w);
+            self.border_l.par_col_iter_mut().enumerate().try_for_each(
+                |(c, mut col_out)| -> Result<(), KktError> {
                     check_stop(ctl)?;
                     let w = &w_all[c * m..(c + 1) * m];
-                    for (offset, col) in dense[c..].iter().enumerate() {
-                        let r = c + offset;
+                    for (off, col) in dense[c..].iter().enumerate() {
                         let v = col.dot(w);
                         if !v.is_finite() {
                             return Err(failed("nonfinite Woodbury Schur complement"));
                         }
-                        col_out[r] = v;
+                        col_out[c + off] = v;
                     }
                     Ok(())
-                })?;
+                },
+            )?;
         } else {
             let mut c = 0;
             while c + 4 <= k {
                 check_stop(ctl)?;
-                let w0 = &self.w[c * m..(c + 1) * m];
-                let w1 = &self.w[(c + 1) * m..(c + 2) * m];
-                let w2 = &self.w[(c + 2) * m..(c + 3) * m];
-                let w3 = &self.w[(c + 3) * m..(c + 4) * m];
-                for (offset, col) in self.dense[c..].iter().enumerate() {
-                    let r = c + offset;
-                    let vs = col.dot4(w0, w1, w2, w3);
+                let ws = std::array::from_fn::<_, 4, _>(|o| &self.w[(c + o) * m..(c + o + 1) * m]);
+                for (off, col) in self.dense[c..].iter().enumerate() {
+                    let (r, vs) = (c + off, col.dot_n(ws));
                     if vs.iter().any(|v| !v.is_finite()) {
                         return Err(failed("nonfinite Woodbury Schur complement"));
                     }
-                    self.border_l[(r, c)] = vs[0];
-                    if r >= c + 1 {
-                        self.border_l[(r, c + 1)] = vs[1];
-                    }
-                    if r >= c + 2 {
-                        self.border_l[(r, c + 2)] = vs[2];
-                    }
-                    if r >= c + 3 {
-                        self.border_l[(r, c + 3)] = vs[3];
+                    for o in 0..4 {
+                        if r >= c + o {
+                            self.border_l[(r, c + o)] = vs[o];
+                        }
                     }
                 }
                 c += 4;
@@ -2179,13 +3018,12 @@ impl NormalSolve<'_> {
             for col_idx in c..k {
                 check_stop(ctl)?;
                 let w = &self.w[col_idx * m..(col_idx + 1) * m];
-                for (offset, col) in self.dense[col_idx..].iter().enumerate() {
-                    let r = col_idx + offset;
+                for (off, col) in self.dense[col_idx..].iter().enumerate() {
                     let v = col.dot(w);
                     if !v.is_finite() {
                         return Err(failed("nonfinite Woodbury Schur complement"));
                     }
-                    self.border_l[(r, col_idx)] = v;
+                    self.border_l[(col_idx + off, col_idx)] = v;
                 }
             }
         }
@@ -2210,75 +3048,81 @@ impl NormalSolve<'_> {
         dx: &mut [f64],
         dy: &mut [f64],
         ctl: &Control<'_>,
-    ) -> Result<(), KktError> {
-        dy.copy_from_slice(ry);
-        let a = self.form.structural;
-        let m = dy.len();
-        let row_tasks = spmv_row_tasks(m, a.cols, a.row.len(), ctl.threads);
-        if row_tasks > 1 {
-            let chunk_cols = a.cols.div_ceil(row_tasks);
-            let d_vec = &self.d;
-            let partials: Vec<Vec<f64>> = (0..row_tasks)
-                .into_par_iter()
-                .map(|task| -> Result<Vec<f64>, KktError> {
-                    let start = task * chunk_cols;
-                    let end = (start + chunk_cols).min(a.cols);
-                    let mut local = vec![0.0; m];
-                    for (offset, j) in (start..end).enumerate() {
-                        if offset % 256 == 0 {
+    ) -> Result<f64, KktError> {
+        let (a, m, d_vec) = (self.form.structural, dy.len(), &self.d);
+        if ctl.threads > 1
+            && let Some(ref csr) = self.csr
+        {
+            let w = ctl.threads.min(rayon::current_num_threads()).max(1);
+            let chunk_rows = (m / (w * 4)).clamp(64, 4096);
+            dy.par_chunks_mut(chunk_rows).enumerate().try_for_each(
+                |(ci, dy_ch)| -> Result<(), KktError> {
+                    check_stop(ctl)?;
+                    let base = ci * chunk_rows;
+                    for (off, out) in dy_ch.iter_mut().enumerate() {
+                        let i = base + off;
+                        let mut acc = ry[i];
+                        let (s, e) = (csr.row_ptr[i], csr.row_ptr[i + 1]);
+                        for (&j, &v) in csr.col_idx[s..e].iter().zip(&csr.value[s..e]) {
+                            acc = v.mul_add(d_vec[j as usize] * rx[j as usize], acc);
+                        }
+                        *out = acc;
+                    }
+                    Ok(())
+                },
+            )?;
+        } else {
+            dy.copy_from_slice(ry);
+            let row_tasks = spmv_row_tasks(m, a.cols, a.row.len(), ctl.threads);
+            let accum_cols =
+                |cols: std::ops::Range<usize>, dst: &mut [f64]| -> Result<(), KktError> {
+                    for (off, j) in cols.enumerate() {
+                        if off % 256 == 0 {
                             check_stop(ctl)?;
                         }
                         let scale = d_vec[j] * rx[j];
-                        if scale == 0.0 {
-                            continue;
-                        }
-                        let (s, e) = (a.start[j], a.start[j + 1]);
-                        for (&i, &v) in a.row[s..e].iter().zip(&a.value[s..e]) {
-                            local[i as usize] += v * scale;
+                        if scale != 0.0 {
+                            let (s, e) = (a.start[j], a.start[j + 1]);
+                            for (&i, &v) in a.row[s..e].iter().zip(&a.value[s..e]) {
+                                dst[i as usize] += v * scale;
+                            }
                         }
                     }
-                    Ok(local)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            for local in &partials {
-                for (dst, &src) in dy.iter_mut().zip(local) {
-                    *dst += src;
+                    Ok(())
+                };
+            if row_tasks > 1 {
+                let chunk_cols = a.cols.div_ceil(row_tasks);
+                let partials: Vec<Vec<f64>> = (0..row_tasks)
+                    .into_par_iter()
+                    .map(|task| {
+                        let mut loc = vec![0.0; m];
+                        let start = task * chunk_cols;
+                        accum_cols(start..(start + chunk_cols).min(a.cols), &mut loc)?;
+                        Ok(loc)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                for loc in &partials {
+                    for (dst, &src) in dy.iter_mut().zip(loc) {
+                        *dst += src;
+                    }
                 }
+            } else {
+                accum_cols(0..a.cols, dy)?;
             }
-            for (k, &r) in self.form.logical_row.iter().enumerate() {
-                let j = a.cols + k;
-                dy[r as usize] += self.d[j] * rx[j];
-            }
-        } else {
-            let a_row = a.row;
-            let a_val = a.value;
-            let d_vec = &self.d;
-            for (j, span) in a.start.windows(2).enumerate() {
-                if j % 256 == 0 {
-                    check_stop(ctl)?;
-                }
-                let scale = d_vec[j] * rx[j];
-                if scale == 0.0 {
-                    continue;
-                }
-                let (s, e) = (span[0], span[1]);
-                for (&i, &v) in a_row[s..e].iter().zip(&a_val[s..e]) {
-                    dy[i as usize] += v * scale;
-                }
-            }
-            for (k, &r) in self.form.logical_row.iter().enumerate() {
-                let j = a.cols + k;
-                dy[r as usize] += d_vec[j] * rx[j];
-            }
+        }
+        for (k, &r) in self.form.logical_row.iter().enumerate() {
+            let j = a.cols + k;
+            dy[r as usize] += d_vec[j] * rx[j];
         }
         check_stop(ctl)?;
         let y = &mut self.sparse.rhs;
         for (v, &i) in y.iter_mut().zip(&self.sparse.permutation) {
             *v = dy[i];
         }
+        let t_tri = ipm_profile_enabled().then(Instant::now);
         self.sparse.numeric.solve(y, m, 1);
-        let k = self.dense.len();
-        let t = &mut self.border_rhs;
+        let tri_secs = t_tri.map_or(0.0, |t| t.elapsed().as_secs_f64());
+        let (k, t) = (self.dense.len(), &mut self.border_rhs);
         if ctl.threads > 1 && k >= 16 && m >= 4_096 {
             let y_ref: &[f64] = y;
             t.par_iter_mut()
@@ -2305,77 +3149,52 @@ impl NormalSolve<'_> {
             // Keep the output tile in L1 across border columns. Each W slice
             // is contiguous and each row sees corrections in the same order.
             const TILE_ROWS: usize = 1024;
-            if ctl.threads > 1 && k >= 16 && m >= 4_096 {
-                let w_all = &self.w;
-                let t_ref: &[f64] = t;
-                y.par_chunks_mut(TILE_ROWS)
-                    .enumerate()
-                    .try_for_each(|(tile, ys)| -> Result<(), KktError> {
-                        check_stop(ctl)?;
-                        let first = tile * TILE_ROWS;
-                        for (w, &v) in w_all.chunks_exact(m).zip(t_ref.iter()) {
-                            for (yi, &wi) in ys.iter_mut().zip(&w[first..]) {
-                                *yi -= wi * v;
-                            }
-                        }
-                        Ok(())
-                    })?;
-            } else {
-                for (tile, ys) in y.chunks_mut(TILE_ROWS).enumerate() {
-                    check_stop(ctl)?;
-                    let first = tile * TILE_ROWS;
-                    for (w, &v) in self.w.chunks_exact(m).zip(t.iter()) {
-                        for (yi, &wi) in ys.iter_mut().zip(&w[first..]) {
-                            *yi -= wi * v;
-                        }
+            let (w_all, t_ref): (&[f64], &[f64]) = (&self.w, t);
+            let apply_tile = |(tile, ys): (usize, &mut [f64])| -> Result<(), KktError> {
+                check_stop(ctl)?;
+                let first = tile * TILE_ROWS;
+                for (w, &v) in w_all.chunks_exact(m).zip(t_ref) {
+                    for (yi, &wi) in ys.iter_mut().zip(&w[first..]) {
+                        *yi -= wi * v;
                     }
                 }
+                Ok(())
+            };
+            if ctl.threads > 1 && k >= 16 && m >= 4_096 {
+                y.par_chunks_mut(TILE_ROWS)
+                    .enumerate()
+                    .try_for_each(apply_tile)?;
+            } else {
+                y.chunks_mut(TILE_ROWS)
+                    .enumerate()
+                    .try_for_each(apply_tile)?;
             }
         }
         for (&v, &i) in y.iter().zip(&self.sparse.permutation) {
             dy[i] = v;
         }
         let (dx_struct, dx_log) = dx.split_at_mut(a.cols);
+        let recover = |base: usize, out_ch: &mut [f64]| {
+            for (off, out) in out_ch.iter_mut().enumerate() {
+                let j = base + off;
+                let (s, e) = (a.start[j], a.start[j + 1]);
+                let mut v = -rx[j];
+                for (&i, &val) in a.row[s..e].iter().zip(&a.value[s..e]) {
+                    v += val * dy[i as usize];
+                }
+                *out = d_vec[j] * v;
+            }
+        };
         if ctl.threads > 1 && a.row.len() >= PARALLEL_SPMV_NNZ {
-            let a_start = a.start;
-            let a_row = a.row;
-            let a_val = a.value;
-            let d_vec = &self.d;
-            let dy_ref: &[f64] = dy;
             let chunk_cols = (dx_struct.len()
                 / (ctl.threads.min(rayon::current_num_threads()) * 4))
                 .clamp(64, 4096);
             dx_struct
                 .par_chunks_mut(chunk_cols)
                 .enumerate()
-                .for_each(|(chunk_idx, dx_chunk)| {
-                    let base = chunk_idx * chunk_cols;
-                    for (offset, out) in dx_chunk.iter_mut().enumerate() {
-                        let j = base + offset;
-                        let (s, e) = (a_start[j], a_start[j + 1]);
-                        let mut v = -rx[j];
-                        for (&i, &val) in a_row[s..e].iter().zip(&a_val[s..e]) {
-                            v += val * dy_ref[i as usize];
-                        }
-                        *out = d_vec[j] * v;
-                    }
-                });
+                .for_each(|(ci, ch)| recover(ci * chunk_cols, ch));
         } else {
-            let a_row = a.row;
-            let a_val = a.value;
-            let d_vec = &self.d;
-            for ((out, span), (&r, &d)) in dx_struct
-                .iter_mut()
-                .zip(a.start.windows(2))
-                .zip(rx[..a.cols].iter().zip(&d_vec[..a.cols]))
-            {
-                let (s, e) = (span[0], span[1]);
-                let mut v = -r;
-                for (&i, &val) in a_row[s..e].iter().zip(&a_val[s..e]) {
-                    v += val * dy[i as usize];
-                }
-                *out = d * v;
-            }
+            recover(0, dx_struct);
         }
         for ((out, &r), (&d, &row)) in dx_log
             .iter_mut()
@@ -2384,8 +3203,36 @@ impl NormalSolve<'_> {
         {
             *out = d * (dy[row as usize] - r);
         }
-        Ok(())
+        Ok(tri_secs)
     }
+}
+
+fn validate_solve_ready(required: usize, ready: bool, ctl: &Control<'_>) -> Result<(), KktError> {
+    budget(required, ctl)?;
+    if !ready {
+        return Err(failed("refactor must succeed before solve"));
+    }
+    Ok(())
+}
+
+fn validate_rhs(
+    f: Form<'_>,
+    rx: &[f64],
+    ry: &[f64],
+    dx: &[f64],
+    dy: &[f64],
+    ctl: &Control<'_>,
+) -> Result<(), KktError> {
+    check_stop(ctl)?;
+    if rx.len() != f.num_vars()
+        || dx.len() != rx.len()
+        || ry.len() != f.num_rows()
+        || dy.len() != ry.len()
+        || rx.iter().chain(ry).any(|v| !v.is_finite())
+    {
+        return Err(failed("invalid Newton RHS or output dimensions"));
+    }
+    Ok(())
 }
 
 impl NewtonSystem for NormalEquationsKkt<'_> {
@@ -2406,14 +3253,21 @@ impl NewtonSystem for NormalEquationsKkt<'_> {
                 ));
             }
         }
+        let t_asm = Instant::now();
         self.assemble(ctl)?;
+        self.prof.t_assemble += t_asm.elapsed().as_secs_f64();
         let state = &mut self.solve_state;
+        let t_fac = Instant::now();
         let changed = state
             .sparse
             .regularize(0, |i| self.diagonal_base[i] + reg.dual, ctl)?;
+        self.prof.t_factor += t_fac.elapsed().as_secs_f64();
+        self.prof.n_factor_retries += usize::from(changed > 0);
+        let t_brd = Instant::now();
         state.build_border(ctl)?;
-        self.reg = reg;
-        self.ready = true;
+        self.prof.t_border += t_brd.elapsed().as_secs_f64();
+        self.prof.n_refactor += 1;
+        (self.reg, self.ready) = (reg, true);
         Ok(FactorStats {
             nnz_l: state.sparse.nnz_l,
             pivot_perturbations: changed,
@@ -2421,6 +3275,7 @@ impl NewtonSystem for NormalEquationsKkt<'_> {
             used_augmented: false,
         })
     }
+
     fn solve(
         &mut self,
         rx: &[f64],
@@ -2429,10 +3284,7 @@ impl NewtonSystem for NormalEquationsKkt<'_> {
         dy: &mut [f64],
         ctl: &Control<'_>,
     ) -> Result<SolveStats, KktError> {
-        budget(self.solve_state.sparse.required, ctl)?;
-        if !self.ready {
-            return Err(failed("refactor must succeed before solve"));
-        }
+        validate_solve_ready(self.solve_state.sparse.required, self.ready, ctl)?;
         refine(
             self.form,
             &self.diag,
@@ -2444,9 +3296,10 @@ impl NewtonSystem for NormalEquationsKkt<'_> {
             dy,
             ctl,
             &mut self.refinement,
-            |rx, ry, dx, dy| self.solve_state.direct(rx, ry, dx, dy, ctl),
+            |rx, ry, dx, dy| self.solve_state.direct(rx, ry, dx, dy, ctl).map(|_| ()),
         )
     }
+
     fn solve_direct(
         &mut self,
         rx: &[f64],
@@ -2455,20 +3308,16 @@ impl NewtonSystem for NormalEquationsKkt<'_> {
         dy: &mut [f64],
         ctl: &Control<'_>,
     ) -> Result<(), KktError> {
-        budget(self.solve_state.sparse.required, ctl)?;
-        if !self.ready {
-            return Err(failed("refactor must succeed before solve"));
+        validate_solve_ready(self.solve_state.sparse.required, self.ready, ctl)?;
+        validate_rhs(self.form, rx, ry, dx, dy, ctl)?;
+        let t_dir = Instant::now();
+        let r = self.solve_state.direct(rx, ry, dx, dy, ctl);
+        self.prof.t_direct += t_dir.elapsed().as_secs_f64();
+        if let Ok(tri) = r {
+            self.prof.t_direct_tri += tri;
         }
-        check_stop(ctl)?;
-        if rx.len() != self.form.num_vars()
-            || dx.len() != rx.len()
-            || ry.len() != self.form.num_rows()
-            || dy.len() != ry.len()
-            || rx.iter().chain(ry).any(|v| !v.is_finite())
-        {
-            return Err(failed("invalid Newton RHS or output dimensions"));
-        }
-        self.solve_state.direct(rx, ry, dx, dy, ctl)
+        self.prof.n_direct += 1;
+        r.map(|_| ())
     }
 }
 
@@ -2481,7 +3330,9 @@ pub struct AugmentedKkt<'a> {
     reg: Reg,
     refinement: Refinement,
     ready: bool,
+    prof: KktProf,
 }
+
 impl<'a> AugmentedKkt<'a> {
     pub fn analyze(f: Form<'a>, opt: &KktOptions, ctl: &Control<'_>) -> Result<Self, KktError> {
         validate(f, opt, ctl)?;
@@ -2496,8 +3347,7 @@ impl<'a> AugmentedKkt<'a> {
             .ok_or_else(|| failed("KKT dimension overflow"))?;
         let nnz = sum(dim, sum(f.structural.row.len(), f.logical_row.len()));
         budget(SparsePlan::minimum_bytes(dim, nnz, common_bytes(f)), ctl)?;
-        let mut ptr = Vec::with_capacity(dim + 1);
-        let mut row = Vec::with_capacity(nnz);
+        let (mut ptr, mut row) = (Vec::with_capacity(dim + 1), Vec::with_capacity(nnz));
         ptr.push(0);
         for j in 0..dim {
             check_stop(ctl)?;
@@ -2542,9 +3392,40 @@ impl<'a> AugmentedKkt<'a> {
             reg: Reg::default(),
             refinement: Refinement::new(f),
             ready: false,
+            prof: KktProf {
+                kind: "AUG",
+                ..Default::default()
+            },
         })
     }
+
+    fn direct_sparse(
+        sparse: &mut SparseFactor,
+        rx: &[f64],
+        ry: &[f64],
+        dx: &mut [f64],
+        dy: &mut [f64],
+        ctl: &Control<'_>,
+    ) -> Result<f64, KktError> {
+        let n = rx.len();
+        for (v, &j) in sparse.rhs.iter_mut().zip(&sparse.permutation) {
+            *v = if j < n { rx[j] } else { ry[j - n] };
+        }
+        let t_tri = ipm_profile_enabled().then(Instant::now);
+        sparse.numeric.solve(&mut sparse.rhs, n + ry.len(), 1);
+        let tri = t_tri.map_or(0.0, |t| t.elapsed().as_secs_f64());
+        for (&v, &j) in sparse.rhs.iter().zip(&sparse.permutation) {
+            if j < n {
+                dx[j] = v;
+            } else {
+                dy[j - n] = v;
+            }
+        }
+        check_stop(ctl)?;
+        Ok(tri)
+    }
 }
+
 impl NewtonSystem for AugmentedKkt<'_> {
     fn refactor(
         &mut self,
@@ -2556,11 +3437,14 @@ impl NewtonSystem for AugmentedKkt<'_> {
         budget(self.sparse.required, ctl)?;
         diagonal(h, &mut self.diag, reg)?;
         let n = self.diag.len();
+        let t_fac = Instant::now();
         let changed =
             self.sparse
                 .regularize(n, |i| if i < n { -self.diag[i] } else { reg.dual }, ctl)?;
-        self.reg = reg;
-        self.ready = true;
+        self.prof.t_factor += t_fac.elapsed().as_secs_f64();
+        self.prof.n_factor_retries += usize::from(changed > 0);
+        self.prof.n_refactor += 1;
+        (self.reg, self.ready) = (reg, true);
         Ok(FactorStats {
             nnz_l: self.sparse.nnz_l,
             pivot_perturbations: changed,
@@ -2568,6 +3452,7 @@ impl NewtonSystem for AugmentedKkt<'_> {
             used_augmented: true,
         })
     }
+
     fn solve(
         &mut self,
         rx: &[f64],
@@ -2576,10 +3461,7 @@ impl NewtonSystem for AugmentedKkt<'_> {
         dy: &mut [f64],
         ctl: &Control<'_>,
     ) -> Result<SolveStats, KktError> {
-        budget(self.sparse.required, ctl)?;
-        if !self.ready {
-            return Err(failed("refactor must succeed before solve"));
-        }
+        validate_solve_ready(self.sparse.required, self.ready, ctl)?;
         let sparse = &mut self.sparse;
         refine(
             self.form,
@@ -2592,23 +3474,10 @@ impl NewtonSystem for AugmentedKkt<'_> {
             dy,
             ctl,
             &mut self.refinement,
-            |rx, ry, dx, dy| {
-                let n = rx.len();
-                for (v, &j) in sparse.rhs.iter_mut().zip(&sparse.permutation) {
-                    *v = if j < n { rx[j] } else { ry[j - n] };
-                }
-                sparse.numeric.solve(&mut sparse.rhs, n + ry.len(), 1);
-                for (&v, &j) in sparse.rhs.iter().zip(&sparse.permutation) {
-                    if j < n {
-                        dx[j] = v;
-                    } else {
-                        dy[j - n] = v;
-                    }
-                }
-                check_stop(ctl)
-            },
+            |rx, ry, dx, dy| Self::direct_sparse(sparse, rx, ry, dx, dy, ctl).map(|_| ()),
         )
     }
+
     fn solve_direct(
         &mut self,
         rx: &[f64],
@@ -2617,37 +3486,19 @@ impl NewtonSystem for AugmentedKkt<'_> {
         dy: &mut [f64],
         ctl: &Control<'_>,
     ) -> Result<(), KktError> {
-        budget(self.sparse.required, ctl)?;
-        if !self.ready {
-            return Err(failed("refactor must succeed before solve"));
-        }
-        check_stop(ctl)?;
-        if rx.len() != self.form.num_vars()
-            || dx.len() != rx.len()
-            || ry.len() != self.form.num_rows()
-            || dy.len() != ry.len()
-            || rx.iter().chain(ry).any(|v| !v.is_finite())
-        {
-            return Err(failed("invalid Newton RHS or output dimensions"));
-        }
-        let n = rx.len();
-        for (v, &j) in self.sparse.rhs.iter_mut().zip(&self.sparse.permutation) {
-            *v = if j < n { rx[j] } else { ry[j - n] };
-        }
-        self.sparse.numeric.solve(&mut self.sparse.rhs, n + ry.len(), 1);
-        for (&v, &j) in self.sparse.rhs.iter().zip(&self.sparse.permutation) {
-            if j < n {
-                dx[j] = v;
-            } else {
-                dy[j - n] = v;
-            }
-        }
-        check_stop(ctl)
+        validate_solve_ready(self.sparse.required, self.ready, ctl)?;
+        validate_rhs(self.form, rx, ry, dx, dy, ctl)?;
+        let t_dir = Instant::now();
+        let tri = Self::direct_sparse(&mut self.sparse, rx, ry, dx, dy, ctl)?;
+        self.prof.t_direct_tri += tri;
+        self.prof.t_direct += t_dir.elapsed().as_secs_f64();
+        self.prof.n_direct += 1;
+        Ok(())
     }
 }
 
-// The correction doubles as the candidate iterate, so a rejected step
-// leaves the last accepted output intact without saving a second copy.
+/// The correction doubles as the candidate iterate, so a rejected step
+/// leaves the last accepted output intact without saving a second copy.
 struct Refinement {
     ex: Vec<f64>,
     ey: Vec<f64>,
@@ -2668,7 +3519,7 @@ impl Refinement {
     }
 }
 
-// Componentwise backward error of both blocks, including all dense columns.
+/// Componentwise backward error of both blocks, including all dense columns.
 #[allow(clippy::too_many_arguments)]
 fn residual(
     f: Form<'_>,
@@ -2696,43 +3547,49 @@ fn residual(
         ey[i] = (-reg.dual).mul_add(dy[i], ry[i]);
         sy[i] = ry[i].abs() + (reg.dual * dy[i]).abs();
     }
-    let mut worst = 0.0_f64;
-    let a = f.structural;
-    let m = ry.len();
+    let (a, m) = (f.structural, ry.len());
+    let eval_chunk = |base: usize,
+                      ex_ch: &mut [f64],
+                      ey_dst: &mut [f64],
+                      sy_dst: &mut [f64]|
+     -> Result<f64, KktError> {
+        let mut loc_worst = 0.0_f64;
+        for (off, ex_j) in ex_ch.iter_mut().enumerate() {
+            if off % 256 == 0 {
+                check_stop(ctl)?;
+            }
+            let j = base + off;
+            let mut r = diag[j].mul_add(dx[j], rx[j]);
+            let mut scale = rx[j].abs() + (diag[j] * dx[j]).abs();
+            for p in a.start[j]..a.start[j + 1] {
+                let (i, v) = (a.row[p] as usize, a.value[p]);
+                r = (-v).mul_add(dy[i], r);
+                ey_dst[i] = (-v).mul_add(dx[j], ey_dst[i]);
+                scale += (v * dy[i]).abs();
+                sy_dst[i] += (v * dx[j]).abs();
+            }
+            *ex_j = r;
+            loc_worst = loc_worst.max(relative(r, scale));
+        }
+        Ok(loc_worst)
+    };
     let row_tasks = spmv_row_tasks(m, a.cols, a.row.len(), ctl.threads);
-    if row_tasks > 1 {
+    let mut worst = if row_tasks > 1 {
         let chunk_cols = a.cols.div_ceil(row_tasks);
-        let partials: Vec<(Vec<f64>, Vec<f64>, f64)> = ex[..a.cols]
+        let partials = ex[..a.cols]
             .par_chunks_mut(chunk_cols)
             .enumerate()
-            .map(|(chunk_idx, ex_chunk)| -> Result<(Vec<f64>, Vec<f64>, f64), KktError> {
-                let base = chunk_idx * chunk_cols;
-                let mut ey_loc = vec![0.0; m];
-                let mut sy_loc = vec![0.0; m];
-                let mut local_worst = 0.0_f64;
-                for (offset, ex_j) in ex_chunk.iter_mut().enumerate() {
-                    if offset % 256 == 0 {
-                        check_stop(ctl)?;
-                    }
-                    let j = base + offset;
-                    let mut r = diag[j].mul_add(dx[j], rx[j]);
-                    let mut scale = rx[j].abs() + (diag[j] * dx[j]).abs();
-                    for p in a.start[j]..a.start[j + 1] {
-                        let i = a.row[p] as usize;
-                        let v = a.value[p];
-                        r = (-v).mul_add(dy[i], r);
-                        ey_loc[i] = (-v).mul_add(dx[j], ey_loc[i]);
-                        scale += (v * dy[i]).abs();
-                        sy_loc[i] += (v * dx[j]).abs();
-                    }
-                    *ex_j = r;
-                    local_worst = local_worst.max(relative(r, scale));
-                }
-                Ok((ey_loc, sy_loc, local_worst))
-            })
+            .map(
+                |(ci, ex_ch)| -> Result<(Vec<f64>, Vec<f64>, f64), KktError> {
+                    let (mut ey_loc, mut sy_loc) = (vec![0.0; m], vec![0.0; m]);
+                    let w = eval_chunk(ci * chunk_cols, ex_ch, &mut ey_loc, &mut sy_loc)?;
+                    Ok((ey_loc, sy_loc, w))
+                },
+            )
             .collect::<Result<Vec<_>, _>>()?;
-        for (ey_loc, sy_loc, local_worst) in &partials {
-            worst = worst.max(*local_worst);
+        let mut w = 0.0_f64;
+        for (ey_loc, sy_loc, lw) in &partials {
+            w = w.max(*lw);
             for (dst, &src) in ey.iter_mut().zip(ey_loc) {
                 *dst += src;
             }
@@ -2740,34 +3597,18 @@ fn residual(
                 *dst += src;
             }
         }
-        for (k, &row_idx) in f.logical_row.iter().enumerate() {
-            let j = a.cols + k;
-            let i = row_idx as usize;
-            let mut r = diag[j].mul_add(dx[j], rx[j]);
-            let mut scale = rx[j].abs() + (diag[j] * dx[j]).abs();
-            r -= dy[i];
-            ey[i] -= dx[j];
-            scale += dy[i].abs();
-            sy[i] += dx[j].abs();
-            ex[j] = r;
-            worst = worst.max(relative(r, scale));
-        }
+        w
     } else {
-        for j in 0..rx.len() {
-            if j % 256 == 0 {
-                check_stop(ctl)?;
-            }
-            let mut r = diag[j].mul_add(dx[j], rx[j]);
-            let mut scale = rx[j].abs() + (diag[j] * dx[j]).abs();
-            column(f, j, |i, v| {
-                r = (-v).mul_add(dy[i], r);
-                ey[i] = (-v).mul_add(dx[j], ey[i]);
-                scale += (v * dy[i]).abs();
-                sy[i] += (v * dx[j]).abs();
-            });
-            ex[j] = r;
-            worst = worst.max(relative(r, scale));
-        }
+        eval_chunk(0, &mut ex[..a.cols], ey, sy)?
+    };
+    for (k, &row_idx) in f.logical_row.iter().enumerate() {
+        let (j, i) = (a.cols + k, row_idx as usize);
+        let r = diag[j].mul_add(dx[j], rx[j]) - dy[i];
+        let scale = rx[j].abs() + (diag[j] * dx[j]).abs() + dy[i].abs();
+        ey[i] -= dx[j];
+        sy[i] += dx[j].abs();
+        ex[j] = r;
+        worst = worst.max(relative(r, scale));
     }
     for (&r, &scale) in ey.iter().zip(sy.iter()) {
         worst = worst.max(relative(r, scale));
@@ -2789,15 +3630,7 @@ fn refine(
     work: &mut Refinement,
     mut direct: impl FnMut(&[f64], &[f64], &mut [f64], &mut [f64]) -> Result<(), KktError>,
 ) -> Result<SolveStats, KktError> {
-    check_stop(ctl)?;
-    if rx.len() != f.num_vars()
-        || dx.len() != rx.len()
-        || ry.len() != f.num_rows()
-        || dy.len() != ry.len()
-        || rx.iter().chain(ry).any(|v| !v.is_finite())
-    {
-        return Err(failed("invalid Newton RHS or output dimensions"));
-    }
+    validate_rhs(f, rx, ry, dx, dy, ctl)?;
     direct(rx, ry, dx, dy)?;
     let Refinement {
         ex,
@@ -2811,11 +3644,11 @@ fn refine(
     while error > opt.refinement_tol && steps < opt.max_refinement_steps {
         check_stop(ctl)?;
         direct(ex, ey, cx, cy)?;
-        for (candidate, &x) in cx.iter_mut().zip(dx.iter()) {
-            *candidate += x;
+        for (c, &x) in cx.iter_mut().zip(dx.iter()) {
+            *c += x;
         }
-        for (candidate, &y) in cy.iter_mut().zip(dy.iter()) {
-            *candidate += y;
+        for (c, &y) in cy.iter_mut().zip(dy.iter()) {
+            *c += y;
         }
         let next = residual(f, diag, reg, rx, ry, cx, cy, ex, ey, row_scale, ctl)?;
         steps += 1;
@@ -2865,8 +3698,7 @@ impl KktProbeSummary {
         if !uses_blocked_factor(self.estimated_flops, self.nnz_factor) {
             return SPARSE_FLOPS_PER_SEC;
         }
-        let intensity = self.estimated_flops / self.nnz_factor.max(1) as f64;
-        let excess = (intensity - 64.0).max(0.0);
+        let excess = (self.estimated_flops / self.nnz_factor.max(1) as f64 - 64.0).max(0.0);
         const SUPERNODAL_BASE_1T: f64 = 4.0e9;
         const SUPERNODAL_PEAK_1T: f64 = 40.0e9;
         const INTENSITY_RIDGE: f64 = 2_400.0;
@@ -2877,13 +3709,10 @@ impl KktProbeSummary {
             return base_1t;
         }
         let par_fraction = excess / (excess + 1_000.0);
-        let raw_speedup = (t as f64).powf(0.65);
-        let scale = 1.0 + par_fraction * (raw_speedup - 1.0);
-        base_1t * scale
+        base_1t * (1.0 + par_fraction * ((t as f64).powf(0.65) - 1.0))
     }
 
-    /// Forecast one numeric factorization from the ordered pattern for a given
-    /// thread count.
+    /// Forecast one numeric factorization from the ordered pattern for a given thread count.
     pub fn estimated_factor_seconds_for_threads(&self, threads: usize) -> f64 {
         self.estimated_flops / self.estimated_throughput_flops_per_sec(threads)
     }
@@ -2895,7 +3724,7 @@ impl KktProbeSummary {
 }
 
 fn uses_blocked_factor(flops: f64, fill: usize) -> bool {
-    flops > 64.0 * fill as f64
+    flops > 64.0 * fill as f64 || (fill >= 250_000 && flops > 36.0 * fill as f64)
 }
 
 enum KktPlan {
@@ -2903,8 +3732,57 @@ enum KktPlan {
     Augmented((SparsePlan, Vec<usize>)),
 }
 
+fn log_sparse_plan(tag: &str, p: &SparsePlan, work: f64, dt: f64) {
+    let (kind, n_sn, mean_w) = match &p.symbolic {
+        PlannedCholesky::Simplicial { .. } => ("Simp", 0, 1.0),
+        PlannedCholesky::Supernodal(s) => (
+            "SupN",
+            s.n_supernodes(),
+            p.input.dim as f64 / s.n_supernodes().max(1) as f64,
+        ),
+    };
+    eprintln!(
+        "  [KKT plan {tag}] dim={} fill={} flops={:.2e} flops/fill={:.1} {kind}(sn={n_sn},w={mean_w:.1}) thr={} work={:.2e} dt={:.3}s",
+        p.input.dim,
+        p.fill,
+        p.factor_flops,
+        p.factor_flops / p.fill.max(1) as f64,
+        p.threads,
+        work,
+        dt
+    );
+}
+
 fn select_plan(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<KktPlan, KktError> {
     validate(f, opt, ctl)?;
+    let prof = ipm_profile_enabled();
+    if prof {
+        let a = f.structural;
+        let mut rdeg = vec![0usize; f.num_rows()];
+        for &r in a.row {
+            rdeg[r as usize] += 1;
+        }
+        let (max_rdeg, r50, r100, r200) = (
+            rdeg.iter().copied().max().unwrap_or(0),
+            rdeg.iter().filter(|&&d| d >= 50).count(),
+            rdeg.iter().filter(|&&d| d >= 100).count(),
+            rdeg.iter().filter(|&&d| d >= 200).count(),
+        );
+        let max_cdeg = a.start.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+        eprintln!(
+            "  [KKT form] m={} n_struct={} n_log={} nnz={} max_rdeg={} (r>=50:{}, r>=100:{}, r>=200:{}) max_cdeg={} ctl_thr={}",
+            f.num_rows(),
+            a.cols,
+            f.logical_row.len(),
+            a.row.len(),
+            max_rdeg,
+            r50,
+            r100,
+            r200,
+            max_cdeg,
+            ctl.threads
+        );
+    }
     if opt.formulation == KktFormulation::Augmented {
         return AugmentedKkt::plan(f, ctl).map(KktPlan::Augmented);
     }
@@ -2915,8 +3793,25 @@ fn select_plan(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<KktPl
         Err(e) if opt.formulation == KktFormulation::NormalEquations => return Err(e),
         Err(_) => return AugmentedKkt::plan(f, ctl).map(KktPlan::Augmented),
     };
+    if prof {
+        eprintln!(
+            "  [KKT layout] dense_cols={} largest_clique={} ne_lb={:.2e}",
+            layout.dense.len(),
+            layout.largest_clique,
+            layout.lower_bound(f.num_rows())
+        );
+    }
     if opt.formulation == KktFormulation::NormalEquations {
+        let t0 = Instant::now();
         let ne = NormalPlan::analyze(f, &layout, ctl)?;
+        if prof {
+            log_sparse_plan(
+                "NE(forced)",
+                &ne.sparse,
+                ne.work(&layout),
+                t0.elapsed().as_secs_f64(),
+            );
+        }
         return Ok(KktPlan::Normal(layout, ne));
     }
     // On very wide matrices (e.g. set-cover 10k x 1.1M, stat96v2 28k x 941k) where
@@ -2926,11 +3821,50 @@ fn select_plan(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<KktPl
     if f.num_vars() >= 50_000
         && f.num_vars() >= f.num_rows().saturating_mul(8)
         && layout.dense.len() <= 64
+        && let Ok(ne) = NormalPlan::analyze(f, &layout, ctl)
     {
-        if let Ok(ne) = NormalPlan::analyze(f, &layout, ctl) {
-            return Ok(KktPlan::Normal(layout, ne));
+        return Ok(KktPlan::Normal(layout, ne));
+    }
+    let aug_mult =
+        if opt.augmented_cost_multiplier.is_finite() && opt.augmented_cost_multiplier > 0.0 {
+            opt.augmented_cost_multiplier
+        } else {
+            1.0
+        };
+    // When both threads and memory budget are ample, analyze Augmented and
+    // NormalEquations symbolic plans concurrently so AMD orderings overlap.
+    if ctl.threads >= 4 && ctl.max_bytes >= (4usize << 30) && f.num_rows() >= 10_000 {
+        let half_ctl = Control {
+            max_bytes: ctl.max_bytes / 2,
+            ..*ctl
+        };
+        let t_both = Instant::now();
+        let (aug_res, ne_res) = rayon::join(
+            || AugmentedKkt::plan(f, &half_ctl),
+            || NormalPlan::analyze(f, &layout, &half_ctl),
+        );
+        if let (Ok(aug), Ok(ne)) = (aug_res, ne_res) {
+            let (dt, aug_work, ne_work) = (
+                t_both.elapsed().as_secs_f64(),
+                aug.0.augmented_work() * aug_mult,
+                ne.work(&layout),
+            );
+            if prof {
+                log_sparse_plan("AUG(par)", &aug.0, aug_work, dt);
+                log_sparse_plan("NE(par)", &ne.sparse, ne_work, dt);
+                eprintln!(
+                    "  [KKT select] WINNER={}",
+                    if ne_work <= aug_work { "NE" } else { "AUG" }
+                );
+            }
+            return Ok(if ne_work <= aug_work {
+                KktPlan::Normal(layout, ne)
+            } else {
+                KktPlan::Augmented(aug)
+            });
         }
     }
+    let t_aug = Instant::now();
     let aug = match AugmentedKkt::plan(f, ctl) {
         Ok(plan) => plan,
         Err(KktError::Interrupted) => return Err(KktError::Interrupted),
@@ -2939,21 +3873,16 @@ fn select_plan(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<KktPl
             return Ok(KktPlan::Normal(layout, ne));
         }
     };
-    // Weight indefinite Augmented LDL^T work by the configured hardware
-    // indefinite/SPD kernel cost multiplier (default 1.0; CLI supplies
-    // host-calibrated `omega_aug` from `zlp --calibrate`).
-    let aug_mult = if opt.augmented_cost_multiplier.is_finite()
-        && opt.augmented_cost_multiplier > 0.0
-    {
-        opt.augmented_cost_multiplier
-    } else {
-        1.0
-    };
     let aug_work = aug.0.augmented_work() * aug_mult;
+    if prof {
+        log_sparse_plan("AUG", &aug.0, aug_work, t_aug.elapsed().as_secs_f64());
+    }
     if layout.lower_bound(f.num_rows()) > aug_work {
+        if prof {
+            eprintln!("  [KKT select] WINNER=AUG (ne_lb > aug_work)");
+        }
         return Ok(KktPlan::Augmented(aug));
     }
-
     // Charge the retained augmented plan against the grant. If that prevents
     // comparing two individually feasible plans, release it and retry NE with
     // the full budget. Only rebuild AS if it ultimately wins.
@@ -2961,9 +3890,13 @@ fn select_plan(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<KktPl
         max_bytes: ctl.max_bytes - aug.0.required,
         ..*ctl
     };
+    let t_ne = Instant::now();
     let mut normal = NormalPlan::analyze(f, &layout, &remaining);
     if matches!(&normal, Err(KktError::MemoryBudget { required_bytes, .. }) if *required_bytes > ctl.max_bytes)
     {
+        if prof {
+            eprintln!("  [KKT select] WINNER=AUG (NE over budget)");
+        }
         return Ok(KktPlan::Augmented(aug));
     }
     let mut retained = Some(aug);
@@ -2971,26 +3904,37 @@ fn select_plan(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<KktPl
         drop(retained.take());
         normal = NormalPlan::analyze(f, &layout, ctl);
     }
+    if prof && let Ok(ref ne) = normal {
+        log_sparse_plan(
+            "NE",
+            &ne.sparse,
+            ne.work(&layout),
+            t_ne.elapsed().as_secs_f64(),
+        );
+    }
     match normal {
         Ok(ne) if ne.work(&layout) <= aug_work => {
+            if prof {
+                eprintln!("  [KKT select] WINNER=NE");
+            }
             drop(retained);
             Ok(KktPlan::Normal(layout, ne))
         }
         Err(KktError::Interrupted) => Err(KktError::Interrupted),
         other => {
+            if prof {
+                eprintln!("  [KKT select] WINNER=AUG");
+            }
             drop(other);
             check_stop(ctl)?;
-            let aug = match retained {
+            Ok(KktPlan::Augmented(match retained {
                 Some(plan) => plan,
                 None => AugmentedKkt::plan(f, ctl)?,
-            };
-            Ok(KktPlan::Augmented(aug))
+            }))
         }
     }
 }
 
-/// Run AMD and symbolic cost selection without materializing numeric factors,
-/// assembly workspaces, or the dense Woodbury panel.
 /// Owned symbolic KKT plan returned by Step-0 probing so the router can reuse
 /// the exact AMD ordering and symbolic factorization without recomputing them.
 pub struct ProbedKkt {
@@ -3007,21 +3951,38 @@ pub fn probe_kkt_plan(
     let plan = select_plan(f, opt, ctl)?;
     let (sparse, selected_augmented, estimated_bytes, dense_cols) = match &plan {
         KktPlan::Normal(layout, ne) => {
-            let (_, required) =
+            let (_, req) =
                 AssemblyLane::layout(&ne.pattern, ne.rows.len(), ne.sparse.required, ctl);
-            (&ne.sparse, false, required, layout.dense.len())
+            (&ne.sparse, false, req, layout.dense.len())
         }
         KktPlan::Augmented((sparse, _)) => (sparse, true, sparse.required, 0),
     };
     check_stop(ctl)?;
-    let summary = KktProbeSummary {
-        selected_augmented,
-        nnz_factor: sparse.fill,
-        estimated_flops: sparse.factor_flops,
-        estimated_bytes,
-        dense_cols,
-    };
-    Ok(ProbedKkt { summary, plan })
+    Ok(ProbedKkt {
+        summary: KktProbeSummary {
+            selected_augmented,
+            nnz_factor: sparse.fill,
+            estimated_flops: sparse.factor_flops,
+            estimated_bytes,
+            dense_cols,
+        },
+        plan,
+    })
+}
+
+fn materialize_plan<'a>(
+    f: Form<'a>,
+    opt: &KktOptions,
+    ctl: &Control<'_>,
+    plan: KktPlan,
+) -> Result<Box<dyn NewtonSystem + 'a>, KktError> {
+    check_stop(ctl)?;
+    match plan {
+        KktPlan::Normal(layout, ne) => Ok(Box::new(NormalEquationsKkt::from_plan(
+            f, opt, ctl, layout, ne,
+        )?)),
+        KktPlan::Augmented(as_plan) => Ok(Box::new(AugmentedKkt::from_plan(f, opt, as_plan)?)),
+    }
 }
 
 /// Materialize a previously probed symbolic KKT plan without redoing AMD or
@@ -3032,13 +3993,7 @@ pub fn materialize_kkt<'a>(
     ctl: &Control<'_>,
     probed: ProbedKkt,
 ) -> Result<Box<dyn NewtonSystem + 'a>, KktError> {
-    check_stop(ctl)?;
-    match probed.plan {
-        KktPlan::Normal(layout, ne) => Ok(Box::new(NormalEquationsKkt::from_plan(
-            f, opt, ctl, layout, ne,
-        )?)),
-        KktPlan::Augmented(as_plan) => Ok(Box::new(AugmentedKkt::from_plan(f, opt, as_plan)?)),
-    }
+    materialize_plan(f, opt, ctl, probed.plan)
 }
 
 pub fn probe_kkt_cost(
@@ -3056,13 +4011,7 @@ pub fn analyze_kkt<'a>(
     ctl: &Control<'_>,
 ) -> Result<Box<dyn NewtonSystem + 'a>, KktError> {
     let plan = select_plan(f, opt, ctl)?;
-    check_stop(ctl)?;
-    match plan {
-        KktPlan::Normal(layout, ne) => Ok(Box::new(NormalEquationsKkt::from_plan(
-            f, opt, ctl, layout, ne,
-        )?)),
-        KktPlan::Augmented(as_plan) => Ok(Box::new(AugmentedKkt::from_plan(f, opt, as_plan)?)),
-    }
+    materialize_plan(f, opt, ctl, plan)
 }
 
 #[cfg(test)]
@@ -4341,7 +5290,10 @@ mod tests {
 
     #[test]
     fn auto_scores_sparse_factors_and_the_entire_border_before_allocation() {
-        let opt = KktOptions::default();
+        let opt = KktOptions {
+            augmented_cost_multiplier: 1.0,
+            ..Default::default()
+        };
         let ctl = Control::default();
         let reg = Reg {
             primal: 0.2,
@@ -4807,11 +5759,7 @@ mod tests {
         // index accounting, estimated_bytes drops by ~7-8 bytes per factor entry.
         let layout = NormalLayout::new(p.form(), &opt, &ctl).unwrap();
         let plan = NormalPlan::analyze(p.form(), &layout, &ctl).unwrap();
-        let base = SparsePlan::base_bytes(
-            plan.pattern.dim,
-            plan.pattern.row.len(),
-            layout.extra,
-        );
+        let base = SparsePlan::base_bytes(plan.pattern.dim, plan.pattern.row.len(), layout.extra);
         let old_numeric_peak = sum(
             base,
             sum(
@@ -4850,11 +5798,7 @@ mod tests {
         // earlier fallback split and return BOTH dense columns.
         let m = 2000usize;
         let mut cols: Vec<Vec<(u32, f64)>> = (0..100)
-            .map(|j| {
-                (0..4)
-                    .map(|k| (((j * 4 + k) % m) as u32, 1.0))
-                    .collect()
-            })
+            .map(|j| (0..4).map(|k| (((j * 4 + k) % m) as u32, 1.0)).collect())
             .collect();
         cols.push((0..25).map(|r| (r as u32, 1.0)).collect());
         let mid_dense = cols.len();
@@ -4927,7 +5871,10 @@ mod tests {
             let seq_stats = seq_kkt
                 .solve(&rx, &ry, &mut dx_seq, &mut dy_seq, &seq_ctl)
                 .unwrap();
-            assert!(seq_stats.max_residual <= 1e-10, "{formulation:?} seq residual");
+            assert!(
+                seq_stats.max_residual <= 1e-10,
+                "{formulation:?} seq residual"
+            );
 
             let (dx_par, dy_par, par_stats) = workers.install(|| {
                 let mut par_kkt = analyze_kkt(f, &opt, &par_ctl).unwrap();
@@ -4937,7 +5884,10 @@ mod tests {
                 let stats = par_kkt.solve(&rx, &ry, &mut dx, &mut dy, &par_ctl).unwrap();
                 (dx, dy, stats)
             });
-            assert!(par_stats.max_residual <= 1e-10, "{formulation:?} par residual");
+            assert!(
+                par_stats.max_residual <= 1e-10,
+                "{formulation:?} par residual"
+            );
             for (a, b) in dx_seq.iter().zip(&dx_par) {
                 assert!(
                     (a - b).abs() <= 1e-10 * (1.0 + a.abs()),
@@ -4992,8 +5942,14 @@ mod tests {
             let t4 = probe.estimated_throughput_flops_per_sec(4);
             let t12 = probe.estimated_throughput_flops_per_sec(12);
             assert!(t1 > 15e9 && t1 < 40e9, "unexpected 1T rate {t1}");
-            assert!(t4 > t1 * 1.8 && t4 < t1 * 4.0, "unexpected 4T rate {t4} vs {t1}");
-            assert!(t12 > t4 * 1.5 && t12 < t1 * 12.0, "unexpected 12T rate {t12} vs {t4}");
+            assert!(
+                t4 > t1 * 1.8 && t4 < t1 * 4.0,
+                "unexpected 4T rate {t4} vs {t1}"
+            );
+            assert!(
+                t12 > t4 * 1.5 && t12 < t1 * 12.0,
+                "unexpected 12T rate {t12} vs {t4}"
+            );
             assert!(
                 40.0 * probe.estimated_factor_seconds_for_threads(1) <= 750.0,
                 "40 iters at 1T should fit 1500s TL (allowance 750s)"
@@ -5071,7 +6027,10 @@ mod tests {
             "expected nnz-triggered parallel assembly lanes for m={m}, nnz={}",
             f.structural.row.len()
         );
-        assert_eq!(probe_par.estimated_bytes, ne_par.solve_state.sparse.required);
+        assert_eq!(
+            probe_par.estimated_bytes,
+            ne_par.solve_state.sparse.required
+        );
 
         let h: Vec<f64> = (0..f.num_vars())
             .map(|j| 0.5 + (j % 13) as f64 * 0.25)
@@ -5087,7 +6046,9 @@ mod tests {
         ne_seq.refactor(&h, reg, &seq_ctl).unwrap();
         let mut dx_seq = vec![0.0; f.num_vars()];
         let mut dy_seq = vec![0.0; f.num_rows()];
-        ne_seq.solve(&rx, &ry, &mut dx_seq, &mut dy_seq, &seq_ctl).unwrap();
+        ne_seq
+            .solve(&rx, &ry, &mut dx_seq, &mut dy_seq, &seq_ctl)
+            .unwrap();
 
         let (dx_par, dy_par) = workers.install(|| {
             ne_par.refactor(&h, reg, &par_ctl).unwrap();
@@ -5135,7 +6096,8 @@ mod tests {
             ..Default::default()
         };
         let mut w_seq = NormalEquationsKkt::analyze(wf, &wopt, &seq_ctl).unwrap();
-        let mut w_par = workers.install(|| NormalEquationsKkt::analyze(wf, &wopt, &par_ctl).unwrap());
+        let mut w_par =
+            workers.install(|| NormalEquationsKkt::analyze(wf, &wopt, &par_ctl).unwrap());
         assert!(w_seq.solve_state.dense.len() >= 16);
         assert_eq!(w_seq.solve_state.dense.len(), w_par.solve_state.dense.len());
 
@@ -5153,7 +6115,9 @@ mod tests {
         assert!(stats_seq.used_woodbury);
         let mut wdx_seq = vec![0.0; wf.num_vars()];
         let mut wdy_seq = vec![0.0; wf.num_rows()];
-        w_seq.solve(&wrx, &wry, &mut wdx_seq, &mut wdy_seq, &seq_ctl).unwrap();
+        w_seq
+            .solve(&wrx, &wry, &mut wdx_seq, &mut wdy_seq, &seq_ctl)
+            .unwrap();
 
         let (wdx_par, wdy_par) = workers.install(|| {
             let stats_par = w_par.refactor(&wh, reg, &par_ctl).unwrap();
@@ -5174,6 +6138,106 @@ mod tests {
                 (a - b).abs() <= 1e-11 * (1.0 + a.abs()),
                 "4T Woodbury dy mismatch: seq={a} par={b}"
             );
+        }
+    }
+
+    #[test]
+    fn supernodal_sweep_par_matches_sequential_llt_and_ldlt() {
+        // Multi-branch grid coupled to a separator exercises multi-child
+        // etree forward merge and backward parallel sweeps on both LLT & LDLT.
+        let n_rows = 1024usize;
+        let offsets = [0, 1, 17, 67, 193];
+        let columns: Vec<Vec<(u32, f64)>> = (0..n_rows)
+            .map(|j| {
+                let mut col: Vec<_> = offsets
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &off)| (((j + off) % n_rows) as u32, if k == 0 { 4.0 } else { -0.5 }))
+                    .collect();
+                col.sort_unstable_by_key(|&(r, _)| r);
+                col
+            })
+            .collect();
+        let p = Problem::new(n_rows, &columns, vec![]);
+        let f = p.form();
+        let h = vec![1.7; f.num_vars()];
+        let reg = Reg {
+            primal: 1e-4,
+            dual: 1e-4,
+        };
+        let workers = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let ctl = Control {
+            threads: 4,
+            ..Control::default()
+        };
+        for form_kind in [KktFormulation::NormalEquations, KktFormulation::Augmented] {
+            let opt = KktOptions {
+                formulation: form_kind,
+                ..Default::default()
+            };
+            let (s, etree, factor, ldlt, n) = match form_kind {
+                KktFormulation::NormalEquations => {
+                    let mut ne = NormalEquationsKkt::analyze(f, &opt, &ctl).unwrap();
+                    workers.install(|| ne.refactor(&h, reg, &ctl).unwrap());
+                    let sp = ne.solve_state.sparse;
+                    let SymbolicCholeskyRaw::Supernodal(s) = sp.numeric.symbolic else {
+                        panic!("expected supernodal NE");
+                    };
+                    (
+                        s,
+                        sp.numeric.etree.unwrap(),
+                        sp.numeric.factor,
+                        false,
+                        sp.rhs.len(),
+                    )
+                }
+                KktFormulation::Augmented => {
+                    let mut aug = AugmentedKkt::analyze(f, &opt, &ctl).unwrap();
+                    workers.install(|| aug.refactor(&h, reg, &ctl).unwrap());
+                    let sp = aug.sparse;
+                    let SymbolicCholeskyRaw::Supernodal(s) = sp.numeric.symbolic else {
+                        panic!("expected supernodal AUG");
+                    };
+                    (
+                        s,
+                        sp.numeric.etree.unwrap(),
+                        sp.numeric.factor,
+                        true,
+                        sp.rhs.len(),
+                    )
+                }
+                _ => unreachable!(),
+            };
+            let rhs_orig: Vec<f64> = (0..n).map(|i| ((i * 7 + 3) % 29) as f64 - 14.0).collect();
+            let mut rhs_seq = rhs_orig.clone();
+            let mut rhs_par = rhs_orig;
+            let mut stack_buf = MemBuffer::new(StackReq::new::<f64>(etree.max_front));
+            supernodal_sweep::<false>(
+                &s,
+                &factor,
+                &mut rhs_seq,
+                ldlt,
+                MemStack::new(&mut stack_buf),
+            );
+            supernodal_sweep::<true>(
+                &s,
+                &factor,
+                &mut rhs_seq,
+                ldlt,
+                MemStack::new(&mut stack_buf),
+            );
+            workers.install(|| {
+                supernodal_sweep_par(&s, &etree, &factor, &mut rhs_par, ldlt, 4);
+            });
+            for (i, (a, b)) in rhs_seq.iter().zip(&rhs_par).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-9 * (1.0 + a.abs()),
+                    "supernodal_sweep_par mismatch (ldlt={ldlt}, i={i}): seq={a} par={b}"
+                );
+            }
         }
     }
 }

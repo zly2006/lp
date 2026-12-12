@@ -8,13 +8,15 @@ use crate::incremental::{BasisSnapshot as WarmBasis, certifies_infeasibility};
 use crate::ipm_form::ProductSum;
 use crate::matrix::{PrimalRow, SparseMatrix};
 use crate::mps::LpModel;
-use crate::scaling::Scaling;
+#[cfg(test)]
+use crate::simplex::valid_vertex_basis;
 use crate::simplex::{
-    CERTIFICATE_TOL, DualSimplexOptions, LpStatus, PivotRetry, SimplexProfile, SolveResult,
-    build_simplex_basis, certifies_entering_ray, certify_row_prices, collect_bound_displacement,
-    compute_dual, compute_multipliers, compute_primal, consistent_pivot,
-    count_dual_infeasibilities, dual_violation, initial_bound, original_primal_certificate,
-    original_primal_residual, pivot_solve_history, refine_multipliers, solve_empty_model,
+    DualSimplexOptions, LpStatus, PivotRetry, PrimalStep, ScaledModel, SimplexProfile, SolveResult,
+    StopCheck, build_simplex_basis, certifies_entering_ray, check_warm_start_entry,
+    collect_bound_displacement, column_dot, compute_dual, compute_primal, consistent_pivot,
+    count_dual_infeasibilities, dual_violation, failed_solve_result, finalize_simplex_solution,
+    initial_bound, needs_ftran, pivot_solve_history, prepare_scaled_model, solve_empty_model,
+    swap_basis_slot, value_on_side, xorshift64,
 };
 use crate::vector::{SparseVec, TINY};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,16 +29,8 @@ const MAX_PHASE_TWO_FLIPS: usize = 32;
 const WARM_DEGENERATE_LIMIT: usize = 4000;
 const WARM_PROGRESS_INTERVAL: usize = 64;
 
-enum PrimalRatioResult {
-    Pivot {
-        row: usize,
-        bound: f64,
-        movement: i8,
-    },
-    Flip,
-    Ray,
-    Unstable,
-}
+/// Alias shared `PrimalStep` ratio test outcome for primal simplex.
+type PrimalRatioResult = PrimalStep;
 
 /// Solve an LP using the Two-Phase Primal Simplex method.
 pub fn solve_primal_lp(orig: &LpModel, opts: &DualSimplexOptions) -> SolveResult {
@@ -115,28 +109,8 @@ pub fn solve_primal_from_basis(
         return crate::simplex::solve_dual_from_basis(lp, basis, opts, cancel);
     }
     let start = Instant::now();
-    let refusal = if stopped(opts, cancel) {
-        Some(LpStatus::TimeLimit)
-    } else if opts.max_iter == 0 {
-        Some(LpStatus::MaxIterations)
-    } else if !valid_primal_vertex(lp, basis) {
-        Some(LpStatus::NumericalError)
-    } else {
-        None
-    };
-    if let Some(status) = refusal {
-        return (
-            SolveResult {
-                status,
-                objective: f64::NAN,
-                iterations: 0,
-                primal_residual: f64::INFINITY,
-                dual_residual: f64::INFINITY,
-                col_value: Vec::new(),
-                profile: SimplexProfile::default(),
-            },
-            None,
-        );
+    if let Some(refusal) = check_warm_start_entry(lp, basis, opts, cancel, start) {
+        return (refusal, None);
     }
 
     let mut dual = Vec::new();
@@ -161,41 +135,6 @@ pub fn solve_primal_from_basis(
     }
     let optimal = result.status == LpStatus::Optimal;
     (result, optimal.then_some(dual))
-}
-
-fn valid_primal_vertex(lp: &LpModel, basis: &WarmBasis) -> bool {
-    if basis.num_row != lp.num_row
-        || basis.base_index.len() != lp.num_row
-        || basis.nonbase_index.len() != lp.num_col
-        || basis.nonbasic_move.len() != lp.num_col
-    {
-        return false;
-    }
-    let mut seen = vec![false; lp.num_col + lp.num_row];
-    for &j in basis.base_index.iter().chain(&basis.nonbase_index) {
-        if j >= seen.len() || std::mem::replace(&mut seen[j], true) {
-            return false;
-        }
-    }
-    basis
-        .nonbase_index
-        .iter()
-        .zip(&basis.nonbasic_move)
-        .all(|(&j, &movement)| {
-            let (lo, hi) = if j < lp.num_col {
-                (lp.col_lb[j], lp.col_ub[j])
-            } else {
-                let r = j - lp.num_col;
-                (-lp.row_ub[r], -lp.row_lb[r])
-            };
-            match movement {
-                0 => lo == hi && lo.abs() < INF * 0.5,
-                1 => lo < hi && lo > -INF * 0.5,
-                -1 => lo < hi && hi < INF * 0.5,
-                NONBASIC_MOVE_FREE => lo <= -INF * 0.5 && hi >= INF * 0.5,
-                _ => false,
-            }
-        })
 }
 
 pub(crate) fn solve_attempt(
@@ -255,60 +194,15 @@ fn primal_attempt(
         return result;
     }
 
-    // Copy & optionally scale problem.
-    let mut a_value = orig.a_value.clone();
-    let mut col_cost = orig.col_cost.clone();
-    let mut col_lb = orig.col_lb.clone();
-    let mut col_ub = orig.col_ub.clone();
-    let mut row_lb = orig.row_lb.clone();
-    let mut row_ub = orig.row_ub.clone();
-
-    let scaling = if opts.enable_scaling && !unscaled_restart {
-        let s = Scaling::compute_equilibration(
-            num_row,
-            num_col,
-            &orig.a_start,
-            &orig.a_index,
-            &orig.a_value,
-        );
-        s.apply(
-            num_row,
-            num_col,
-            &orig.a_start,
-            &orig.a_index,
-            &mut a_value,
-            &mut col_cost,
-            &mut col_lb,
-            &mut col_ub,
-            &mut row_lb,
-            &mut row_ub,
-        );
-        s
-    } else {
-        Scaling::identity(num_row, num_col)
-    };
-
-    // Unified variable representation:
-    //   0 .. num_col           : structural variables x_j
-    //   num_col .. tot_num     : logical variables s_i with A x + s = 0, s_i in [-row_ub[i], -row_lb[i]]
-    let mut orig_lb = vec![-INF; tot_num];
-    let mut orig_ub = vec![INF; tot_num];
-    let mut orig_cost = vec![0.0; tot_num];
-    orig_lb[..num_col].copy_from_slice(&col_lb[..num_col]);
-    orig_ub[..num_col].copy_from_slice(&col_ub[..num_col]);
-    orig_cost[..num_col].copy_from_slice(&col_cost[..num_col]);
-    for r in 0..num_row {
-        orig_lb[num_col + r] = if row_ub[r] >= INF * 0.5 {
-            -INF
-        } else {
-            -row_ub[r]
-        };
-        orig_ub[num_col + r] = if row_lb[r] <= -INF * 0.5 {
-            INF
-        } else {
-            -row_lb[r]
-        };
-    }
+    // Copy & optionally scale problem into unified structural + logical coordinates.
+    let ScaledModel {
+        scaling,
+        a_value,
+        orig_lb,
+        orig_ub,
+        orig_cost,
+        ..
+    } = prepare_scaled_model(orig, opts.enable_scaling && !unscaled_restart);
 
     // Check explicit bound inconsistency.
     for j in 0..tot_num {
@@ -382,15 +276,9 @@ fn primal_attempt(
 
     // Deterministic RNG for anti-degeneracy bound perturbation.
     let mut rng = opts.seed.max(1);
-    let mut next_u64 = || -> u64 {
-        rng ^= rng >> 12;
-        rng ^= rng << 25;
-        rng ^= rng >> 27;
-        rng.wrapping_mul(0x2545F4914F6CDD1D)
-    };
     let mut pert_rand = vec![0.0f64; tot_num];
     for r in pert_rand.iter_mut() {
-        *r = 0.5 + ((next_u64() & 0xFFFF) as f64) / 65536.0;
+        *r = 0.5 + ((xorshift64(&mut rng) & 0xFFFF) as f64) / 65536.0;
     }
 
     let mut basic_primal = vec![0.0f64; num_row];
@@ -463,20 +351,12 @@ fn primal_attempt(
             );
             prof.factor_secs += tf.elapsed().as_secs_f64();
             let Ok(replacements) = build else {
-                prof.total_secs = t_all.elapsed().as_secs_f64();
-                return SolveResult {
-                    status: if stopped(opts, cancel) {
-                        LpStatus::TimeLimit
-                    } else {
-                        LpStatus::NumericalError
-                    },
-                    objective: f64::NAN,
-                    iterations,
-                    primal_residual: f64::NAN,
-                    dual_residual: f64::NAN,
-                    col_value: vec![0.0; num_col],
-                    profile: prof,
+                let st = if stopped(opts, cancel) {
+                    LpStatus::TimeLimit
+                } else {
+                    LpStatus::NumericalError
                 };
+                return failed_solve_result(st, num_col, iterations, prof, t_all);
             };
             if !replacements.is_empty() {
                 if iterations > start_iterations {
@@ -753,23 +633,10 @@ fn primal_attempt(
     // A crossover vertex can already be on the optimal face. Relax its
     // working bounds promptly when successive pivots only exchange blockers.
     let initial_stall_window = if warm.is_some() { 4 } else { 16 };
-    let mut stop_countdown = 0u32;
-    let mut check_stopped = || {
-        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            return true;
-        }
-        if let Some(end) = opts.deadline {
-            if stop_countdown == 0 {
-                stop_countdown = 63;
-                return Instant::now() >= end;
-            }
-            stop_countdown -= 1;
-        }
-        false
-    };
+    let mut stop = StopCheck::new(opts.deadline, cancel);
     let mut loop_steps = 0usize;
     while iterations < opts.max_iter {
-        if check_stopped() {
+        if stop.is_stopped() {
             status = LpStatus::TimeLimit;
             break;
         }
@@ -1039,7 +906,7 @@ fn primal_attempt(
             // Fresh deterministic pseudo-random shifts on each escalation level.
             if perturbation_level > 1 {
                 for r in pert_rand.iter_mut() {
-                    *r = 0.5 + ((next_u64() & 0xFFFF) as f64) / 65536.0;
+                    *r = 0.5 + ((xorshift64(&mut rng) & 0xFFFF) as f64) / 65536.0;
                 }
             }
             if warm_phase_two {
@@ -1150,11 +1017,7 @@ fn primal_attempt(
                 );
                 // For a basic logical column B e_r = e_r, even after other
                 // columns have pivoted. Its RHS needs no triangular solve.
-                if finite_rhs
-                    && aq_vec.index[..aq_vec.count]
-                        .iter()
-                        .any(|&r| base_index[r] != num_col + r)
-                {
+                if finite_rhs && needs_ftran(&aq_vec, &base_index, num_col) {
                     reinversion.record_solve(&factor);
                     factor.ftran(&mut aq_vec, history_density_ftran);
                     prof.bfrt_ftrans += 1;
@@ -1162,7 +1025,7 @@ fn primal_attempt(
                 if let Some(tf) = tf {
                     prof.ftran_secs += tf.elapsed().as_secs_f64() * time_scale;
                 }
-                if check_stopped() {
+                if stop.is_stopped() {
                     status = LpStatus::TimeLimit;
                     break;
                 }
@@ -1275,7 +1138,7 @@ fn primal_attempt(
             prof.dual_row_secs += t_ratio.elapsed().as_secs_f64() * time_scale;
         }
 
-        if check_stopped() {
+        if stop.is_stopped() {
             status = LpStatus::TimeLimit;
             break;
         }
@@ -1384,7 +1247,6 @@ fn primal_attempt(
 
                 // 6. Update reduced costs, Devex weights, primal values, basis, and LU.
                 let t_upd = sample_time.then(Instant::now);
-                let out_col = base_index[row_out];
                 let c_out_p1 = if phase == 1 { p1_cost[row_out] } else { 0.0 };
 
                 // 6a. Exact Devex entering norm squared before basis swap.
@@ -1449,18 +1311,20 @@ fn primal_attempt(
                 }
 
                 // 6e. Swap basis & update CSR partition.
-                base_index[row_out] = entering_col;
-                nonbase_index[col_in_nb] = out_col;
-                inverse_nonbase[entering_col] = -1;
-                inverse_nonbase[out_col] = col_in_nb as i32;
-
-                nonbasic_val[col_in_nb] = out_bound;
-                nonbasic_move[col_in_nb] = if work_ub[out_col] == work_lb[out_col] {
-                    0
-                } else {
-                    out_move
-                };
-                matrix.update_partition(col_in_nb, entering_col, out_col);
+                swap_basis_slot(
+                    &mut matrix,
+                    &mut base_index,
+                    &mut nonbase_index,
+                    &mut inverse_nonbase,
+                    &mut nonbasic_val,
+                    &mut nonbasic_move,
+                    &work_lb,
+                    &work_ub,
+                    row_out,
+                    col_in_nb,
+                    out_bound,
+                    out_move,
+                );
 
                 if !weights_ok {
                     reset_devex!();
@@ -1514,110 +1378,48 @@ fn primal_attempt(
         );
     }
 
-    // Reconstruct unscaled primal solution & compute true objective and residuals.
-    let mut all_x = vec![0.0f64; tot_num];
-    for i in 0..num_col {
-        all_x[nonbase_index[i]] = nonbasic_val[i];
+    // Reconstruct unscaled primal solution, certify primal & dual residuals, and export duals.
+    let export_dual = row_dual.is_some();
+    let (mut result, dual) = finalize_simplex_solution(
+        orig,
+        &matrix,
+        &scaling,
+        &mut factor,
+        &base_index,
+        &nonbase_index,
+        &inverse_nonbase,
+        &nonbasic_move,
+        &nonbasic_val,
+        &basic_primal,
+        &orig_cost,
+        &mut pi_vec,
+        &mut dense_buf,
+        opts,
+        status,
+        iterations,
+        prof,
+        t_all,
+        export_dual,
+        warm_stalled,
+        profile_warm,
+        "primal",
+        0.0,
+    );
+    if let (Some(dst), Some(src)) = (row_dual, dual) {
+        *dst = src;
     }
-    for r in 0..num_row {
-        all_x[base_index[r]] = basic_primal[r];
-    }
-
-    let mut col_value = vec![0.0f64; num_col];
-    let mut objective = orig.obj_offset;
-    for c in 0..num_col {
-        let v = all_x[c] * scaling.col_scale[c];
-        col_value[c] = v;
-        objective += orig.col_cost[c] * v;
-    }
-
-    let certifying = matches!(status, LpStatus::Optimal | LpStatus::Unbounded);
-    let primal_tol = opts.primal_tol.min(CERTIFICATE_TOL);
-    let (primal_residual, primal_ok) = if certifying {
-        original_primal_certificate(orig, &col_value, primal_tol)
-    } else {
-        (original_primal_residual(orig, &col_value, None), true)
-    };
-    if certifying && (!primal_ok || !objective.is_finite()) {
-        if profile_warm {
-            eprintln!(
-                "crossover primal certificate: iter={iterations} primal={primal_residual:e} objective={objective:e}"
-            );
-        }
-        status = LpStatus::NumericalError;
-    }
-
-    let dual_residual = if status == LpStatus::Optimal || warm_stalled {
-        compute_multipliers(
-            &mut factor,
-            &base_index,
-            &orig_cost,
-            &mut pi_vec,
-            &mut dense_buf,
-        );
-        refine_multipliers(
-            &matrix,
-            &mut factor,
-            &base_index,
-            &orig_cost,
-            &mut pi_vec,
-            &mut dense_buf,
-        );
-        let cert_dual_tol = opts.dual_tol.min(CERTIFICATE_TOL);
-        let (stationarity, residual, dual_ok) = certify_row_prices(
-            orig,
-            &scaling,
-            &inverse_nonbase,
-            &nonbasic_move,
-            &mut pi_vec.array,
-            cert_dual_tol,
-        );
-        let certificate_residual = stationarity.max(residual);
-        if warm_stalled {
-            certificate_residual
-        } else if !stationarity.is_finite() || !residual.is_finite() || !dual_ok {
-            if profile_warm {
-                eprintln!(
-                    "crossover primal certificate: iter={iterations} stationarity={stationarity:e} dual={residual:e}"
-                );
-            }
-            status = LpStatus::NumericalError;
-            certificate_residual
-        } else {
-            if let Some(dual) = row_dual {
-                for (pi, scale) in pi_vec.array.iter_mut().zip(&scaling.row_scale) {
-                    *pi *= scale;
-                }
-                *dual = pi_vec.array;
-            }
-            // Preserve the result's reduced-cost feasibility diagnostic; basic
-            // stationarity is a separate prerequisite for accepting Optimal.
-            residual
-        }
-    } else {
-        0.0
-    };
-
     if let Some(basis) = warm {
         if stopped(opts, cancel) {
-            status = LpStatus::TimeLimit;
-        } else if status == LpStatus::Optimal || (status == LpStatus::MaxIterations && warm_stalled)
+            result.status = LpStatus::TimeLimit;
+        } else if result.status == LpStatus::Optimal
+            || (result.status == LpStatus::MaxIterations && warm_stalled)
         {
             basis.base_index = base_index;
             basis.nonbase_index = nonbase_index;
             basis.nonbasic_move = nonbasic_move;
         }
     }
-    prof.total_secs = t_all.elapsed().as_secs_f64();
-    SolveResult {
-        status,
-        objective,
-        iterations,
-        primal_residual,
-        dual_residual,
-        col_value,
-        profile: prof,
-    }
+    result
 }
 
 /// Estimate fresh LU work from the symbolic sizes of its elimination outer
@@ -1998,24 +1800,8 @@ fn compute_phase1_dual(
         return;
     }
     factor.btran(pi, 1.0);
-    let num_col = matrix.num_col;
-    let a_start = &matrix.a_start[..=num_col];
-    let a_index = matrix.a_index.as_slice();
-    let a_value = matrix.a_value.as_slice();
-    let pi_arr = pi.array.as_slice();
     for (dual_out, &col) in work_dual.iter_mut().zip(nonbase_index) {
-        let dot = if col < num_col {
-            let s = a_start[col];
-            let e = a_start[col + 1];
-            let mut sum = 0.0;
-            for (&r, &v) in a_index[s..e].iter().zip(&a_value[s..e]) {
-                sum += v * pi_arr[r as usize];
-            }
-            sum
-        } else {
-            pi_arr[col - num_col]
-        };
-        *dual_out = -dot;
+        *dual_out = -column_dot(matrix, col, &pi.array);
     }
 }
 
@@ -2074,15 +1860,6 @@ fn update_dual_and_devex(
     changed(entering);
     dual[entering] = -theta - leaving_cost;
     valid
-}
-
-fn value_on_side(lo: f64, hi: f64, movement: i8) -> f64 {
-    match movement {
-        0 | 1 => lo,
-        -1 => hi,
-        NONBASIC_MOVE_FREE => 0.,
-        _ => unreachable!("invalid nonbasic side"),
-    }
 }
 
 /// Keep each relaxation representable even at large finite bounds. Compute
@@ -2196,8 +1973,8 @@ fn devex_merit(cost: f64, weight: f64) -> f64 {
     }
 }
 
-// Screen consecutive columns together. Near optimality most groups have no
-// improving column, so they need neither weight loads nor divisions.
+/// Screen consecutive columns together. Near optimality most groups have no
+/// improving column, so they need neither weight loads nor divisions.
 fn best_in_group(dual: &[f64], moves: &[i8], weights: &[f64], tol: f64) -> (f64, usize) {
     const LANES: usize = 8;
     let (costs, tail) = dual.as_chunks::<LANES>();
@@ -3725,7 +3502,7 @@ mod tests {
                     let (result, prices) = solve(&lp, &mut basis, &opts, None);
                     assert_eq!(result.status, LpStatus::Optimal);
                     assert!(result.profile.refactor_count >= 2);
-                    assert!(valid_primal_vertex(&lp, &basis));
+                    assert!(valid_vertex_basis(&lp, &basis));
                     assert_eq!(result.col_value, [2., -1., 7.]);
                     assert_eq!(result.objective, -1.);
                     assert!(result.primal_residual <= 1e-8 && result.dual_residual <= 1e-8);
@@ -4972,17 +4749,7 @@ mod tests {
         let ub = [1.0, 2.0];
 
         let res = harris_primal_ratio_test(
-            &col,
-            1.0,
-            INF,
-            &primal,
-            &basis,
-            &lb,
-            &ub,
-            primal_tol,
-            pivot_tol,
-            false,
-            false,
+            &col, 1.0, INF, &primal, &basis, &lb, &ub, primal_tol, pivot_tol, false, false,
         );
         match res {
             PrimalRatioResult::Pivot { row, bound, .. } => {
@@ -5070,14 +4837,7 @@ mod tests {
         row_lb[n] = 1.0;
         row_ub[n] = 1.0;
         let lp = make_lp(
-            total_rows,
-            total_cols,
-            costs,
-            col_lb,
-            col_ub,
-            row_lb,
-            row_ub,
-            &entries,
+            total_rows, total_cols, costs, col_lb, col_ub, row_lb, row_ub, &entries,
         );
         let mut basis = WarmBasis {
             num_row: total_rows,

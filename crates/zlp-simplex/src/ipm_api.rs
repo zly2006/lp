@@ -90,7 +90,9 @@ const MAX_AUTO_MEMORY_BUDGET_BYTES: usize = 64usize * 1024 * 1024 * 1024;
 /// worker (safe even with 16 parallel workers).
 pub fn default_budget_for_host_ram(total_ram_bytes: Option<usize>) -> usize {
     match total_ram_bytes {
-        Some(total) => (total / 16).clamp(DEFAULT_MEMORY_BUDGET_BYTES, MAX_AUTO_MEMORY_BUDGET_BYTES),
+        Some(total) => {
+            (total / 16).clamp(DEFAULT_MEMORY_BUDGET_BYTES, MAX_AUTO_MEMORY_BUDGET_BYTES)
+        }
         None => DEFAULT_MEMORY_BUDGET_BYTES,
     }
 }
@@ -224,10 +226,7 @@ impl<'a> Control<'a> {
 
     #[inline]
     pub fn is_stopped(&self) -> bool {
-        if self
-            .cancel
-            .is_some_and(|flag| flag.load(Ordering::Relaxed))
-        {
+        if self.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return true;
         }
         self.deadline.is_some_and(|dl| Instant::now() >= dl)
@@ -250,10 +249,17 @@ pub struct SolveStats {
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum KktError {
-    MemoryBudget { required_bytes: usize, limit_bytes: usize },
-    ExcessiveFill { predicted_nnz: usize },
+    MemoryBudget {
+        required_bytes: usize,
+        limit_bytes: usize,
+    },
+    ExcessiveFill {
+        predicted_nnz: usize,
+    },
     FactorFailed(String),
-    InaccurateSolve { residual: f64 },
+    InaccurateSolve {
+        residual: f64,
+    },
     Interrupted,
 }
 
@@ -292,12 +298,8 @@ impl Default for KktOptions {
 /// `[-diag(h + r_p)   E^T ] [dx] = [rx]`
 /// `[ E               r_d I] [dy]   [ry]`
 pub trait NewtonSystem {
-    fn refactor(
-        &mut self,
-        h: &[f64],
-        reg: Reg,
-        ctl: &Control<'_>,
-    ) -> Result<FactorStats, KktError>;
+    fn refactor(&mut self, h: &[f64], reg: Reg, ctl: &Control<'_>)
+    -> Result<FactorStats, KktError>;
 
     fn solve(
         &mut self,

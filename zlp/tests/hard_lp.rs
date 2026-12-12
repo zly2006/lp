@@ -1,9 +1,9 @@
+use std::path::PathBuf;
 use zlp::dual_row::INF;
 use zlp::incremental::{IncLpStatus, IncrementalDualSimplex};
 use zlp::mps::LpModel;
 use zlp::presolve::{PresolveStatus, presolve};
 use zlp::simplex::{DualSimplexOptions, LpStatus, solve_lp};
-use std::path::PathBuf;
 
 fn single_column(cost: f64, row_lower: f64, row_upper: f64) -> LpModel {
     LpModel {

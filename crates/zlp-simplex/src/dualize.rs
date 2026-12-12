@@ -65,10 +65,10 @@ impl DualizedLp {
         enum ShiftedColKind {
             Fixed,
             Free,
-            NonNeg,            // [0, +inf)
-            NonPos,            // (-inf, 0]
-            PosBox(f64),       // [0, u'], u' > 0
-            NegBox(f64),       // [l', 0], l' < 0
+            NonNeg,      // [0, +inf)
+            NonPos,      // (-inf, 0]
+            PosBox(f64), // [0, u'], u' > 0
+            NegBox(f64), // [l', 0], l' < 0
         }
 
         let mut col_shift = vec![0.0_f64; n];
@@ -245,47 +245,37 @@ impl DualizedLp {
         let mut col_lb = Vec::with_capacity(total_dual_cols);
         let mut col_ub = Vec::with_capacity(total_dual_cols);
         a_start.push(0);
+        let mut push_col = |cost: f64, lb: f64, ub: f64, rows: &[usize], vals: &[f64]| {
+            col_cost.push(cost);
+            col_lb.push(lb);
+            col_ub.push(ub);
+            a_index.extend_from_slice(rows);
+            a_value.extend_from_slice(vals);
+            a_start.push(a_index.len());
+        };
 
         for i in 0..m {
-            let rl_finite = is_finite_bound(lp.row_lb[i]);
-            let ru_finite = is_finite_bound(lp.row_ub[i]);
-            let r_beg = row_start[i];
-            let r_end = row_start[i + 1];
+            let (r_beg, r_end) = (row_start[i], row_start[i + 1]);
+            let (rows, vals) = (&csr_col[r_beg..r_end], &csr_val[r_beg..r_end]);
             match row_to_dual_col[i] {
                 RowDualMap::Free => {}
                 RowDualMap::Single(_) => {
-                    let (cost, lb, ub) = if rl_finite && ru_finite {
+                    let (rl_f, ru_f) =
+                        (is_finite_bound(lp.row_lb[i]), is_finite_bound(lp.row_ub[i]));
+                    let (cost, lb, ub) = match (rl_f, ru_f) {
                         // Equality a_i^T x' = b'_i => y_i free, min -b'_i y_i
-                        (-shifted_rl[i], -INF, INF)
-                    } else if rl_finite {
+                        (true, true) => (-shifted_rl[i], -INF, INF),
                         // a_i^T x' >= L'_i => y_i >= 0, min -L'_i y_i
-                        (-shifted_rl[i], 0.0, INF)
-                    } else {
+                        (true, false) => (-shifted_rl[i], 0.0, INF),
                         // a_i^T x' <= U'_i => y_i <= 0, min -U'_i y_i
-                        (-shifted_ru[i], -INF, 0.0)
+                        _ => (-shifted_ru[i], -INF, 0.0),
                     };
-                    col_cost.push(cost);
-                    col_lb.push(lb);
-                    col_ub.push(ub);
-                    a_index.extend_from_slice(&csr_col[r_beg..r_end]);
-                    a_value.extend_from_slice(&csr_val[r_beg..r_end]);
-                    a_start.push(a_index.len());
+                    push_col(cost, lb, ub, rows, vals);
                 }
                 RowDualMap::Ranged(_, _) => {
-                    // y_i^+ >= 0 with cost -L'_i
-                    col_cost.push(-shifted_rl[i]);
-                    col_lb.push(0.0);
-                    col_ub.push(INF);
-                    a_index.extend_from_slice(&csr_col[r_beg..r_end]);
-                    a_value.extend_from_slice(&csr_val[r_beg..r_end]);
-                    a_start.push(a_index.len());
-                    // y_i^- <= 0 with cost -U'_i
-                    col_cost.push(-shifted_ru[i]);
-                    col_lb.push(-INF);
-                    col_ub.push(0.0);
-                    a_index.extend_from_slice(&csr_col[r_beg..r_end]);
-                    a_value.extend_from_slice(&csr_val[r_beg..r_end]);
-                    a_start.push(a_index.len());
+                    // y_i^+ >= 0 with cost -L'_i, and y_i^- <= 0 with cost -U'_i
+                    push_col(-shifted_rl[i], 0.0, INF, rows, vals);
+                    push_col(-shifted_ru[i], -INF, 0.0, rows, vals);
                 }
             }
         }
@@ -298,45 +288,23 @@ impl DualizedLp {
                 continue;
             };
             let cj = lp.col_cost[j];
-            match col_kind[j] {
+            let (rl, ru, extra) = match col_kind[j] {
                 ShiftedColKind::Fixed => unreachable!(),
-                ShiftedColKind::Free => {
-                    // (A^T y)_j = c_j
-                    row_lb.push(cj);
-                    row_ub.push(cj);
-                }
-                ShiftedColKind::NonNeg => {
-                    // (A^T y)_j <= c_j
-                    row_lb.push(-INF);
-                    row_ub.push(cj);
-                }
-                ShiftedColKind::NonPos => {
-                    // (A^T y)_j >= c_j
-                    row_lb.push(cj);
-                    row_ub.push(INF);
-                }
-                ShiftedColKind::PosBox(u_prime) => {
-                    // (A^T y)_j - w_j <= c_j, w_j >= 0, cost +u' w_j
-                    row_lb.push(-INF);
-                    row_ub.push(cj);
-                    col_cost.push(u_prime);
-                    col_lb.push(0.0);
-                    col_ub.push(INF);
-                    a_index.push(dr);
-                    a_value.push(-1.0);
-                    a_start.push(a_index.len());
-                }
-                ShiftedColKind::NegBox(l_prime) => {
-                    // (A^T y)_j + w_j >= c_j, w_j >= 0, cost -l' w_j (note -l' > 0)
-                    row_lb.push(cj);
-                    row_ub.push(INF);
-                    col_cost.push(-l_prime);
-                    col_lb.push(0.0);
-                    col_ub.push(INF);
-                    a_index.push(dr);
-                    a_value.push(1.0);
-                    a_start.push(a_index.len());
-                }
+                // (A^T y)_j = c_j
+                ShiftedColKind::Free => (cj, cj, None),
+                // (A^T y)_j <= c_j
+                ShiftedColKind::NonNeg => (-INF, cj, None),
+                // (A^T y)_j >= c_j
+                ShiftedColKind::NonPos => (cj, INF, None),
+                // (A^T y)_j - w_j <= c_j, w_j >= 0, cost +u' w_j
+                ShiftedColKind::PosBox(u) => (-INF, cj, Some((u, -1.0))),
+                // (A^T y)_j + w_j >= c_j, w_j >= 0, cost -l' w_j (-l' > 0)
+                ShiftedColKind::NegBox(l) => (cj, INF, Some((-l, 1.0))),
+            };
+            row_lb.push(rl);
+            row_ub.push(ru);
+            if let Some((cost, coeff)) = extra {
+                push_col(cost, 0.0, INF, &[dr], &[coeff]);
             }
         }
 

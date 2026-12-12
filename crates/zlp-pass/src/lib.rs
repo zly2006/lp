@@ -1,15 +1,9 @@
-//! Shared LLVM-style presolve pass manager with deterministic pass gating,
-//! cooldowns, per-pass statistics, and environment-variable toggling.
-//!
-//! Design invariant: individual passes are NEVER skipped or aborted based on
-//! non-deterministic wall-clock timeouts. Only deterministic rules (`max_runs`,
-//! `cooldown_on_no_progress`, `disable_on_no_progress`, integer reduction
-//! thresholds) and an optional caller-supplied outer deadline are permitted.
+//! Shared LLVM-style deterministic presolve pass manager with gating,
+//! cooldowns, per-pass telemetry, and environment-variable toggling.
 
 use std::fmt::Write as _;
 use std::time::Instant;
 
-/// Cost tier of a presolve pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PassTier {
     #[default]
@@ -29,7 +23,6 @@ impl PassTier {
     }
 }
 
-/// Outcome of running a single presolve pass or a full pass pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PassOutcome {
     Changed,
@@ -46,7 +39,6 @@ impl PassOutcome {
     }
 }
 
-/// Snapshot of active problem dimensions used for deterministic accounting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PassMetrics {
     pub active_rows: usize,
@@ -54,7 +46,6 @@ pub struct PassMetrics {
     pub active_nnz: usize,
 }
 
-/// Accumulated statistics for a single registered pass.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PassRecord {
     pub name: &'static str,
@@ -67,22 +58,13 @@ pub struct PassRecord {
     pub elapsed_secs: f64,
 }
 
-/// Deterministic gating and cooldown policy for a pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PassPolicy {
-    /// Maximum total invocations of this pass across all rounds (`None` = unlimited).
     pub max_runs: Option<usize>,
-    /// Number of subsequent rounds to skip this pass after an `Unchanged` run.
     pub cooldown_on_no_progress: usize,
-    /// Permanently disable this pass for the rest of the solve after an `Unchanged` run.
     pub disable_on_no_progress: bool,
-    /// Whether progress made by another pass resets this pass's active cooldown.
     pub reset_cooldown_on_change: bool,
-    /// Skip this pass if no other pass has mutated the model since its last run.
     pub skip_if_unchanged_since_last_run: bool,
-    /// Optional deterministic minimum reduction threshold in permille (parts per 1000).
-    /// If set and a run's row/col/nnz reduction is strictly below this threshold, the
-    /// pass is permanently disabled for the remainder of the solve.
     pub min_reduction_permille: Option<u32>,
 }
 
@@ -97,66 +79,49 @@ impl PassPolicy {
             min_reduction_permille: None,
         }
     }
-
     pub const fn medium() -> Self {
         Self {
-            max_runs: None,
             cooldown_on_no_progress: 1,
-            disable_on_no_progress: false,
-            reset_cooldown_on_change: false,
-            skip_if_unchanged_since_last_run: false,
-            min_reduction_permille: None,
+            ..Self::fast()
         }
     }
-
     pub const fn heavy() -> Self {
         Self {
             max_runs: Some(2),
-            cooldown_on_no_progress: 0,
             disable_on_no_progress: true,
-            reset_cooldown_on_change: false,
-            skip_if_unchanged_since_last_run: false,
-            min_reduction_permille: None,
+            ..Self::fast()
         }
     }
-
     pub const fn with_max_runs(mut self, max_runs: usize) -> Self {
         self.max_runs = Some(max_runs);
         self
     }
-
     pub const fn with_unlimited_runs(mut self) -> Self {
         self.max_runs = None;
         self
     }
-
     pub const fn with_cooldown(mut self, rounds: usize) -> Self {
         self.cooldown_on_no_progress = rounds;
         self
     }
-
     pub const fn with_disable_on_no_progress(mut self, disable: bool) -> Self {
         self.disable_on_no_progress = disable;
         self
     }
-
     pub const fn with_reset_cooldown_on_change(mut self, reset: bool) -> Self {
         self.reset_cooldown_on_change = reset;
         self
     }
-
     pub const fn with_skip_if_unchanged(mut self, skip: bool) -> Self {
         self.skip_if_unchanged_since_last_run = skip;
         self
     }
-
     pub const fn with_min_reduction_permille(mut self, permille: u32) -> Self {
         self.min_reduction_permille = Some(permille);
         self
     }
 }
 
-/// Optional deterministic diminishing-returns stop rule between outer rounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoundStopPolicy {
     pub warmup_small: usize,
@@ -176,25 +141,17 @@ impl RoundStopPolicy {
     }
 }
 
-fn normalize_pass_name(raw: &str) -> String {
+fn normalize_name(raw: &str) -> String {
     raw.trim().to_ascii_lowercase().replace('-', "_")
 }
 
 fn parse_pass_list(raw: &str) -> Vec<String> {
     raw.split([',', ';', ' '])
-        .map(normalize_pass_name)
+        .map(normalize_name)
         .filter(|s| !s.is_empty())
         .collect()
 }
 
-fn parse_bool_env(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
-}
-
-/// Configuration controlling which passes are enabled and whether tracing is emitted.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PassConfig {
     pub only_passes: Option<Vec<String>>,
@@ -207,51 +164,45 @@ impl PassConfig {
         Self::default()
     }
 
-    /// Construct a config from optional raw list strings (pure, suitable for tests).
     pub fn from_parts(only: Option<&str>, disable: Option<&str>, trace: bool) -> Self {
-        let only_passes = only.and_then(|s| {
-            let list = parse_pass_list(s);
-            (!list.is_empty()).then_some(list)
-        });
-        let disabled_passes = disable.map(parse_pass_list).unwrap_or_default();
+        let only_passes = only.map(parse_pass_list).filter(|v| !v.is_empty());
         Self {
             only_passes,
-            disabled_passes,
+            disabled_passes: disable.map(parse_pass_list).unwrap_or_default(),
             trace,
         }
     }
 
-    /// Read `{prefix}_ONLY`, `{prefix}_DISABLE`, and `{prefix}_TRACE` from the environment.
     pub fn from_env(prefix: &str) -> Self {
         let only = std::env::var(format!("{prefix}_ONLY")).ok();
         let disable = std::env::var(format!("{prefix}_DISABLE")).ok();
         let trace = std::env::var(format!("{prefix}_TRACE"))
             .ok()
-            .is_some_and(|v| parse_bool_env(&v));
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
         Self::from_parts(only.as_deref(), disable.as_deref(), trace)
     }
 
-    /// Disable a pass by name (case-insensitive, `-` and `_` are equivalent).
     pub fn disable(mut self, pass_name: impl AsRef<str>) -> Self {
-        let norm = normalize_pass_name(pass_name.as_ref());
-        if !norm.is_empty() && !self.disabled_passes.iter().any(|p| p == &norm) {
+        let norm = normalize_name(pass_name.as_ref());
+        if !norm.is_empty() && !self.disabled_passes.contains(&norm) {
             self.disabled_passes.push(norm);
         }
         self
     }
 
-    /// Restrict execution to only the specified pass names.
-    pub fn only<I, S>(mut self, pass_names: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let list: Vec<String> = pass_names
-            .into_iter()
-            .map(|s| normalize_pass_name(s.as_ref()))
-            .filter(|s| !s.is_empty())
-            .collect();
-        self.only_passes = Some(list);
+    pub fn only<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, pass_names: I) -> Self {
+        self.only_passes = Some(
+            pass_names
+                .into_iter()
+                .map(|s| normalize_name(s.as_ref()))
+                .filter(|s| !s.is_empty())
+                .collect(),
+        );
         self
     }
 
@@ -261,18 +212,15 @@ impl PassConfig {
     }
 
     pub fn is_enabled(&self, pass_name: &str) -> bool {
-        let norm = normalize_pass_name(pass_name);
-        if self.disabled_passes.iter().any(|p| p == &norm) {
-            return false;
-        }
-        match &self.only_passes {
-            Some(only) => only.iter().any(|p| p == &norm),
-            None => true,
-        }
+        let norm = normalize_name(pass_name);
+        !self.disabled_passes.contains(&norm)
+            && self
+                .only_passes
+                .as_ref()
+                .is_none_or(|only| only.contains(&norm))
     }
 }
 
-/// A single presolve transformation pass operating on context `Ctx`.
 pub trait PresolvePass<Ctx> {
     fn name(&self) -> &'static str;
     fn tier(&self) -> PassTier;
@@ -280,7 +228,6 @@ pub trait PresolvePass<Ctx> {
     fn run(&self, ctx: &mut Ctx) -> PassOutcome;
 }
 
-/// Function-backed pass descriptor for concise pass registration.
 pub struct FnPass<Ctx, F> {
     name: &'static str,
     tier: PassTier,
@@ -289,10 +236,7 @@ pub struct FnPass<Ctx, F> {
     _marker: std::marker::PhantomData<fn(&mut Ctx) -> PassOutcome>,
 }
 
-impl<Ctx, F> FnPass<Ctx, F>
-where
-    F: Fn(&mut Ctx) -> PassOutcome,
-{
+impl<Ctx, F: Fn(&mut Ctx) -> PassOutcome> FnPass<Ctx, F> {
     pub const fn new(name: &'static str, tier: PassTier, policy: PassPolicy, runner: F) -> Self {
         Self {
             name,
@@ -304,50 +248,33 @@ where
     }
 }
 
-impl<Ctx, F> PresolvePass<Ctx> for FnPass<Ctx, F>
-where
-    F: Fn(&mut Ctx) -> PassOutcome,
-{
+impl<Ctx, F: Fn(&mut Ctx) -> PassOutcome> PresolvePass<Ctx> for FnPass<Ctx, F> {
     fn name(&self) -> &'static str {
         self.name
     }
-
     fn tier(&self) -> PassTier {
         self.tier
     }
-
     fn policy(&self) -> PassPolicy {
         self.policy
     }
-
     fn run(&self, ctx: &mut Ctx) -> PassOutcome {
         (self.runner)(ctx)
     }
 }
 
-/// Context hooks exposed by a presolver to [`PassManager`].
 pub trait PresolveContext {
     fn metrics(&self) -> PassMetrics;
-
-    /// Outer caller deadline check (never an internal per-pass wall-clock heuristic).
     fn is_deadline_exceeded(&self) -> bool {
         false
     }
-
-    /// Called once at the start of each outer round.
     fn on_round_start(&mut self, _round: usize, _before: PassMetrics) {}
-
-    /// Called immediately after a pass returns [`PassOutcome::Changed`].
     fn on_pass_changed(&mut self, _pass_name: &'static str, _tier: PassTier) -> PassOutcome {
         PassOutcome::Unchanged
     }
-
-    /// Called at the end of a round when at least one pass made progress.
     fn on_round_end(&mut self, _round: usize, _round_changed: bool) -> PassOutcome {
         PassOutcome::Unchanged
     }
-
-    /// Called once after the outer loop terminates cleanly.
     fn on_finish(&mut self) -> PassOutcome {
         PassOutcome::Unchanged
     }
@@ -361,7 +288,6 @@ struct PassSlot<'a, Ctx> {
     last_run_epoch: Option<u64>,
 }
 
-/// Ordered, deterministic presolve pass pipeline manager.
 pub struct PassManager<'a, Ctx> {
     passes: Vec<PassSlot<'a, Ctx>>,
     config: PassConfig,
@@ -384,27 +310,22 @@ impl<'a, Ctx: PresolveContext> PassManager<'a, Ctx> {
             mutation_epoch: 0,
         }
     }
-
     pub fn with_max_rounds(mut self, max_rounds: usize) -> Self {
         self.max_rounds = Some(max_rounds);
         self
     }
-
     pub fn with_round_stop(mut self, policy: RoundStopPolicy) -> Self {
         self.round_stop_policy = Some(policy);
         self
     }
-
     pub fn with_stop_on_empty_nnz(mut self, stop: bool) -> Self {
         self.stop_on_empty_nnz = stop;
         self
     }
-
     pub fn with_deadline_returns_time_limit(mut self, as_time_limit: bool) -> Self {
         self.deadline_returns_time_limit = as_time_limit;
         self
     }
-
     pub fn config(&self) -> &PassConfig {
         &self.config
     }
@@ -424,32 +345,29 @@ impl<'a, Ctx: PresolveContext> PassManager<'a, Ctx> {
         });
     }
 
-    pub fn add_fn_pass<F>(
+    pub fn add_fn_pass<F: Fn(&mut Ctx) -> PassOutcome + 'a>(
         &mut self,
         name: &'static str,
         tier: PassTier,
         policy: PassPolicy,
         runner: F,
     ) where
-        F: Fn(&mut Ctx) -> PassOutcome + 'a,
         Ctx: 'a,
     {
         self.add_pass(FnPass::new(name, tier, policy, runner));
     }
 
     pub fn records(&self) -> Vec<PassRecord> {
-        self.passes.iter().map(|slot| slot.record.clone()).collect()
+        self.passes.iter().map(|s| s.record.clone()).collect()
     }
 
     pub fn format_trace(&self, label: &str) -> String {
-        let mut out = String::new();
-        let _ = writeln!(
-            out,
-            "[{label}] {:<24} {:<7} {:>5} {:>5} {:>8} {:>8} {:>10} {:>9}",
+        let mut out = format!(
+            "[{label}] {:<24} {:<7} {:>5} {:>5} {:>8} {:>8} {:>10} {:>9}\n",
             "pass", "tier", "runs", "skips", "rows-", "cols-", "nnz-", "time_ms"
         );
-        for slot in &self.passes {
-            let r = &slot.record;
+        for s in &self.passes {
+            let r = &s.record;
             let _ = writeln!(
                 out,
                 "[{label}] {:<24} {:<7} {:>5} {:>5} {:>8} {:>8} {:>10} {:>9.3}",
@@ -472,22 +390,33 @@ impl<'a, Ctx: PresolveContext> PassManager<'a, Ctx> {
         }
     }
 
+    fn resolve_hook(&mut self, hook: PassOutcome) -> Result<bool, PassOutcome> {
+        if hook == PassOutcome::Changed {
+            self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        }
+        if hook.is_terminal() {
+            if hook == PassOutcome::TimeLimit && !self.deadline_returns_time_limit {
+                return Ok(true);
+            }
+            return Err(hook);
+        }
+        Ok(false)
+    }
+
     pub fn run(&mut self, ctx: &mut Ctx) -> PassOutcome {
         let mut any_changed = false;
         let max_rounds = self.max_rounds.unwrap_or(usize::MAX);
-
         for round in 0..max_rounds {
             if round > 0 && ctx.is_deadline_exceeded() {
-                if self.deadline_returns_time_limit {
-                    return PassOutcome::TimeLimit;
-                }
-                break;
+                return if self.deadline_returns_time_limit {
+                    PassOutcome::TimeLimit
+                } else {
+                    break;
+                };
             }
-
             let before_round = ctx.metrics();
             ctx.on_round_start(round, before_round);
-            let mut round_changed = false;
-            let mut stopped_early = false;
+            let (mut round_changed, mut stopped_early) = (false, false);
 
             for idx in 0..self.passes.len() {
                 if round > 0 && ctx.is_deadline_exceeded() {
@@ -497,30 +426,22 @@ impl<'a, Ctx: PresolveContext> PassManager<'a, Ctx> {
                     stopped_early = true;
                     break;
                 }
-
-                let name = self.passes[idx].pass.name();
-                let tier = self.passes[idx].pass.tier();
-                let policy = self.passes[idx].pass.policy();
-
-                if !self.config.is_enabled(name) || self.passes[idx].permanently_disabled {
-                    self.passes[idx].record.skips += 1;
-                    continue;
-                }
-                if policy
-                    .max_runs
-                    .is_some_and(|max| self.passes[idx].record.runs >= max)
-                {
-                    self.passes[idx].record.skips += 1;
-                    continue;
-                }
-                if self.passes[idx].cooldown_remaining > 0 {
-                    self.passes[idx].cooldown_remaining -= 1;
-                    self.passes[idx].record.skips += 1;
-                    continue;
-                }
-                if policy.skip_if_unchanged_since_last_run
-                    && self.passes[idx].last_run_epoch == Some(self.mutation_epoch)
-                {
+                let (name, tier, policy) = {
+                    let p = &self.passes[idx].pass;
+                    (p.name(), p.tier(), p.policy())
+                };
+                let skip = !self.config.is_enabled(name)
+                    || self.passes[idx].permanently_disabled
+                    || policy
+                        .max_runs
+                        .is_some_and(|m| self.passes[idx].record.runs >= m)
+                    || (self.passes[idx].cooldown_remaining > 0 && {
+                        self.passes[idx].cooldown_remaining -= 1;
+                        true
+                    })
+                    || (policy.skip_if_unchanged_since_last_run
+                        && self.passes[idx].last_run_epoch == Some(self.mutation_epoch));
+                if skip {
                     self.passes[idx].record.skips += 1;
                     continue;
                 }
@@ -530,24 +451,18 @@ impl<'a, Ctx: PresolveContext> PassManager<'a, Ctx> {
                 let outcome = self.passes[idx].pass.run(ctx);
                 let elapsed = t0.elapsed().as_secs_f64();
                 let after = ctx.metrics();
-
-                let rows_removed = before.active_rows.saturating_sub(after.active_rows);
-                let cols_removed = before.active_cols.saturating_sub(after.active_cols);
-                let nnz_removed = before.active_nnz.saturating_sub(after.active_nnz);
-                let mutated = outcome == PassOutcome::Changed
-                    || rows_removed > 0
-                    || cols_removed > 0
-                    || nnz_removed > 0;
-                if mutated {
+                let dr = before.active_rows.saturating_sub(after.active_rows);
+                let dc = before.active_cols.saturating_sub(after.active_cols);
+                let dn = before.active_nnz.saturating_sub(after.active_nnz);
+                if outcome == PassOutcome::Changed || dr > 0 || dc > 0 || dn > 0 {
                     self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
                 }
-
                 let slot = &mut self.passes[idx];
                 slot.record.runs += 1;
                 slot.record.elapsed_secs += elapsed;
-                slot.record.rows_removed += rows_removed;
-                slot.record.cols_removed += cols_removed;
-                slot.record.nnz_removed += nnz_removed;
+                slot.record.rows_removed += dr;
+                slot.record.cols_removed += dc;
+                slot.record.nnz_removed += dn;
                 slot.last_run_epoch = Some(self.mutation_epoch);
 
                 match outcome {
@@ -562,41 +477,32 @@ impl<'a, Ctx: PresolveContext> PassManager<'a, Ctx> {
                     PassOutcome::Changed => {
                         round_changed = true;
                         any_changed = true;
-                        if let Some(permille) = policy.min_reduction_permille {
-                            let denom = 1000u64;
-                            let threshold = u64::from(permille);
-                            let row_ok = before.active_rows > 0
-                                && (rows_removed as u64).saturating_mul(denom)
-                                    >= (before.active_rows as u64).saturating_mul(threshold);
-                            let col_ok = before.active_cols > 0
-                                && (cols_removed as u64).saturating_mul(denom)
-                                    >= (before.active_cols as u64).saturating_mul(threshold);
-                            let nnz_ok = before.active_nnz > 0
-                                && (nnz_removed as u64).saturating_mul(denom)
-                                    >= (before.active_nnz as u64).saturating_mul(threshold);
-                            if !row_ok && !col_ok && !nnz_ok {
+                        if let Some(pm) = policy.min_reduction_permille {
+                            let ok = |rem: usize, orig: usize| {
+                                orig > 0
+                                    && (rem as u64).saturating_mul(1000)
+                                        >= (orig as u64).saturating_mul(u64::from(pm))
+                            };
+                            if !ok(dr, before.active_rows)
+                                && !ok(dc, before.active_cols)
+                                && !ok(dn, before.active_nnz)
+                            {
                                 self.passes[idx].permanently_disabled = true;
                             }
                         }
-
-                        for (other_idx, other) in self.passes.iter_mut().enumerate() {
-                            if other_idx != idx && other.pass.policy().reset_cooldown_on_change {
+                        for (j, other) in self.passes.iter_mut().enumerate() {
+                            if j != idx && other.pass.policy().reset_cooldown_on_change {
                                 other.cooldown_remaining = 0;
                             }
                         }
-
-                        let hook = ctx.on_pass_changed(name, tier);
-                        if hook == PassOutcome::Changed {
-                            self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
-                        }
-                        if hook.is_terminal() {
-                            if hook == PassOutcome::TimeLimit && !self.deadline_returns_time_limit {
+                        match self.resolve_hook(ctx.on_pass_changed(name, tier)) {
+                            Err(term) => return term,
+                            Ok(true) => {
                                 stopped_early = true;
                                 break;
                             }
-                            return hook;
+                            Ok(false) => {}
                         }
-
                         if self.stop_on_empty_nnz && ctx.metrics().active_nnz == 0 {
                             stopped_early = true;
                             break;
@@ -615,18 +521,11 @@ impl<'a, Ctx: PresolveContext> PassManager<'a, Ctx> {
             if stopped_early || !round_changed {
                 break;
             }
-
-            let end_hook = ctx.on_round_end(round, round_changed);
-            if end_hook == PassOutcome::Changed {
-                self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+            match self.resolve_hook(ctx.on_round_end(round, round_changed)) {
+                Err(term) => return term,
+                Ok(true) => break,
+                Ok(false) => {}
             }
-            if end_hook.is_terminal() {
-                if end_hook == PassOutcome::TimeLimit && !self.deadline_returns_time_limit {
-                    break;
-                }
-                return end_hook;
-            }
-
             let after_round = ctx.metrics();
             if self.stop_on_empty_nnz && after_round.active_nnz == 0 {
                 break;
@@ -638,30 +537,23 @@ impl<'a, Ctx: PresolveContext> PassManager<'a, Ctx> {
                     stop.warmup_small
                 };
                 if round >= warmup
-                    && before_round.active_nnz.saturating_sub(after_round.active_nnz)
+                    && before_round
+                        .active_nnz
+                        .saturating_sub(after_round.active_nnz)
                         < before_round.active_nnz.div_ceil(stop.min_nnz_drop_divisor)
                 {
                     break;
                 }
             }
         }
-
-        let finish = ctx.on_finish();
-        if finish.is_terminal() {
-            if finish == PassOutcome::TimeLimit && !self.deadline_returns_time_limit {
-                return if any_changed {
-                    PassOutcome::Changed
-                } else {
-                    PassOutcome::Unchanged
-                };
-            }
-            return finish;
-        }
-
-        if any_changed {
+        let default_out = if any_changed {
             PassOutcome::Changed
         } else {
             PassOutcome::Unchanged
+        };
+        match self.resolve_hook(ctx.on_finish()) {
+            Err(term) => term,
+            Ok(_) => default_out,
         }
     }
 }
@@ -676,6 +568,7 @@ mod tests {
         nnz: usize,
         log: Vec<&'static str>,
         fast_steps_left: usize,
+        deadline_exceeded: bool,
     }
 
     impl PresolveContext for DummyCtx {
@@ -686,171 +579,143 @@ mod tests {
                 active_nnz: self.nnz,
             }
         }
+        fn is_deadline_exceeded(&self) -> bool {
+            self.deadline_exceeded
+        }
     }
 
     #[test]
-    fn pass_config_parses_only_disable_and_normalizes_names() {
+    fn env_config_normalizes_and_filters_passes() {
         let cfg = PassConfig::from_parts(
-            Some("dual_fixing, parallel-rows, dependent_eq"),
-            Some("DEPENDENT-EQ"),
+            Some("Singleton-Rows, probing, doubleton_eq"),
+            Some("PROBING"),
             true,
         );
         assert!(cfg.trace);
-        assert!(cfg.is_enabled("dual_fixing"));
-        assert!(cfg.is_enabled("parallel_rows"));
-        assert!(cfg.is_enabled("parallel-rows"));
-        assert!(!cfg.is_enabled("dependent_eq"));
-        assert!(!cfg.is_enabled("aggregator"));
+        assert!(cfg.is_enabled("singleton_rows"));
+        assert!(cfg.is_enabled("doubleton-eq"));
+        assert!(!cfg.is_enabled("probing"));
+        assert!(!cfg.is_enabled("symmetry_folding"));
     }
 
     #[test]
-    fn deterministic_cooldown_and_max_runs_skip_unproductive_passes() {
+    fn cooldown_and_disable_on_no_progress_are_deterministic() {
         let mut ctx = DummyCtx {
             rows: 100,
             cols: 100,
             nnz: 1000,
             log: Vec::new(),
-            fast_steps_left: 4,
+            fast_steps_left: 3,
+            deadline_exceeded: false,
         };
-        let mut pm: PassManager<'_, DummyCtx> =
-            PassManager::new(PassConfig::new()).with_max_rounds(5);
+        let mut pm = PassManager::<DummyCtx>::new(PassConfig::new()).with_max_rounds(5);
         pm.add_fn_pass("fast_pass", PassTier::Fast, PassPolicy::fast(), |c| {
-            c.log.push("fast_pass");
+            c.log.push("fast");
             if c.fast_steps_left > 0 {
                 c.fast_steps_left -= 1;
-                c.rows -= 1;
-                c.nnz -= 10;
+                c.nnz = c.nnz.saturating_sub(10);
                 PassOutcome::Changed
             } else {
                 PassOutcome::Unchanged
             }
         });
-        pm.add_fn_pass(
-            "medium_noop",
-            PassTier::Medium,
-            PassPolicy::medium().with_cooldown(2),
-            |c| {
-                c.log.push("medium_noop");
-                PassOutcome::Unchanged
-            },
-        );
-        pm.add_fn_pass("heavy_noop", PassTier::Heavy, PassPolicy::heavy(), |c| {
-            c.log.push("heavy_noop");
+        pm.add_fn_pass("medium_pass", PassTier::Medium, PassPolicy::medium(), |c| {
+            c.log.push("medium");
             PassOutcome::Unchanged
         });
-
-        let out = pm.run(&mut ctx);
-        assert_eq!(out, PassOutcome::Changed);
-
-        let records = pm.records();
-        // 5 rounds executed (rounds 0..3 changed, round 4 unchanged -> break).
-        assert_eq!(records[0].name, "fast_pass");
-        assert_eq!(records[0].runs, 5);
-        assert_eq!(records[0].skips, 0);
-        assert_eq!(records[0].rows_removed, 4);
-        assert_eq!(records[0].nnz_removed, 40);
-
-        // medium_noop ran in round 0, cooled down in rounds 1 & 2, ran in round 3, cooled down in round 4.
-        assert_eq!(records[1].name, "medium_noop");
-        assert_eq!(records[1].runs, 2);
-        assert_eq!(records[1].skips, 3);
-
-        // heavy_noop ran in round 0, permanently disabled after 0 progress -> skipped in rounds 1..4.
-        assert_eq!(records[2].name, "heavy_noop");
-        assert_eq!(records[2].runs, 1);
-        assert_eq!(records[2].skips, 4);
+        pm.add_fn_pass("heavy_pass", PassTier::Heavy, PassPolicy::heavy(), |c| {
+            c.log.push("heavy");
+            PassOutcome::Unchanged
+        });
+        assert_eq!(pm.run(&mut ctx), PassOutcome::Changed);
+        assert_eq!(ctx.log.iter().filter(|&&s| s == "heavy").count(), 1);
+        assert_eq!(ctx.log.iter().filter(|&&s| s == "medium").count(), 2);
+        let recs = pm.records();
+        assert_eq!(recs[0].runs, 4);
+        assert_eq!(recs[0].nnz_removed, 30);
+        assert_eq!(recs[1].runs, 2);
+        assert_eq!(recs[1].skips, 2);
+        assert_eq!(recs[2].runs, 1);
+        assert_eq!(recs[2].skips, 3);
     }
 
     #[test]
-    fn disabled_pass_is_never_run_and_counts_skips() {
+    fn skip_if_unchanged_and_permille_threshold_work() {
+        let mut ctx = DummyCtx {
+            rows: 1000,
+            cols: 1000,
+            nnz: 10_000,
+            log: Vec::new(),
+            fast_steps_left: 0,
+            deadline_exceeded: false,
+        };
+        let mut pm = PassManager::<DummyCtx>::new(PassConfig::new()).with_max_rounds(4);
+        pm.add_fn_pass(
+            "tiny_gain",
+            PassTier::Heavy,
+            PassPolicy::fast()
+                .with_skip_if_unchanged(true)
+                .with_min_reduction_permille(10),
+            |c| {
+                c.log.push("tiny");
+                c.nnz -= 5;
+                PassOutcome::Changed
+            },
+        );
+        pm.add_fn_pass("noop", PassTier::Fast, PassPolicy::fast(), |c| {
+            c.log.push("noop");
+            PassOutcome::Unchanged
+        });
+        assert_eq!(pm.run(&mut ctx), PassOutcome::Changed);
+        assert_eq!(ctx.log.iter().filter(|&&s| s == "tiny").count(), 1);
+    }
+
+    #[test]
+    fn round_zero_never_aborts_before_first_round_on_deadline() {
         let mut ctx = DummyCtx {
             rows: 10,
             cols: 10,
-            nnz: 50,
+            nnz: 100,
             log: Vec::new(),
-            fast_steps_left: 1,
+            fast_steps_left: 2,
+            deadline_exceeded: true,
         };
-        let cfg = PassConfig::new().disable("blocked");
-        let mut pm: PassManager<'_, DummyCtx> = PassManager::new(cfg);
-        pm.add_fn_pass("blocked", PassTier::Medium, PassPolicy::medium(), |c| {
-            c.log.push("blocked");
-            c.rows -= 5;
+        let mut pm = PassManager::<DummyCtx>::new(PassConfig::new())
+            .with_max_rounds(5)
+            .with_deadline_returns_time_limit(true);
+        pm.add_fn_pass("fast", PassTier::Fast, PassPolicy::fast(), |c| {
+            c.log.push("fast");
+            c.nnz -= 10;
             PassOutcome::Changed
         });
-
-        let out = pm.run(&mut ctx);
-        assert_eq!(out, PassOutcome::Unchanged);
-        assert!(ctx.log.is_empty());
-        assert_eq!(ctx.rows, 10);
-        let recs = pm.records();
-        assert_eq!(recs[0].runs, 0);
-        assert_eq!(recs[0].skips, 1);
+        assert_eq!(pm.run(&mut ctx), PassOutcome::TimeLimit);
+        assert_eq!(ctx.log, vec!["fast"]);
     }
 
     #[test]
-    fn trace_table_formats_cleanly() {
+    fn trace_formatting_renders_table() {
         let mut ctx = DummyCtx {
             rows: 10,
             cols: 10,
-            nnz: 50,
+            nnz: 100,
             log: Vec::new(),
             fast_steps_left: 1,
+            deadline_exceeded: false,
         };
-        let mut pm: PassManager<'_, DummyCtx> = PassManager::new(PassConfig::new().with_trace(false));
+        let mut pm =
+            PassManager::<DummyCtx>::new(PassConfig::new().with_trace(true)).with_max_rounds(2);
         pm.add_fn_pass("demo", PassTier::Fast, PassPolicy::fast(), |c| {
             if c.fast_steps_left > 0 {
                 c.fast_steps_left -= 1;
                 c.rows -= 2;
-                c.nnz -= 8;
                 PassOutcome::Changed
             } else {
                 PassOutcome::Unchanged
             }
         });
-        pm.run(&mut ctx);
-        let table = pm.format_trace("TEST");
-        assert!(table.contains("[TEST] pass"));
-        assert!(table.contains("demo"));
-        assert!(table.contains("fast"));
-    }
-
-    #[test]
-    fn idempotency_guard_skips_pass_when_no_other_pass_mutated_model() {
-        let mut ctx = DummyCtx {
-            rows: 50,
-            cols: 50,
-            nnz: 500,
-            log: Vec::new(),
-            fast_steps_left: 0,
-        };
-        let mut pm: PassManager<'_, DummyCtx> =
-            PassManager::new(PassConfig::new()).with_max_rounds(4);
-        // Fast pass makes no changes.
-        pm.add_fn_pass("noop_fast", PassTier::Fast, PassPolicy::fast(), |c| {
-            c.log.push("noop_fast");
-            PassOutcome::Unchanged
-        });
-        // Idempotent heavy pass removes 10 rows on its first run (returning Changed),
-        // triggering round 1. Since no other pass mutates the model between round 0's
-        // heavy pass and round 1's heavy pass, round 1 must skip it!
-        pm.add_fn_pass(
-            "idempotent_lu",
-            PassTier::Heavy,
-            PassPolicy::heavy().with_skip_if_unchanged(true),
-            |c| {
-                c.log.push("idempotent_lu");
-                c.rows = c.rows.saturating_sub(10);
-                c.nnz = c.nnz.saturating_sub(100);
-                PassOutcome::Changed
-            },
-        );
-
-        let out = pm.run(&mut ctx);
-        assert_eq!(out, PassOutcome::Changed);
-        let recs = pm.records();
-        assert_eq!(recs[1].name, "idempotent_lu");
-        assert_eq!(recs[1].runs, 1);
-        assert_eq!(recs[1].skips, 1);
-        assert_eq!(ctx.rows, 40);
+        let _ = pm.run(&mut ctx);
+        let trace = pm.format_trace("lp-pre");
+        assert!(trace.contains("[lp-pre] demo"));
+        assert!(trace.contains("fast"));
     }
 }

@@ -463,10 +463,10 @@ fn signed_step(dual: f64, alpha: f64, direction: i8) -> f64 {
 mod tests {
     use super::*;
 
-    // Sort every coarse survivor by its tight breakpoint. Suffix minima of
-    // relaxed breakpoints give the exact Harris thresholds independently of
-    // the production bucket. Replay swaps only for within-group visit order:
-    // it affects rounded sums, duplicate priorities and the ordered flip list.
+    /// Sort every coarse survivor by its tight breakpoint. Suffix minima of
+    /// relaxed breakpoints give the exact Harris thresholds independently of
+    /// the production bucket. Replay swaps only for within-group visit order:
+    /// it affects rounded sums, duplicate priorities and the ordered flip list.
     fn full_sort_reference(
         row: &DualRow,
         ranges: &[f64],

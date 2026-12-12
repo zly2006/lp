@@ -53,8 +53,8 @@ impl Presolver {
         let est_bytes = size_new
             .saturating_mul(160)
             .saturating_add(eq_nnz.saturating_mul(48));
-        let mem_budget = crate::ipm_api::host_memory_budget_bytes()
-            / if overdetermined { 16 } else { 64 };
+        let mem_budget =
+            crate::ipm_api::host_memory_budget_bytes() / if overdetermined { 16 } else { 64 };
         if est_bytes > mem_budget {
             return (LoopOutcome::Continue, false);
         }
@@ -87,9 +87,8 @@ impl Presolver {
         }
         a_start.resize(size_new + 1, a_index.len());
 
-        let matrix = crate::matrix::SparseMatrix::from_csc(
-            size_new, size_new, a_start, a_index, a_value,
-        );
+        let matrix =
+            crate::matrix::SparseMatrix::from_csc(size_new, size_new, a_start, a_index, a_value);
         let mut base_index: Vec<usize> = (0..size_new).collect();
         let mut nonbase_index: Vec<usize> = (size_new..2 * size_new).collect();
         let mut inverse_nonbase = vec![-1i32; 2 * size_new];

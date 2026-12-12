@@ -19,9 +19,9 @@ use crate::dual_row::INF;
 use crate::ipm_form::ProductSum;
 use crate::mps::LpModel;
 use parallel::ParallelAxis;
-use postsolve::{LiftedBound, PostsolveOp};
 #[cfg(test)]
 use postsolve::supported_row_prices;
+use postsolve::{LiftedBound, PostsolveOp};
 pub use postsolve::{PostsolveData, original_solution_metrics, verify_postsolve};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -39,7 +39,7 @@ const IMPLIED_MARGIN: f64 = 1e-12;
 const MIN_COEFF_IMPLIED: f64 = 1e-6;
 const MAX_NNZ_IMPLIED: usize = 20;
 const AGGREGATION_PIVOT_THRESHOLD: f64 = 1e-3;
-// Every accepted substitution must respect this net matrix-growth budget.
+/// Every accepted substitution must respect this net matrix-growth budget.
 const AGGREGATION_MAX_FILL: isize = 0;
 
 #[inline]
@@ -52,7 +52,7 @@ fn has_ub(v: f64) -> bool {
     v < INF_THRESH
 }
 
-// A bound multiplier belongs to the side that actually narrowed the domain.
+/// A bound multiplier belongs to the side that actually narrowed the domain.
 #[derive(Clone, Copy, Debug)]
 struct TightenedSides {
     lower: bool,
@@ -65,8 +65,8 @@ impl TightenedSides {
     }
 }
 
-// Round only after cancellation in the affine inverse and in c - A^T y.
-// A lost low bit can change the sign of a price on a one-sided column.
+/// Round only after cancellation in the affine inverse and in c - A^T y.
+/// A lost low bit can change the sign of a price on a one-sided column.
 fn residual_sum(base: f64, terms: impl Iterator<Item = (f64, f64)>) -> ProductSum {
     let mut sum = ProductSum::default();
     sum.add_product(1.0, base);
@@ -93,8 +93,8 @@ impl PriceRounding {
     }
 }
 
-// Even a one-ulp negative price has no supporting bound on a column
-// unbounded above. Check the exact numerator minus the rounded product.
+/// Even a one-ulp negative price has no supporting bound on a column
+/// unbounded above. Check the exact numerator minus the rounded product.
 fn pivot_price(mut numerator: ProductSum, pivot: f64, rounding: PriceRounding) -> f64 {
     let mut price = numerator.value() / pivot;
     if matches!(rounding, PriceRounding::Nearest) || !price.is_finite() {
@@ -129,9 +129,9 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-// A rounded product can agree with a near-parallel coefficient on every
-// entry. FMA tests the real product error, provided its low bits cannot
-// underflow: a product of two binary64 significands has at most 106 bits.
+/// A rounded product can agree with a near-parallel coefficient on every
+/// entry. FMA tests the real product error, provided its low bits cannot
+/// underflow: a product of two binary64 significands has at most 106 bits.
 fn exact_product(a: f64, b: f64, expected: f64) -> bool {
     if !a.is_finite() || !b.is_finite() || !expected.is_finite() {
         return false;
@@ -142,11 +142,31 @@ fn exact_product(a: f64, b: f64, expected: f64) -> bool {
     expected.abs() >= f64::MIN_POSITIVE * (1u64 << 54) as f64 && a.mul_add(b, -expected) == 0.0
 }
 
-// FastTwoSum: accept only exactly representable endpoint translations.
+/// FastTwoSum: accept only exactly representable endpoint translations.
 fn exact_sum(a: f64, b: f64) -> Option<f64> {
     let (large, small) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
     let sum = large + small;
     (sum.is_finite() && sum - large == small).then_some(sum)
+}
+
+/// Check feasibility of an empty row `rl <= 0 <= ru`.
+#[inline]
+fn empty_row_feasible(rl: f64, ru: f64) -> bool {
+    !(has_lb(rl) && rl > FEAS_TOL) && !(has_ub(ru) && ru < -FEAS_TOL)
+}
+
+/// Validate `[lb, ub]`, clamping tiny inversions within `FEAS_TOL` to their midpoint.
+#[inline]
+fn clamp_interval(lb: &mut f64, ub: &mut f64) -> bool {
+    if has_lb(*lb) && has_ub(*ub) && *lb > *ub {
+        if *lb > *ub + FEAS_TOL {
+            return false;
+        }
+        let m = 0.5 * (*lb + *ub);
+        *lb = m;
+        *ub = m;
+    }
+    true
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
@@ -192,7 +212,6 @@ pub struct PresolveResult {
     pub stats: PresolveStats,
 }
 
-
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     row: u32,
@@ -212,7 +231,7 @@ enum LoopOutcome {
 
 struct Presolver {
     deadline: Option<Instant>,
-    // Bound coefficient visits for binding-face proofs and substitution plans.
+    /// Bound coefficient visits for binding-face proofs and substitution plans.
     substitution_scan_budget: usize,
     bound_propagation_budget: usize,
     name: String,
@@ -517,42 +536,25 @@ impl Presolver {
         });
     }
 
-    /// Tighten column `c` lower bound to `new_lb`. Returns `false` if infeasible.
-    fn tighten_col_lb(&mut self, c: usize, new_lb: f64, changed: &mut bool) -> bool {
-        if !has_lb(new_lb) {
-            return true;
-        }
-        if new_lb > self.col_lb[c] {
-            if has_ub(self.col_ub[c]) && new_lb > self.col_ub[c] + FEAS_TOL {
+    /// Tighten column `c` lower and/or upper bounds. Returns `false` if infeasible.
+    fn tighten_col_bounds(
+        &mut self,
+        c: usize,
+        new_lb: f64,
+        new_ub: f64,
+        changed: &mut bool,
+    ) -> bool {
+        if has_lb(new_lb) && new_lb > self.col_lb[c] {
+            self.col_lb[c] = new_lb;
+            if !clamp_interval(&mut self.col_lb[c], &mut self.col_ub[c]) {
                 return false;
-            }
-            if has_ub(self.col_ub[c]) && new_lb > self.col_ub[c] {
-                let m = 0.5 * (new_lb + self.col_ub[c]);
-                self.col_lb[c] = m;
-                self.col_ub[c] = m;
-            } else {
-                self.col_lb[c] = new_lb;
             }
             *changed = true;
         }
-        true
-    }
-
-    /// Tighten column `c` upper bound to `new_ub`. Returns `false` if infeasible.
-    fn tighten_col_ub(&mut self, c: usize, new_ub: f64, changed: &mut bool) -> bool {
-        if !has_ub(new_ub) {
-            return true;
-        }
-        if new_ub < self.col_ub[c] {
-            if has_lb(self.col_lb[c]) && new_ub < self.col_lb[c] - FEAS_TOL {
+        if has_ub(new_ub) && new_ub < self.col_ub[c] {
+            self.col_ub[c] = new_ub;
+            if !clamp_interval(&mut self.col_lb[c], &mut self.col_ub[c]) {
                 return false;
-            }
-            if has_lb(self.col_lb[c]) && new_ub < self.col_lb[c] {
-                let m = 0.5 * (self.col_lb[c] + new_ub);
-                self.col_lb[c] = m;
-                self.col_ub[c] = m;
-            } else {
-                self.col_ub[c] = new_ub;
             }
             *changed = true;
         }
@@ -560,31 +562,11 @@ impl Presolver {
     }
 
     fn initial_bound_check(&mut self) -> bool {
-        for c in 0..self.num_col {
-            if has_lb(self.col_lb[c]) && has_ub(self.col_ub[c]) {
-                if self.col_lb[c] > self.col_ub[c] + FEAS_TOL {
-                    return false;
-                }
-                if self.col_lb[c] > self.col_ub[c] {
-                    let m = 0.5 * (self.col_lb[c] + self.col_ub[c]);
-                    self.col_lb[c] = m;
-                    self.col_ub[c] = m;
-                }
-            }
-        }
-        for r in 0..self.num_row {
-            if has_lb(self.row_lb[r]) && has_ub(self.row_ub[r]) {
-                if self.row_lb[r] > self.row_ub[r] + FEAS_TOL {
-                    return false;
-                }
-                if self.row_lb[r] > self.row_ub[r] {
-                    let m = 0.5 * (self.row_lb[r] + self.row_ub[r]);
-                    self.row_lb[r] = m;
-                    self.row_ub[r] = m;
-                }
-            }
-        }
-        true
+        self.col_lb
+            .iter_mut()
+            .zip(&mut self.col_ub)
+            .chain(self.row_lb.iter_mut().zip(&mut self.row_ub))
+            .all(|(lb, ub)| clamp_interval(lb, ub))
     }
 
     #[inline]
@@ -592,8 +574,8 @@ impl Presolver {
         has_lb(self.row_lb[r]) && has_ub(self.row_ub[r]) && self.row_ub[r] == self.row_lb[r]
     }
 
-    // Recheck a binding activity in exact binary64 arithmetic. Even an apparent
-    // equality can hide positive slack when a small term is rounded away.
+    /// Recheck a binding activity in exact binary64 arithmetic. Even an apparent
+    /// equality can hide positive slack when a small term is rounded away.
     fn exact_activity(&self, r: usize, maximum: bool) -> Option<f64> {
         self.row_entries[r].iter().try_fold(0.0, |sum, &e| {
             let entry = self.entries[e as usize];
@@ -622,7 +604,7 @@ impl Presolver {
 
         // Rule 1: Empty row
         if nnz == 0 {
-            if (has_lb(rl) && rl > FEAS_TOL) || (has_ub(ru) && ru < -FEAS_TOL) {
+            if !empty_row_feasible(rl, ru) {
                 return (LoopOutcome::Infeasible, false);
             }
             self.delete_row(r);
@@ -632,34 +614,30 @@ impl Presolver {
 
         // Rule 4: Singleton row
         if nnz == 1 {
-            let e = self.row_entries[r][0];
-            let entry = self.entries[e as usize];
-            let c = entry.col as usize;
-            let a = entry.val;
+            let entry = self.entries[self.row_entries[r][0] as usize];
+            let (c, a) = (entry.col as usize, entry.val);
             if a == 0.0 {
-                if (has_lb(rl) && rl > FEAS_TOL) || (has_ub(ru) && ru < -FEAS_TOL) {
+                if !empty_row_feasible(rl, ru) {
                     return (LoopOutcome::Infeasible, false);
                 }
                 self.delete_row(r);
                 self.stats.empty_rows += 1;
                 return (LoopOutcome::Continue, true);
             }
-            let (new_lb, new_ub) = if a > 0.0 {
-                (
-                    if has_lb(rl) { rl / a } else { -INF },
-                    if has_ub(ru) { ru / a } else { INF },
-                )
+            let (lo_src, hi_src) = if a > 0.0 { (rl, ru) } else { (ru, rl) };
+            let new_lb = if (a > 0.0 && has_lb(lo_src)) || (a < 0.0 && has_ub(lo_src)) {
+                lo_src / a
             } else {
-                (
-                    if has_ub(ru) { ru / a } else { -INF },
-                    if has_lb(rl) { rl / a } else { INF },
-                )
+                -INF
+            };
+            let new_ub = if (a > 0.0 && has_ub(hi_src)) || (a < 0.0 && has_lb(hi_src)) {
+                hi_src / a
+            } else {
+                INF
             };
             let (lb, ub) = (self.col_lb[c], self.col_ub[c]);
             let mut changed = false;
-            if !self.tighten_col_lb(c, new_lb, &mut changed)
-                || !self.tighten_col_ub(c, new_ub, &mut changed)
-            {
+            if !self.tighten_col_bounds(c, new_lb, new_ub, &mut changed) {
                 return (LoopOutcome::Infeasible, false);
             }
             self.delete_row(r);
@@ -785,9 +763,7 @@ impl Presolver {
             for (c, target) in to_fix {
                 if self.col_active[c] {
                     let mut changed = false;
-                    if !self.tighten_col_lb(c, target, &mut changed)
-                        || !self.tighten_col_ub(c, target, &mut changed)
-                    {
+                    if !self.tighten_col_bounds(c, target, target, &mut changed) {
                         return (LoopOutcome::Infeasible, false);
                     }
                     self.enqueue_col(c as u32);
@@ -832,72 +808,47 @@ impl Presolver {
                 let mut imp_lb_opt = None;
                 let mut imp_ub_opt = None;
 
-                if has_ub(ru) && min_inf <= 1 {
-                    let contrib_inf = (a > 0.0 && !has_lb(lb)) || (a < 0.0 && !has_ub(ub));
-                    if min_inf == 0 || (min_inf == 1 && contrib_inf) {
-                        let rest_min = if contrib_inf {
-                            min_act
-                        } else {
-                            min_act - a * (if a > 0.0 { lb } else { ub })
-                        };
-                        if a > 0.0 {
-                            let imp_ub = (ru - rest_min) / a + IMPLIED_MARGIN;
-                            let thresh = if has_ub(ub) {
-                                ub - 1e-7 * (1.0 + ub.abs().min(1e10))
-                            } else {
-                                INF_THRESH
-                            };
-                            if imp_ub < thresh {
-                                imp_ub_opt = Some(imp_ub);
-                            }
-                        } else {
-                            let imp_lb = (ru - rest_min) / a - IMPLIED_MARGIN;
-                            let thresh = if has_lb(lb) {
-                                lb + 1e-7 * (1.0 + lb.abs().min(1e10))
-                            } else {
-                                -INF_THRESH
-                            };
-                            if imp_lb > thresh {
-                                imp_lb_opt = Some(imp_lb);
-                            }
-                        }
+                for (active, rhs, inf_cnt, act, use_min) in [
+                    (has_ub(ru) && min_inf <= 1, ru, min_inf, min_act, true),
+                    (has_lb(rl) && max_inf <= 1, rl, max_inf, max_act, false),
+                ] {
+                    if !active {
+                        continue;
                     }
-                }
-
-                if has_lb(rl) && max_inf <= 1 {
-                    let contrib_inf = (a > 0.0 && !has_ub(ub)) || (a < 0.0 && !has_lb(lb));
-                    if max_inf == 0 || (max_inf == 1 && contrib_inf) {
-                        let rest_max = if contrib_inf {
-                            max_act
+                    let use_lb_term = (a > 0.0) == use_min;
+                    let term_bound = if use_lb_term { lb } else { ub };
+                    let contrib_inf = if use_lb_term {
+                        !has_lb(lb)
+                    } else {
+                        !has_ub(ub)
+                    };
+                    if inf_cnt != 0 && !(inf_cnt == 1 && contrib_inf) {
+                        continue;
+                    }
+                    let rest = if contrib_inf {
+                        act
+                    } else {
+                        act - a * term_bound
+                    };
+                    if use_lb_term {
+                        let imp_ub = (rhs - rest) / a + IMPLIED_MARGIN;
+                        let thresh = if has_ub(ub) {
+                            ub - 1e-7 * (1.0 + ub.abs().min(1e10))
                         } else {
-                            max_act - a * (if a > 0.0 { ub } else { lb })
+                            INF_THRESH
                         };
-                        if a > 0.0 {
-                            let imp_lb = (rl - rest_max) / a - IMPLIED_MARGIN;
-                            let thresh = if has_lb(lb) {
-                                lb + 1e-7 * (1.0 + lb.abs().min(1e10))
-                            } else {
-                                -INF_THRESH
-                            };
-                            if imp_lb > thresh {
-                                imp_lb_opt = Some(match imp_lb_opt {
-                                    Some(prev) => prev.max(imp_lb),
-                                    None => imp_lb,
-                                });
-                            }
+                        if imp_ub < thresh {
+                            imp_ub_opt = Some(imp_ub_opt.map_or(imp_ub, |p: f64| p.min(imp_ub)));
+                        }
+                    } else {
+                        let imp_lb = (rhs - rest) / a - IMPLIED_MARGIN;
+                        let thresh = if has_lb(lb) {
+                            lb + 1e-7 * (1.0 + lb.abs().min(1e10))
                         } else {
-                            let imp_ub = (rl - rest_max) / a + IMPLIED_MARGIN;
-                            let thresh = if has_ub(ub) {
-                                ub - 1e-7 * (1.0 + ub.abs().min(1e10))
-                            } else {
-                                INF_THRESH
-                            };
-                            if imp_ub < thresh {
-                                imp_ub_opt = Some(match imp_ub_opt {
-                                    Some(prev) => prev.min(imp_ub),
-                                    None => imp_ub,
-                                });
-                            }
+                            -INF_THRESH
+                        };
+                        if imp_lb > thresh {
+                            imp_lb_opt = Some(imp_lb_opt.map_or(imp_lb, |p: f64| p.max(imp_lb)));
                         }
                     }
                 }
@@ -918,18 +869,15 @@ impl Presolver {
                     continue;
                 }
                 self.bound_propagation_budget -= degree;
-                let old_lb = self.col_lb[c];
-                let old_ub = self.col_ub[c];
+                let (old_lb, old_ub) = (self.col_lb[c], self.col_ub[c]);
                 let mut changed = false;
-                if let Some(nlb) = imp_lb_opt {
-                    if !self.tighten_col_lb(c, nlb, &mut changed) {
-                        return (LoopOutcome::Infeasible, false);
-                    }
-                }
-                if let Some(nub) = imp_ub_opt {
-                    if !self.tighten_col_ub(c, nub, &mut changed) {
-                        return (LoopOutcome::Infeasible, false);
-                    }
+                if !self.tighten_col_bounds(
+                    c,
+                    imp_lb_opt.unwrap_or(-INF),
+                    imp_ub_opt.unwrap_or(INF),
+                    &mut changed,
+                ) {
+                    return (LoopOutcome::Infeasible, false);
                 }
                 if changed {
                     self.ops.push(PostsolveOp::RestoreBound {
@@ -1090,7 +1038,6 @@ impl Presolver {
         (LoopOutcome::Continue, false)
     }
 
-
     /// Drain row & column queues until empty.
     fn drain_queues(&mut self) -> (LoopOutcome, bool) {
         let mut any_change = false;
@@ -1129,11 +1076,10 @@ impl Presolver {
         (LoopOutcome::Continue, any_change)
     }
 
-
-    // For min c'x, a column without an upper bound implies A_j'y <= c_j.
-    // Without a lower bound it implies A_j'y >= c_j. Using just the row
-    // signs, every finite residual extremum excluding one term is zero.
-    // Count the infinite terms once per witness, including nonsingletons.
+    /// For min c'x, a column without an upper bound implies A_j'y <= c_j.
+    /// Without a lower bound it implies A_j'y >= c_j. Using just the row
+    /// signs, every finite residual extremum excluding one term is zero.
+    /// Count the infinite terms once per witness, including nonsingletons.
     fn run_dual_fixing(&mut self) -> (LoopOutcome, bool) {
         let mut bounds: Vec<_> = (0..self.num_row)
             .map(|r| {
@@ -1278,8 +1224,8 @@ impl Presolver {
         (LoopOutcome::Continue, changed)
     }
 
-    // A nonzero fixing must not round away a narrow row or turn an endpoint
-    // into the LP infinity sentinel. Check the arithmetic used by fix_col.
+    /// A nonzero fixing must not round away a narrow row or turn an endpoint
+    /// into the LP infinity sentinel. Check the arithmetic used by fix_col.
     fn can_shift_exactly(&self, c: usize, value: f64, shifted_rows: &mut Vec<u32>) -> bool {
         if value == 0.0 {
             return true;
@@ -1305,7 +1251,6 @@ impl Presolver {
                 && (!has_ub(self.row_ub[r]) || safe(self.row_ub[r]))
         })
     }
-
 
     fn build_empty_model(&self) -> LpModel {
         LpModel {
@@ -1360,9 +1305,7 @@ impl Presolver {
             }
             if self.row_active[r] {
                 if self.row_entries[r].is_empty() {
-                    let rl = self.row_lb[r];
-                    let ru = self.row_ub[r];
-                    if (has_lb(rl) && rl > FEAS_TOL) || (has_ub(ru) && ru < -FEAS_TOL) {
+                    if !empty_row_feasible(self.row_lb[r], self.row_ub[r]) {
                         return self.finalize(PresolveStatus::Infeasible, start);
                     }
                     self.delete_row(r);
@@ -1503,7 +1446,6 @@ impl Presolver {
         })
     }
 
-
     #[cfg(test)]
     fn run(self, start: Instant) -> Option<PresolveResult> {
         self.run_with_config(&PresolveConfig::new(), start)
@@ -1529,7 +1471,6 @@ impl Presolver {
         manager.reduce(self)
     }
 }
-
 
 pub fn presolve(model: &LpModel) -> PresolveResult {
     presolve_with_deadline(model, None).expect("unlimited presolve cannot time out")

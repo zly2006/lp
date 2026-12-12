@@ -71,8 +71,8 @@ fn wide_pivot_profile() {
 #[test]
 #[ignore = "isolated Dual pivot-row timing benchmark"]
 fn wide_collection_profile() {
-    use zlp::{matrix::SparseMatrix, vector::SparseVec};
     use std::{hint::black_box, time::Instant};
+    use zlp::{matrix::SparseMatrix, vector::SparseVec};
 
     let lp = wide_lp(500, 40_000);
     let (m, n) = (lp.num_row, lp.num_col);

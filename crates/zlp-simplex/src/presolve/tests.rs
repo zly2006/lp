@@ -369,8 +369,7 @@ BOUNDS
  UP BND Z 3
 ENDATA
 ";
-    let (model, sense) =
-        LpModel::from_mps_reader_with_sense(std::io::Cursor::new(mps)).unwrap();
+    let (model, sense) = LpModel::from_mps_reader_with_sense(std::io::Cursor::new(mps)).unwrap();
     assert_eq!(sense, -1.0);
     let result = presolve(&model);
     assert!(result.stats.aggregations > 0);
@@ -604,9 +603,7 @@ fn postsolve_gate_rejects_original_space_residual_and_nonfinite_values() {
     assert_eq!(pre.status, PresolveStatus::EmptyOptimal);
     let x = pre.postsolve.recover_primal(&[]);
     assert!((original_solution_metrics(&model, &x).unwrap().1 - 250.0).abs() < 1e-5);
-    assert!(
-        verify_postsolve(&model, &x, pre.reduced_model.obj_offset, 0.0, 1e-7, 1e-7).is_none()
-    );
+    assert!(verify_postsolve(&model, &x, pre.reduced_model.obj_offset, 0.0, 1e-7, 1e-7).is_none());
     let good = build_model(vec![1.0], vec![0.0], vec![1.0], vec![], vec![], &[]);
     for (x, obj, dual) in [
         (vec![f64::NAN], 0.0, 0.0),
@@ -730,8 +727,7 @@ fn postsolve_projects_free_column_division_remainder() {
     assert_eq!(z, [0., 0.]);
     let x = pre.postsolve.recover_primal(&[]);
     let (_, _, residual) =
-        crate::ipm_form::verify_primal_dual(&lp, &x, &y, &z, cost, &Default::default())
-            .unwrap();
+        crate::ipm_form::verify_primal_dual(&lp, &x, &y, &z, cost, &Default::default()).unwrap();
     assert_eq!(residual, noise.abs());
 }
 
@@ -1122,8 +1118,7 @@ fn binding_inequalities_restore_singleton_and_doubleton_column_duals() {
             for row_sign in [-1.0, 1.0] {
                 // With t = sign*x, the chosen side is t+u+v=4.
                 // For degree two, increasing t relaxes t+w >= 5.
-                let mut entries =
-                    vec![(0, 0, row_sign * sign), (0, 1, row_sign), (0, 2, row_sign)];
+                let mut entries = vec![(0, 0, row_sign * sign), (0, 1, row_sign), (0, 2, row_sign)];
                 let (lower, upper) = if row_sign > 0.0 {
                     (-2.0, 4.0)
                 } else {
@@ -1739,8 +1734,7 @@ BOUNDS
  UP BND Q 4
 ENDATA
 ";
-    let (mut lp, sense) =
-        LpModel::from_mps_reader_with_sense(std::io::Cursor::new(mps)).unwrap();
+    let (mut lp, sense) = LpModel::from_mps_reader_with_sense(std::io::Cursor::new(mps)).unwrap();
     assert_eq!(sense, -1.0);
     for (obj, expected_y) in [(18.0, -1.5), (-6.0, 1.5)] {
         let mut worker = Presolver::from_model(&lp, None).unwrap();
@@ -1983,15 +1977,8 @@ fn affine_inverse_does_not_amplify_a_reduced_bound_excursion() {
         dual_tol: 1e-8,
         gap_tol: 1e-8,
     };
-    crate::ipm_form::verify_primal_dual(
-        &pre.reduced_model,
-        &reduced_x,
-        &[],
-        &[0.0; 2],
-        0.0,
-        &tol,
-    )
-    .unwrap();
+    crate::ipm_form::verify_primal_dual(&pre.reduced_model, &reduced_x, &[], &[0.0; 2], 0.0, &tol)
+        .unwrap();
     assert_eq!(pre.postsolve.recover_primal(&reduced_x), [0.0; 3]);
     verify_lift(&model, &pre, &reduced_x, &[], 0.0);
 }
@@ -2015,8 +2002,8 @@ fn missing_row_side_price_is_corrected_only_with_small_column_impact() {
 
 #[test]
 fn fixed_singleton_chain_leaves_roundoff_on_the_active_original_bound() {
-    // Weak links processed first can require prices growing like 3^n
-    // even though the unit links certify the very same fixed variables.
+    /// Weak links processed first can require prices growing like 3^n
+    /// even though the unit links certify the very same fixed variables.
     const N: usize = 64;
     let mut entries = vec![(0, 0, 1.0)];
     for c in 1..N {

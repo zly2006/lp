@@ -5,9 +5,15 @@ use super::{
 use std::collections::HashMap;
 
 impl Presolver {
-    // Compare the row side directly with the extremal activity at the column
-    // bound. This avoids rounding an implied bound through a pivot division.
-    pub(super) fn row_implies_bound(&self, entry: Entry, sides: (f64, f64), lower: bool, bound: f64) -> bool {
+    /// Compare the row side directly with the extremal activity at the column
+    /// bound. This avoids rounding an implied bound through a pivot division.
+    pub(super) fn row_implies_bound(
+        &self,
+        entry: Entry,
+        sides: (f64, f64),
+        lower: bool,
+        bound: f64,
+    ) -> bool {
         let maximum = (entry.val > 0.0) == lower;
         if (maximum && !has_lb(sides.0)) || (!maximum && !has_ub(sides.1)) {
             return false;
@@ -56,9 +62,9 @@ impl Presolver {
         }
     }
 
-    // Only one row may block movement in the improving direction. Moving to
-    // that row's finite face then relaxes every other incident inequality.
-    // A reduced dual lifts with z[c] = 0 and the correct sign on this face.
+    /// Only one row may block movement in the improving direction. Moving to
+    /// that row's finite face then relaxes every other incident inequality.
+    /// A reduced dual lifts with z[c] = 0 and the correct sign on this face.
     pub(super) fn try_inequality_substitution(&mut self, c: usize) -> bool {
         let degree = self.col_entries[c].len();
         // An incident equality blocks motion in either direction. This cheap
@@ -150,10 +156,15 @@ impl Presolver {
         false
     }
 
-    // The chosen face and the surviving inequalities may independently
-    // certify opposite bounds. Prove each against an outward extremal activity bound
-    // so a rounded residual or pivot division cannot make a bound redundant.
-    pub(super) fn bounds_implied_on_face(&self, pivot: Entry, rhs: f64, budget: &mut usize) -> bool {
+    /// The chosen face and the surviving inequalities may independently
+    /// certify opposite bounds. Prove each against an outward extremal activity bound
+    /// so a rounded residual or pivot division cannot make a bound redundant.
+    pub(super) fn bounds_implied_on_face(
+        &self,
+        pivot: Entry,
+        rhs: f64,
+        budget: &mut usize,
+    ) -> bool {
         let c = pivot.col as usize;
         let mut need_lb = has_lb(self.col_lb[c]);
         let mut need_ub = has_ub(self.col_ub[c]);

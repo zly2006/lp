@@ -1,9 +1,9 @@
 //! Reversible barrier preparation and independent original-coordinate verification.
 
+use crate::dual_row::{INF, NONBASIC_MOVE_FREE};
 use crate::ipm_api::{
     BarrierExit, BasicSolution, Control, CrossoverSeed, Csc, Form, KktError, Tolerances,
 };
-use crate::dual_row::{INF, NONBASIC_MOVE_FREE};
 use crate::mps::LpModel;
 use crate::scaling::Scaling;
 use crate::simplex::{CERTIFICATE_TOL, original_primal_certificate, scaled_certificate_tol};
@@ -437,11 +437,8 @@ fn geometric_scaling(
     }
     let mut rmin = vec![f64::INFINITY; m];
     let mut rmax = vec![0.0_f64; m];
-    let mut previous = f64::INFINITY;
-    for _ in 0..10 {
-        if ctl.is_stopped() {
-            return Err(KktError::Interrupted);
-        }
+    let scale_factor = |cur: f64, norm: f64| (cur * power_two(1.0 / norm)).clamp(1e-6, 1e6);
+    let mut run_pass = |geom: bool| -> f64 {
         for j in 0..n {
             let (mut lo, mut hi) = (f64::INFINITY, 0.0_f64);
             for k in start[j]..start[j + 1] {
@@ -452,59 +449,55 @@ fn geometric_scaling(
                     hi = hi.max(v);
                 }
             }
-            if hi > 1e-12 && lo.is_finite() {
-                scaling.col_scale[j] =
-                    (scaling.col_scale[j] * power_two(1.0 / (lo * hi).sqrt())).clamp(1e-6, 1e6);
+            if hi > 1e-12 && (!geom || lo.is_finite()) {
+                let norm = if geom { (lo * hi).sqrt() } else { hi };
+                scaling.col_scale[j] = scale_factor(scaling.col_scale[j], norm);
             }
         }
-        rmin.fill(f64::INFINITY);
+        if geom {
+            rmin.fill(f64::INFINITY);
+        }
         rmax.fill(0.0);
         for j in 0..n {
             for k in start[j]..start[j + 1] {
                 let r = row[k] as usize;
                 let v = (value[k] * scaling.row_scale[r] * scaling.col_scale[j]).abs();
                 if v > 0.0 {
-                    rmin[r] = rmin[r].min(v);
+                    if geom {
+                        rmin[r] = rmin[r].min(v);
+                    }
                     rmax[r] = rmax[r].max(v);
                 }
             }
         }
         let mut ratio = 1.0_f64;
         for r in 0..m {
-            if rmax[r] > 1e-12 && rmin[r].is_finite() {
-                scaling.row_scale[r] = (scaling.row_scale[r]
-                    * power_two(1.0 / (rmin[r] * rmax[r]).sqrt()))
-                .clamp(1e-6, 1e6);
-                ratio = ratio.max(rmax[r] / rmin[r]);
+            if rmax[r] > 1e-12 && (!geom || rmin[r].is_finite()) {
+                let norm = if geom {
+                    (rmin[r] * rmax[r]).sqrt()
+                } else {
+                    rmax[r]
+                };
+                scaling.row_scale[r] = scale_factor(scaling.row_scale[r], norm);
+                if geom {
+                    ratio = ratio.max(rmax[r] / rmin[r]);
+                }
             }
         }
+        ratio
+    };
+    let mut previous = f64::INFINITY;
+    for _ in 0..10 {
+        if ctl.is_stopped() {
+            return Err(KktError::Interrupted);
+        }
+        let ratio = run_pass(true);
         if ratio >= previous * 0.95 {
             break;
         }
         previous = ratio;
     }
-    for j in 0..n {
-        let mut hi = 0.0_f64;
-        for k in start[j]..start[j + 1] {
-            hi = hi
-                .max((value[k] * scaling.row_scale[row[k] as usize] * scaling.col_scale[j]).abs());
-        }
-        if hi > 1e-12 {
-            scaling.col_scale[j] = (scaling.col_scale[j] * power_two(1.0 / hi)).clamp(1e-6, 1e6);
-        }
-    }
-    rmax.fill(0.0);
-    for j in 0..n {
-        for k in start[j]..start[j + 1] {
-            let r = row[k] as usize;
-            rmax[r] = rmax[r].max((value[k] * scaling.row_scale[r] * scaling.col_scale[j]).abs());
-        }
-    }
-    for (r, &hi) in rmax.iter().enumerate() {
-        if hi > 1e-12 {
-            scaling.row_scale[r] = (scaling.row_scale[r] * power_two(1.0 / hi)).clamp(1e-6, 1e6);
-        }
-    }
+    run_pass(false);
     scaling.scaled = true;
     Ok(scaling)
 }
@@ -659,7 +652,7 @@ pub fn original_activities(lp: &LpModel, x: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-// Round a dual objective contribution toward the lower bound.
+/// Round a dual objective contribution toward the lower bound.
 fn mul_lower(a: f64, b: f64) -> f64 {
     let p = a * b;
     if !p.is_finite() {
@@ -979,9 +972,9 @@ fn refine_dual_support(
     false
 }
 
-// For a missing supporting bound, the other terms of A x + s = 0 may
-// still limit motion in that direction. Store upper bounds for the finite
-// terms of each signed row and count the infinite terms separately.
+/// For a missing supporting bound, the other terms of A x + s = 0 may
+/// still limit motion in that direction. Store upper bounds for the finite
+/// terms of each signed row and count the infinite terms separately.
 #[derive(Clone, Copy, Default)]
 struct RowMaximum {
     finite: f64,
@@ -1034,8 +1027,8 @@ fn signed_row_maxima(lp: &LpModel) -> Vec<[RowMaximum; 2]> {
     rows
 }
 
-// Upper bound on direction * x[j]. Each incident equality supplies a bound
-// from its other structural and logical terms, independently of the iterate.
+/// Upper bound on direction * x[j]. Each incident equality supplies a bound
+/// from its other structural and logical terms, independently of the iterate.
 fn implied_maximum(
     lp: &LpModel,
     rows: &[[RowMaximum; 2]],
@@ -1063,9 +1056,9 @@ fn implied_maximum(
     }
 }
 
-// Follow bounds through coupled rows only when a single incident row cannot
-// bound a projected price. Fill each missing side once. A signed row can
-// become useful when it has one infinite term left, and again at zero.
+/// Follow bounds through coupled rows only when a single incident row cannot
+/// bound a projected price. Fill each missing side once. A signed row can
+/// become useful when it has one infinite term left, and again at zero.
 fn propagated_bounds(lp: &LpModel, mut maxima: Vec<[RowMaximum; 2]>) -> Vec<[f64; 2]> {
     let n = lp.num_col;
     let mut bounds: Vec<_> = (0..n)
@@ -1583,59 +1576,28 @@ pub fn verify_basic(
         let z = kkt.reduced_cost[j];
         let p_tol = scaled_certificate_tol(
             tol.primal_tol,
-            if j < n { x.abs() } else { kkt.row_scales[j - n] },
+            if j < n {
+                x.abs()
+            } else {
+                kkt.row_scales[j - n]
+            },
         );
         let d_tol = scaled_certificate_tol(tol.dual_tol, kkt.dual_scales[j]);
-        match sol.basis.nonbasic_move[slot] {
-            0 if l == u => {
-                let pe = (x - l).abs();
-                primal = primal.max(pe);
-                if pe > p_tol {
-                    primal_ok = false;
-                }
-            }
-            1 if l.is_finite() && l < u => {
-                let pe = (x - l).abs();
-                let de = (-z).max(0.0);
-                primal = primal.max(pe);
-                dual = dual.max(de);
-                if pe > p_tol {
-                    primal_ok = false;
-                }
-                if de > d_tol {
-                    dual_ok = false;
-                }
-            }
-            -1 if u.is_finite() && l < u => {
-                let pe = (x - u).abs();
-                let de = z.max(0.0);
-                primal = primal.max(pe);
-                dual = dual.max(de);
-                if pe > p_tol {
-                    primal_ok = false;
-                }
-                if de > d_tol {
-                    dual_ok = false;
-                }
-            }
-            NONBASIC_MOVE_FREE if !l.is_finite() && !u.is_finite() => {
-                let pe = x.abs();
-                let de = z.abs();
-                primal = primal.max(pe);
-                dual = dual.max(de);
-                if pe > p_tol {
-                    primal_ok = false;
-                }
-                if de > d_tol {
-                    dual_ok = false;
-                }
-            }
+        let (pe, de) = match sol.basis.nonbasic_move[slot] {
+            0 if l == u => ((x - l).abs(), 0.0),
+            1 if l.is_finite() && l < u => ((x - l).abs(), (-z).max(0.0)),
+            -1 if u.is_finite() && l < u => ((x - u).abs(), z.max(0.0)),
+            NONBASIC_MOVE_FREE if !l.is_finite() && !u.is_finite() => (x.abs(), z.abs()),
             _ => {
                 return Err(format!(
                     "illegal nonbasic move at slot {slot}, variable {j}"
                 ));
             }
-        }
+        };
+        primal = primal.max(pe);
+        dual = dual.max(de);
+        primal_ok &= pe <= p_tol;
+        dual_ok &= de <= d_tol;
     }
     if !primal_ok || !dual_ok {
         return Err(format!("basis residuals primal={primal:e} dual={dual:e}"));
@@ -1977,9 +1939,9 @@ mod tests {
         }
     }
 
-    // A full simplex solution with equality, ranged, upper, lower and free rows;
-    // structural fixed, free, boxed and one-sided variables; nonbasic IDs are
-    // intentionally permuted so move flags cannot be read by variable ID.
+    /// A full simplex solution with equality, ranged, upper, lower and free rows;
+    /// structural fixed, free, boxed and one-sided variables; nonbasic IDs are
+    /// intentionally permuted so move flags cannot be read by variable ID.
     fn verified_example() -> (LpModel, BasicSolution) {
         let mut lp = empty_model(5, 5);
         lp.obj_offset = 13.0;
@@ -2694,8 +2656,7 @@ mod tests {
         let y = [0.5 + 0.555e-10, 0.5 + 0.555e-10];
         let z = original_reduced_costs(&lp, &y);
         assert!((z[1].abs() - 1.11e-10).abs() < 1e-15);
-        let (_, primal, dual) =
-            verify_primal_dual(&lp, &[0.0, 1.0], &y, &z, 1.0, &tol).unwrap();
+        let (_, primal, dual) = verify_primal_dual(&lp, &[0.0, 1.0], &y, &z, 1.0, &tol).unwrap();
         assert_eq!(primal, 0.0);
         assert!(dual < 2e-10);
 
@@ -2706,8 +2667,8 @@ mod tests {
         bad_lp.col_cost[1] = 1.0 - 5e-8;
         let bad_y = [0.5, 0.5];
         let bad_z = original_reduced_costs(&bad_lp, &bad_y);
-        let err = verify_primal_dual(&bad_lp, &[0.0, 1.0], &bad_y, &bad_z, 1.0 - 5e-8, &tol)
-            .unwrap_err();
+        let err =
+            verify_primal_dual(&bad_lp, &[0.0, 1.0], &bad_y, &bad_z, 1.0 - 5e-8, &tol).unwrap_err();
         assert!(err.contains("price projection"), "{err}");
     }
 
@@ -2731,8 +2692,7 @@ mod tests {
         x[0] = 1.0;
         let obj = original_objective(&lp, &x);
         let tol = Tolerances::default();
-        let (_, primal, dual) =
-            verify_primal_dual(&lp, &x, &[], &lp.col_cost, obj, &tol).unwrap();
+        let (_, primal, dual) = verify_primal_dual(&lp, &x, &[], &lp.col_cost, obj, &tol).unwrap();
         assert!(primal <= tol.primal_tol);
         assert_eq!(dual, 0.0);
 

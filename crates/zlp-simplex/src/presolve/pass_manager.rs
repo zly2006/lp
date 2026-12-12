@@ -1,9 +1,9 @@
 use super::{LoopOutcome, ParallelAxis, Presolver, expired};
+use zlp_pass::PassManager;
 pub use zlp_pass::{
     PassConfig as PresolveConfig, PassMetrics, PassOutcome as PassStatus, PassPolicy, PassRecord,
     PassTier, PresolveContext, PresolvePass, RoundStopPolicy,
 };
-use zlp_pass::PassManager;
 
 /// Environment variable prefix for LP presolve configuration:
 /// `ZLP_PRESOLVE_DISABLE`, `ZLP_PRESOLVE_ONLY`, `ZLP_PRESOLVE_TRACE`.
@@ -201,7 +201,10 @@ impl PresolvePassManager {
         if !ctx.initial_bound_check() {
             return LoopOutcome::Infeasible;
         }
-        ctx.local_queue_enabled = self.inner.config().is_enabled(PresolvePassId::LocalQueue.name());
+        ctx.local_queue_enabled = self
+            .inner
+            .config()
+            .is_enabled(PresolvePassId::LocalQueue.name());
         let status = self.inner.run(ctx);
         ctx.stats.pass_stats = self.inner.records();
         self.inner.emit_trace_if_enabled("ZLP_PRESOLVE");
@@ -330,7 +333,10 @@ mod tests {
             .disable("dependent_eq");
         let res_off = presolve_with_config(&lp, &cfg_off, None).unwrap();
         assert_eq!(res_off.stats.red_rows, num_row);
-        let rec_off = find_record(&res_off.stats.pass_stats, PresolvePassId::DependentEquations);
+        let rec_off = find_record(
+            &res_off.stats.pass_stats,
+            PresolvePassId::DependentEquations,
+        );
         assert_eq!(rec_off.runs, 0);
         assert!(rec_off.skips >= 1);
 

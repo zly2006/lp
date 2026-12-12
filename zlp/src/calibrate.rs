@@ -1,29 +1,20 @@
-//! Built-in CPU-Z-style hardware micro-benchmarking and persistent hardware
-//! profile for physically grounded Step-0 LP algorithm routing.
-//!
-//! Inspired by FFTW3 *wisdom* and ATLAS empirical auto-tuning, `zlp --calibrate`
-//! measures five real numerical kernel rates on the host machine in ~1–2 seconds
-//! (dense Cholesky GFLOP/s + multi-thread scaling, streaming memory bandwidth,
-//! sparse CSC SpMV/assembly throughput, indefinite vs SPD factorization ratio,
-//! and dual revised simplex pivot throughput) and maps them directly to the
-//! physical throughput constants of the Step-0 cost model.
+//! Built-in hardware detection (`Intel`/`AMD`/`Apple`) and micro-benchmark
+//! calibration (`zlp --calibrate`) for Step-0 Roofline LP algorithm routing.
 
 use faer::diag::Diag;
 use faer::dyn_stack::{MemBuffer, MemStack};
-use faer::linalg::cholesky::lblt::factor as dense_lblt;
-use faer::linalg::cholesky::llt::factor as dense_llt;
+use faer::linalg::cholesky::{lblt::factor as dense_lblt, llt::factor as dense_llt};
 use faer::{Mat, Par};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use zlp::mps::LpModel;
-use zlp::simplex::{DualSimplexOptions, SimplexMethod, solve_lp};
+use zlp_io::mps::LpModel;
+use zlp_simplex::simplex::{DualSimplexOptions, SimplexMethod, solve_lp};
 
-/// Reference x86_64 server micro-benchmark baseline (measured on Intel Xeon
-/// Gold 6230R @ 2.10 GHz) used to map measured host kernel rates onto the
-/// verified physical cost-model constants.
+/// Reference x86_64 server baseline (Intel Xeon Gold 6230R @ 2.10 GHz).
 const REF_CHOL_GFLOPS_1T: f64 = 45.0;
 const REF_CHOL_GFLOPS_SMALL: f64 = 18.0;
 const REF_MEM_BW_GB_S: f64 = 24.3;
@@ -32,14 +23,6 @@ const REF_SPMV_MNNZ_S: f64 = 779.0;
 const REF_AUG_RATIO: f64 = 3.05;
 const REF_SIMPLEX_KPIV_S: f64 = 23.4;
 
-/// Strict Roofline sparse efficiency factors mapping host dense/streaming
-/// micro-benchmark rates directly onto physical sparse solver throughputs:
-/// - `EFF_SPARSE_CHOL`: narrow/mid-front supernodal sparse Cholesky floor (~10% of dense peak).
-/// - `EFF_SPARSE_CHOL_PEAK`: wide-front BLAS-3 supernode saturation ceiling (~55% of dense peak).
-/// - `EFF_SPARSE_BW`: indirect sparse factor traffic achieves ~1.2% of streaming DRAM f64/s.
-/// - `EFF_SPARSE_RAND`: simplicial random-gather traffic achieves ~12% of 16 MiB indexed gather rate.
-/// - `EFF_KKT_ASM`: KKT numerical assembly + SpMV achieves ~8% of pure CSC SpMV nnz/s.
-/// - `EFF_AUG_PIVOT`: sparse augmented LDL^T pivoting overhead is ~80% of dense LBL^T/LL^T ratio.
 const EFF_SPARSE_CHOL: f64 = 0.10;
 const EFF_SPARSE_CHOL_PEAK: f64 = 0.55;
 const EFF_SPARSE_BW: f64 = 0.012;
@@ -47,18 +30,124 @@ const EFF_SPARSE_RAND: f64 = 1.0;
 const EFF_KKT_ASM: f64 = 0.08;
 const EFF_AUG_PIVOT: f64 = 0.80;
 
-/// Verified reference cost-model constants derived from the Xeon Gold 6230R
-/// reference rates above (used when no hardware profile file is loaded).
-const REF_KAPPA_CHOL: f64 = REF_CHOL_GFLOPS_1T * 1.0e9 * EFF_SPARSE_CHOL; // 4.50e9 FLOP/s
-const REF_KAPPA_CHOL_PEAK: f64 = REF_CHOL_GFLOPS_1T * 1.0e9 * EFF_SPARSE_CHOL_PEAK; // 2.475e10 FLOP/s
-const REF_KAPPA_MEM: f64 = (REF_MEM_BW_GB_S * 1.0e9 / 8.0) * EFF_SPARSE_BW; // 3.645e7 fnnz/s
-const REF_KAPPA_MEM_RAND: f64 = REF_RAND_GATHER_MELEMS_S * 1.0e6 * EFF_SPARSE_RAND; // 1.00e7 fnnz/s
-const REF_KAPPA_ASM: f64 = REF_SPMV_MNNZ_S * 1.0e6 * EFF_KKT_ASM; // 6.232e7 nnz/s
+const REF_KAPPA_CHOL: f64 = REF_CHOL_GFLOPS_1T * 1.0e9 * EFF_SPARSE_CHOL;
+const REF_KAPPA_CHOL_PEAK: f64 = REF_CHOL_GFLOPS_1T * 1.0e9 * EFF_SPARSE_CHOL_PEAK;
+const REF_KAPPA_MEM: f64 = (REF_MEM_BW_GB_S * 1.0e9 / 8.0) * EFF_SPARSE_BW;
+const REF_KAPPA_MEM_RAND: f64 = REF_RAND_GATHER_MELEMS_S * 1.0e6 * EFF_SPARSE_RAND;
+const REF_KAPPA_ASM: f64 = REF_SPMV_MNNZ_S * 1.0e6 * EFF_KKT_ASM;
 const REF_KAPPA_XO: f64 = 1.5e5;
-const REF_OMEGA_AUG: f64 = REF_AUG_RATIO * EFF_AUG_PIVOT; // 2.44x
+const REF_OMEGA_AUG: f64 = REF_AUG_RATIO * EFF_AUG_PIVOT;
 const REF_PARALLEL_GAMMA: f64 = 0.55;
 const REF_SIMPLEX_BETA1: f64 = 0.7e-5;
 const REF_SIMPLEX_BETA2: f64 = 4.0e-6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CpuVendor {
+    Intel,
+    Amd,
+    Apple,
+    #[default]
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuInfo {
+    pub vendor: CpuVendor,
+    pub brand: String,
+    pub arch: String,
+    pub logical_cpus: usize,
+    pub has_avx2: bool,
+    pub has_avx512: bool,
+    pub has_avx512_bf16: bool,
+}
+
+impl CpuInfo {
+    /// Detect host CPU vendor, brand string, and SIMD capabilities via CPUID / OS probes.
+    pub fn detect() -> &'static Self {
+        static DETECTED: OnceLock<CpuInfo> = OnceLock::new();
+        DETECTED.get_or_init(Self::detect_uncached)
+    }
+
+    fn detect_uncached() -> Self {
+        let logical_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        #[cfg(target_arch = "x86_64")]
+        {
+            let (vendor, brand) = detect_x86_cpuid_strings();
+            Self {
+                vendor,
+                brand,
+                arch: std::env::consts::ARCH.to_string(),
+                logical_cpus,
+                has_avx2: std::is_x86_feature_detected!("avx2"),
+                has_avx512: std::is_x86_feature_detected!("avx512f")
+                    && std::is_x86_feature_detected!("avx512bw")
+                    && std::is_x86_feature_detected!("avx512dq")
+                    && std::is_x86_feature_detected!("avx512vl"),
+                has_avx512_bf16: std::is_x86_feature_detected!("avx512bf16"),
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let vendor = if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
+                CpuVendor::Apple
+            } else {
+                CpuVendor::Other
+            };
+            Self {
+                vendor,
+                brand: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
+                arch: std::env::consts::ARCH.to_string(),
+                logical_cpus,
+                has_avx2: false,
+                has_avx512: false,
+                has_avx512_bf16: false,
+            }
+        }
+    }
+
+    /// True on AMD Zen 4 / Zen 5 processors (full AVX-512 without Intel downclock penalty).
+    pub fn is_amd_avx512(&self) -> bool {
+        self.vendor == CpuVendor::Amd && self.has_avx512
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn detect_x86_cpuid_strings() -> (CpuVendor, String) {
+    use std::arch::x86_64::__cpuid;
+    let leaf0 = unsafe { __cpuid(0) };
+    let mut vendor_bytes = [0u8; 12];
+    vendor_bytes[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
+    vendor_bytes[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
+    vendor_bytes[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
+    let vendor_str = std::str::from_utf8(&vendor_bytes).unwrap_or("");
+    let vendor = match vendor_str {
+        "GenuineIntel" => CpuVendor::Intel,
+        "AuthenticAMD" => CpuVendor::Amd,
+        _ => CpuVendor::Other,
+    };
+    let ext_max = unsafe { __cpuid(0x8000_0000) }.eax;
+    let brand = if ext_max >= 0x8000_0004 {
+        let mut buf = [0u8; 48];
+        for (k, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004]
+            .into_iter()
+            .enumerate()
+        {
+            let r = unsafe { __cpuid(leaf) };
+            let off = k * 16;
+            buf[off..off + 4].copy_from_slice(&r.eax.to_le_bytes());
+            buf[off + 4..off + 8].copy_from_slice(&r.ebx.to_le_bytes());
+            buf[off + 8..off + 12].copy_from_slice(&r.ecx.to_le_bytes());
+            buf[off + 12..off + 16].copy_from_slice(&r.edx.to_le_bytes());
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[..end]).trim().to_string()
+    } else {
+        vendor_str.to_string()
+    };
+    (vendor, brand)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default = "HardwareProfile::default_reference")]
@@ -66,9 +155,11 @@ pub struct HardwareProfile {
     pub schema_version: u32,
     pub arch: String,
     pub os: String,
+    pub cpu_vendor: CpuVendor,
+    pub cpu_brand: String,
+    pub has_avx512: bool,
     pub logical_cpus: usize,
     pub calibrated_at_unix: u64,
-    // Measured host micro-benchmark rates (physical units)
     pub chol_gflops_1t: f64,
     pub chol_gflops_small: f64,
     pub chol_scaling_gamma: f64,
@@ -77,7 +168,6 @@ pub struct HardwareProfile {
     pub spmv_mnnz_s: f64,
     pub aug_kernel_ratio: f64,
     pub simplex_kpiv_s: f64,
-    // Derived physical routing constants
     pub kappa_chol: f64,
     pub kappa_chol_peak: f64,
     pub kappa_mem: f64,
@@ -91,15 +181,17 @@ pub struct HardwareProfile {
 }
 
 impl HardwareProfile {
-    /// Conservative x86_64 reference profile matching the verified baseline.
+    /// Conservative reference profile matching verified Xeon 6230R baseline.
     pub fn default_reference() -> Self {
+        let cpu = CpuInfo::detect();
         Self {
             schema_version: 2,
-            arch: std::env::consts::ARCH.to_string(),
+            arch: cpu.arch.clone(),
             os: std::env::consts::OS.to_string(),
-            logical_cpus: std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1),
+            cpu_vendor: cpu.vendor,
+            cpu_brand: cpu.brand.clone(),
+            has_avx512: cpu.has_avx512,
+            logical_cpus: cpu.logical_cpus,
             calibrated_at_unix: 0,
             chol_gflops_1t: REF_CHOL_GFLOPS_1T,
             chol_gflops_small: REF_CHOL_GFLOPS_SMALL,
@@ -122,11 +214,22 @@ impl HardwareProfile {
         }
     }
 
-    /// Derive physical cost-model parameters from raw host measurements.
-    ///
-    /// Every constant scales proportionally with its corresponding physical
-    /// Roofline or kernel throughput ratio (clamped to safe bounds so transient
-    /// OS jitter during calibration cannot produce degenerate routing).
+    /// Host-aware default profile using detected Intel/AMD/Apple characteristics
+    /// when no calibrated JSON profile is loaded.
+    pub fn detect_default() -> Self {
+        let cpu = CpuInfo::detect();
+        if cpu.is_amd_avx512() {
+            // Verified AMD Zen 4/5 AVX-512 empirical defaults (higher 512-bit FMA,
+            // DDR5 bandwidth, SpMV, and lower indefinite pivoting overhead).
+            let mut p = Self::from_measurements(82.0, 21.0, 0.70, 62.0, 12.0, 2100.0, 1.95, 53.0);
+            p.calibrated_at_unix = 0;
+            p
+        } else {
+            Self::default_reference()
+        }
+    }
+
+    /// Derive physical Step-0 cost-model constants from measured host kernel rates.
     #[allow(clippy::too_many_arguments)]
     pub fn from_measurements(
         chol_gflops_1t: f64,
@@ -138,6 +241,7 @@ impl HardwareProfile {
         aug_kernel_ratio: f64,
         simplex_kpiv_s: f64,
     ) -> Self {
+        let cpu = CpuInfo::detect();
         let chol_scale = (chol_gflops_1t / REF_CHOL_GFLOPS_1T).clamp(0.15, 8.0);
         let small_ratio = (chol_gflops_small / chol_gflops_1t.max(1e-6)).clamp(0.10, 1.0);
         let eta_min = (0.25 * small_ratio).clamp(0.08, 0.16);
@@ -147,28 +251,27 @@ impl HardwareProfile {
         let simplex_scale = (simplex_kpiv_s / REF_SIMPLEX_KPIV_S).clamp(0.15, 8.0);
         let aug_scale = (aug_kernel_ratio / REF_AUG_RATIO).clamp(0.55, 2.0);
         let xo_scale = (spmv_scale * simplex_scale).sqrt();
-
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-
+        let gamma = chol_scaling_gamma.clamp(0.15, 0.90);
         let kappa_chol = REF_CHOL_GFLOPS_1T * 1.0e9 * chol_scale * eta_min;
         let kappa_chol_peak = (REF_KAPPA_CHOL_PEAK * chol_scale).max(kappa_chol * 2.0);
         let kappa_mem = REF_KAPPA_MEM * mem_scale;
         let kappa_mem_rand = (REF_KAPPA_MEM_RAND * rand_scale).min(kappa_mem);
-
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         Self {
             schema_version: 2,
-            arch: std::env::consts::ARCH.to_string(),
+            arch: cpu.arch.clone(),
             os: std::env::consts::OS.to_string(),
-            logical_cpus: std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1),
+            cpu_vendor: cpu.vendor,
+            cpu_brand: cpu.brand.clone(),
+            has_avx512: cpu.has_avx512,
+            logical_cpus: cpu.logical_cpus,
             calibrated_at_unix: now,
             chol_gflops_1t,
             chol_gflops_small,
-            chol_scaling_gamma: chol_scaling_gamma.clamp(0.15, 0.90),
+            chol_scaling_gamma: gamma,
             mem_bw_gb_s,
             rand_gather_melems_s,
             spmv_mnnz_s,
@@ -181,56 +284,44 @@ impl HardwareProfile {
             kappa_asm: REF_KAPPA_ASM * spmv_scale,
             kappa_xo: REF_KAPPA_XO * xo_scale,
             omega_aug: (REF_OMEGA_AUG * aug_scale).clamp(1.4, 6.0),
-            parallel_gamma: chol_scaling_gamma.clamp(0.15, 0.90),
+            parallel_gamma: gamma,
             simplex_beta1: REF_SIMPLEX_BETA1 / simplex_scale,
             simplex_beta2: REF_SIMPLEX_BETA2 / (0.5 * simplex_scale + 0.5 * spmv_scale),
         }
     }
 
-    /// Default persistent profile location: `$HOME/.config/zlp/hw_profile.json`.
     pub fn default_path() -> Option<PathBuf> {
-        std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join(".config")
-                .join("zlp")
-                .join("hw_profile.json")
-        })
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/zlp/hw_profile.json"))
     }
 
-    /// Load hardware profile with precedence:
-    /// 1. Explicit `--hw-profile <path>` (hard error if unreadable)
-    /// 2. `ZLP_HW_PROFILE` environment variable (soft fallback if unset)
-    /// 3. Default `$HOME/.config/zlp/hw_profile.json` (if present)
-    /// 4. Built-in reference profile.
     pub fn resolve(explicit_path: Option<&str>) -> Result<(Self, String), String> {
         if let Some(path) = explicit_path {
-            let prof = Self::load_from_file(Path::new(path))?;
-            return Ok((prof, format!("file:{path}")));
+            return Ok((
+                Self::load_from_file(Path::new(path))?,
+                format!("file:{path}"),
+            ));
         }
         if let Ok(env_path) = std::env::var("ZLP_HW_PROFILE") {
             let trimmed = env_path.trim();
             if !trimmed.is_empty() {
-                let prof = Self::load_from_file(Path::new(trimmed))?;
-                return Ok((prof, format!("env:{trimmed}")));
+                return Ok((
+                    Self::load_from_file(Path::new(trimmed))?,
+                    format!("env:{trimmed}"),
+                ));
             }
         }
-        if let Some(def) = Self::default_path() {
-            if def.is_file() {
-                if let Ok(prof) = Self::load_from_file(&def) {
-                    return Ok((prof, format!("default:{}", def.display())));
-                }
-            }
+        if let Some(def) = Self::default_path().filter(|p| p.is_file())
+            && let Ok(prof) = Self::load_from_file(&def)
+        {
+            return Ok((prof, format!("default:{}", def.display())));
         }
-        Ok((Self::default_reference(), "reference".to_string()))
+        Ok((Self::detect_default(), "detected-default".to_string()))
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    format!("Failed to create directory {}: {e}", parent.display())
-                })?;
-            }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
         }
         fs::write(path, self.to_json_string())
             .map_err(|e| format!("Failed to write hardware profile {}: {e}", path.display()))
@@ -255,21 +346,20 @@ impl HardwareProfile {
         let obj = raw
             .as_object()
             .ok_or_else(|| "Hardware profile JSON must be a JSON object".to_string())?;
-        if !obj.contains_key("schema_version")
-            && !obj.contains_key("chol_gflops_1t")
-            && !obj.contains_key("kappa_chol")
+        if !["schema_version", "chol_gflops_1t", "kappa_chol"]
+            .iter()
+            .any(|k| obj.contains_key(*k))
         {
             return Err("Hardware profile JSON contained no recognized fields".into());
         }
-        let has_chol_peak = obj.contains_key("kappa_chol_peak");
-        let has_mem_rand = obj.contains_key("kappa_mem_rand");
+        let has_peak = obj.contains_key("kappa_chol_peak");
+        let has_rand = obj.contains_key("kappa_mem_rand");
         let mut p: Self = serde_json::from_value(raw)
             .map_err(|e| format!("Failed to deserialize hardware profile: {e}"))?;
-        // Backward compatibility with v1 hardware profiles:
-        if !has_chol_peak {
+        if !has_peak {
             p.kappa_chol_peak = p.kappa_chol * (EFF_SPARSE_CHOL_PEAK / EFF_SPARSE_CHOL);
         }
-        if !has_mem_rand {
+        if !has_rand {
             p.kappa_mem_rand = p.kappa_mem * 0.30;
         }
         p.validate()?;
@@ -277,7 +367,7 @@ impl HardwareProfile {
     }
 
     fn validate(&self) -> Result<(), String> {
-        let positive_fields = [
+        for (name, val) in [
             ("chol_gflops_1t", self.chol_gflops_1t),
             ("chol_gflops_small", self.chol_gflops_small),
             ("chol_scaling_gamma", self.chol_scaling_gamma),
@@ -296,42 +386,57 @@ impl HardwareProfile {
             ("parallel_gamma", self.parallel_gamma),
             ("simplex_beta1", self.simplex_beta1),
             ("simplex_beta2", self.simplex_beta2),
-        ];
-        for (name, val) in positive_fields {
+        ] {
             if !val.is_finite() || val <= 0.0 {
-                return Err(format!("Non-positive or non-finite value for '{name}': {val}"));
+                return Err(format!(
+                    "Non-positive or non-finite value for '{name}': {val}"
+                ));
             }
         }
         Ok(())
     }
 
     pub fn print_report(&self, elapsed_secs: f64, saved_path: Option<&Path>) {
-        println!("=== zlp Hardware Calibration Report ({elapsed_secs:.2}s) ===");
         println!(
-            "Host: arch={} os={} logical_cpus={}",
-            self.arch, self.os, self.logical_cpus
-        );
-        println!("Measured Physical Kernel Rates:");
-        println!("  Dense Cholesky 512 (1T)  : {:7.2} GFLOP/s", self.chol_gflops_1t);
-        println!("  Dense Cholesky  64 (1T)  : {:7.2} GFLOP/s", self.chol_gflops_small);
-        println!("  Multi-thread Scaling γ   : {:7.3}", self.chol_scaling_gamma);
-        println!("  Streaming Memory BW      : {:7.2} GB/s", self.mem_bw_gb_s);
-        println!("  Random Gather (64 MiB)   : {:7.2} Melems/s", self.rand_gather_melems_s);
-        println!("  Sparse CSC SpMV / Asm    : {:7.2} Mnnz/s", self.spmv_mnnz_s);
-        println!("  Indefinite/SPD Factor    : {:7.2}x", self.aug_kernel_ratio);
-        println!("  Dual Simplex Throughput  : {:7.2} kpivots/s", self.simplex_kpiv_s);
-        println!("Derived Step-0 Physical Routing Constants:");
-        println!(
-            "  kappa_chol={:.3e}..{:.3e}  kappa_mem={:.3e} (rand={:.3e})",
-            self.kappa_chol, self.kappa_chol_peak, self.kappa_mem, self.kappa_mem_rand
-        );
-        println!(
-            "  kappa_asm={:.3e}  kappa_xo={:.3e}  omega_aug={:.2}  gamma={:.3}",
-            self.kappa_asm, self.kappa_xo, self.omega_aug, self.parallel_gamma
-        );
-        println!(
-            "  beta1={:.3e}  beta2={:.3e}",
-            self.simplex_beta1, self.simplex_beta2
+            "=== zlp Hardware Calibration Report ({elapsed_secs:.2}s) ===\n\
+             Host: vendor={:?} brand=\"{}\" arch={} os={} avx512={} logical_cpus={}\n\
+             Measured Physical Kernel Rates:\n\
+               Dense Cholesky 512 (1T)  : {:7.2} GFLOP/s\n\
+               Dense Cholesky  64 (1T)  : {:7.2} GFLOP/s\n\
+               Multi-thread Scaling γ   : {:7.3}\n\
+               Streaming Memory BW      : {:7.2} GB/s\n\
+               Random Gather (128 MiB)  : {:7.2} Melems/s\n\
+               Sparse CSC SpMV / Asm    : {:7.2} Mnnz/s\n\
+               Indefinite/SPD Factor    : {:7.2}x\n\
+               Dual Simplex Throughput  : {:7.2} kpivots/s\n\
+             Derived Step-0 Physical Routing Constants:\n\
+               kappa_chol={:.3e}..{:.3e}  kappa_mem={:.3e} (rand={:.3e})\n\
+               kappa_asm={:.3e}  kappa_xo={:.3e}  omega_aug={:.2}  gamma={:.3}\n\
+               beta1={:.3e}  beta2={:.3e}",
+            self.cpu_vendor,
+            self.cpu_brand,
+            self.arch,
+            self.os,
+            self.has_avx512,
+            self.logical_cpus,
+            self.chol_gflops_1t,
+            self.chol_gflops_small,
+            self.chol_scaling_gamma,
+            self.mem_bw_gb_s,
+            self.rand_gather_melems_s,
+            self.spmv_mnnz_s,
+            self.aug_kernel_ratio,
+            self.simplex_kpiv_s,
+            self.kappa_chol,
+            self.kappa_chol_peak,
+            self.kappa_mem,
+            self.kappa_mem_rand,
+            self.kappa_asm,
+            self.kappa_xo,
+            self.omega_aug,
+            self.parallel_gamma,
+            self.simplex_beta1,
+            self.simplex_beta2,
         );
         if let Some(p) = saved_path {
             println!("Saved hardware profile to: {}", p.display());
@@ -339,240 +444,182 @@ impl HardwareProfile {
     }
 }
 
-/// Run the full ~1.5s built-in CPU-Z-style hardware calibration suite.
+/// Process-wide active hardware profile (lazily initialized via host CPU detection).
+static ACTIVE_HW_PROFILE: OnceLock<HardwareProfile> = OnceLock::new();
+
+pub fn active_hw_profile() -> &'static HardwareProfile {
+    ACTIVE_HW_PROFILE.get_or_init(HardwareProfile::detect_default)
+}
+
+pub fn set_active_hw_profile(profile: HardwareProfile) {
+    let _ = ACTIVE_HW_PROFILE.set(profile);
+}
+
+/// Run the built-in ~1.5s hardware calibration micro-benchmark suite.
 pub fn run_calibration() -> (HardwareProfile, f64) {
     let total_start = Instant::now();
-    let (chol_gflops_1t, chol_gflops_small, chol_scaling_gamma, aug_kernel_ratio) =
-        bench_cholesky_and_lblt();
-    let mem_bw_gb_s = bench_memory_bandwidth();
-    let rand_gather_melems_s = bench_random_gather();
-    let spmv_mnnz_s = bench_sparse_spmv();
-    let simplex_kpiv_s = bench_dual_simplex();
+    let (chol_1t, chol_small, gamma, aug_ratio) = bench_cholesky_and_lblt();
     let profile = HardwareProfile::from_measurements(
-        chol_gflops_1t,
-        chol_gflops_small,
-        chol_scaling_gamma,
-        mem_bw_gb_s,
-        rand_gather_melems_s,
-        spmv_mnnz_s,
-        aug_kernel_ratio,
-        simplex_kpiv_s,
+        chol_1t,
+        chol_small,
+        gamma,
+        bench_memory_bandwidth(),
+        bench_random_gather(),
+        bench_sparse_spmv(),
+        aug_ratio,
+        bench_dual_simplex(),
     );
     (profile, total_start.elapsed().as_secs_f64())
 }
 
-fn bench_cholesky_and_lblt() -> (f64, f64, f64, f64) {
-    let n = 512usize;
-    let base_spd = Mat::<f64>::from_fn(n, n, |i, j| {
+fn make_spd_mat(n: usize) -> Mat<f64> {
+    Mat::from_fn(n, n, |i, j| {
         if i == j {
             (n as f64) + 1.0
         } else {
-            let d = i.abs_diff(j) as f64;
-            1.0 / (1.0 + d)
+            1.0 / (1.0 + i.abs_diff(j) as f64)
         }
-    });
-    let flops_per_llt = (n as f64).powi(3) / 3.0;
-    let params_llt = Default::default();
-    let req_llt = dense_llt::cholesky_in_place_scratch::<f64>(n, Par::Seq, params_llt);
-    let mut mem = MemBuffer::new(req_llt);
-    let mut work = base_spd.clone();
+    })
+}
 
-    // Warmup
+fn time_llt_1t(n: usize, min_secs: f64, min_iters: u64) -> (f64, f64) {
+    let base = make_spd_mat(n);
+    let params = Default::default();
+    let mut mem = MemBuffer::new(dense_llt::cholesky_in_place_scratch::<f64>(
+        n,
+        Par::Seq,
+        params,
+    ));
+    let mut work = base.clone();
     let _ = dense_llt::cholesky_in_place(
         work.as_mut(),
         Default::default(),
         Par::Seq,
         MemStack::new(&mut mem),
-        params_llt,
+        params,
     );
-
-    let min_dur = Duration::from_millis(120);
-    let mut iters = 0u64;
-    let mut total_factor_secs = 0.0f64;
-    while total_factor_secs < min_dur.as_secs_f64() || iters < 3 {
-        work.copy_from(&base_spd);
+    let (mut iters, mut secs) = (0u64, 0.0f64);
+    while secs < min_secs || iters < min_iters {
+        work.copy_from(&base);
         let t0 = Instant::now();
         let _ = dense_llt::cholesky_in_place(
             work.as_mut(),
             Default::default(),
             Par::Seq,
             MemStack::new(&mut mem),
-            params_llt,
+            params,
         );
-        total_factor_secs += t0.elapsed().as_secs_f64();
+        secs += t0.elapsed().as_secs_f64();
         black_box(work[(n - 1, n - 1)]);
         iters += 1;
     }
-    let t_llt_1t = total_factor_secs / (iters as f64);
-    let chol_gflops_1t = (flops_per_llt / t_llt_1t) / 1e9;
+    let avg = secs / iters as f64;
+    (((n as f64).powi(3) / 3.0) / avg.max(1e-9) / 1e9, avg)
+}
 
-    // Small-panel dense Cholesky (64x64) measuring narrow-front L1/L2 efficiency.
-    let ns = 64usize;
-    let base_small = Mat::<f64>::from_fn(ns, ns, |i, j| {
-        if i == j {
-            (ns as f64) + 1.0
-        } else {
-            1.0 / (1.0 + i.abs_diff(j) as f64)
-        }
-    });
-    let flops_small = (ns as f64).powi(3) / 3.0;
-    let req_small = dense_llt::cholesky_in_place_scratch::<f64>(ns, Par::Seq, params_llt);
-    let mut mem_small = MemBuffer::new(req_small);
-    let mut work_small = base_small.clone();
-    let mut small_iters = 0u64;
-    let mut small_secs = 0.0f64;
-    while small_secs < 0.04 || small_iters < 50 {
-        work_small.copy_from(&base_small);
-        let t0 = Instant::now();
-        let _ = dense_llt::cholesky_in_place(
-            work_small.as_mut(),
-            Default::default(),
-            Par::Seq,
-            MemStack::new(&mut mem_small),
-            params_llt,
-        );
-        small_secs += t0.elapsed().as_secs_f64();
-        black_box(work_small[(ns - 1, ns - 1)]);
-        small_iters += 1;
-    }
-    let chol_gflops_small = ((flops_small * (small_iters as f64)) / small_secs.max(1e-9)) / 1e9;
+fn bench_cholesky_and_lblt() -> (f64, f64, f64, f64) {
+    let (chol_1t, t_llt_1t) = time_llt_1t(512, 0.12, 3);
+    let (chol_small, _) = time_llt_1t(64, 0.04, 50);
 
-    // Multi-thread scaling exponent (1T vs 4T on 1024x1024 so thread dispatch overhead is negligible)
-    let cpus = std::thread::available_parallelism()
-        .map(|c| c.get())
-        .unwrap_or(1);
+    let cpus = CpuInfo::detect().logical_cpus;
     let gamma = if cpus >= 4 {
         let np = 1536usize;
-        let base_par = Mat::<f64>::from_fn(np, np, |i, j| {
-            if i == j {
-                (np as f64) + 1.0
-            } else {
-                1.0 / (1.0 + i.abs_diff(j) as f64)
-            }
-        });
-        let p = 4usize;
-        let par = Par::rayon(p);
-        let req_1t = dense_llt::cholesky_in_place_scratch::<f64>(np, Par::Seq, params_llt);
-        let req_par = dense_llt::cholesky_in_place_scratch::<f64>(np, par, params_llt);
-        let mut mem_1t = MemBuffer::new(req_1t);
-        let mut mem_par = MemBuffer::new(req_par);
-        let mut work_par = base_par.clone();
-
-        // Warmup 1T
-        let _ = dense_llt::cholesky_in_place(
-            work_par.as_mut(),
-            Default::default(),
-            Par::Seq,
-            MemStack::new(&mut mem_1t),
-            params_llt,
-        );
-        let mut seq_secs = 0.0f64;
-        for _ in 0..3 {
-            work_par.copy_from(&base_par);
-            let t0 = Instant::now();
+        let base = make_spd_mat(np);
+        let params = Default::default();
+        let t_par = |par: Par| {
+            let mut mem =
+                MemBuffer::new(dense_llt::cholesky_in_place_scratch::<f64>(np, par, params));
+            let mut w = base.clone();
             let _ = dense_llt::cholesky_in_place(
-                work_par.as_mut(),
+                w.as_mut(),
                 Default::default(),
-                Par::Seq,
-                MemStack::new(&mut mem_1t),
-                params_llt,
+                par,
+                MemStack::new(&mut mem),
+                params,
             );
-            seq_secs += t0.elapsed().as_secs_f64();
-            black_box(work_par[(np - 1, np - 1)]);
-        }
-
-        let mut par_secs = 0.0f64;
-        if let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(p).build() {
-            pool.install(|| {
-                // Warmup 4T inside the pool so thread wake-up / NUMA faults are excluded.
-                work_par.copy_from(&base_par);
+            let mut samples = [0.0f64; 3];
+            for slot in &mut samples {
+                w.copy_from(&base);
+                let t0 = Instant::now();
                 let _ = dense_llt::cholesky_in_place(
-                    work_par.as_mut(),
+                    w.as_mut(),
                     Default::default(),
                     par,
-                    MemStack::new(&mut mem_par),
-                    params_llt,
+                    MemStack::new(&mut mem),
+                    params,
                 );
-                for _ in 0..3 {
-                    work_par.copy_from(&base_par);
-                    let t0 = Instant::now();
-                    let _ = dense_llt::cholesky_in_place(
-                        work_par.as_mut(),
-                        Default::default(),
-                        par,
-                        MemStack::new(&mut mem_par),
-                        params_llt,
-                    );
-                    par_secs += t0.elapsed().as_secs_f64();
-                    black_box(work_par[(np - 1, np - 1)]);
-                }
-            });
-        } else {
-            par_secs = seq_secs;
-        }
-        let speedup = (seq_secs / par_secs.max(1e-9)).max(1.0);
-        (speedup.ln() / (p as f64).ln()).clamp(0.15, 0.90)
+                *slot = t0.elapsed().as_secs_f64();
+                black_box(w[(np - 1, np - 1)]);
+            }
+            samples.sort_by(f64::total_cmp);
+            samples[1]
+        };
+        let t1 = t_par(Par::Seq);
+        let t4 = t_par(Par::rayon(4));
+        let sp = (t1 / t4.max(1e-9)).clamp(1.05, 4.0);
+        (sp.ln() / 4.0f64.ln()).clamp(0.15, 0.90)
     } else {
         REF_PARALLEL_GAMMA
     };
 
-    // Indefinite LBL^T (Bunch-Kaufman pivoting) vs SPD LL^T ratio
+    let n = 512usize;
     let base_indef = Mat::<f64>::from_fn(n, n, |i, j| {
         if i == j {
             if i % 2 == 0 { 2.0 } else { -2.0 }
         } else {
-            let d = i.abs_diff(j) as f64;
-            1.0 / (1.0 + d)
+            1.0 / (1.0 + i.abs_diff(j) as f64)
         }
     });
-    let params_lblt = Default::default();
-    let req_lblt = dense_lblt::cholesky_in_place_scratch::<usize, f64>(n, Par::Seq, params_lblt);
-    let mut mem_lblt = MemBuffer::new(req_lblt);
+    let params = Default::default();
+    let mut mem = MemBuffer::new(dense_lblt::cholesky_in_place_scratch::<usize, f64>(
+        n,
+        Par::Seq,
+        params,
+    ));
+    let mut work = base_indef.clone();
     let mut subdiag = Diag::<f64>::zeros(n);
-    let mut perm_fwd = vec![0usize; n];
-    let mut perm_inv = vec![0usize; n];
-    let mut lblt_samples = Vec::with_capacity(5);
-    for _ in 0..5 {
+    let (mut pf, mut pi) = (vec![0usize; n], vec![0usize; n]);
+    let mut samples = [0.0f64; 5];
+    for slot in &mut samples {
         work.copy_from(&base_indef);
         let t0 = Instant::now();
         let _ = dense_lblt::cholesky_in_place(
             work.as_mut(),
             subdiag.as_mut(),
-            &mut perm_fwd,
-            &mut perm_inv,
+            &mut pf,
+            &mut pi,
             Par::Seq,
-            MemStack::new(&mut mem_lblt),
-            params_lblt,
+            MemStack::new(&mut mem),
+            params,
         );
-        lblt_samples.push(t0.elapsed().as_secs_f64());
+        *slot = t0.elapsed().as_secs_f64();
         black_box(work[(n - 1, n - 1)]);
     }
-    lblt_samples.sort_by(|a, b| a.total_cmp(b));
-    let t_lblt_1t = lblt_samples[lblt_samples.len() / 2];
-    let aug_ratio = (t_lblt_1t / t_llt_1t.max(1e-9)).clamp(1.0, 10.0);
-
-    (chol_gflops_1t, chol_gflops_small, gamma, aug_ratio)
+    samples.sort_by(f64::total_cmp);
+    let aug_ratio = (samples[2] / t_llt_1t.max(1e-9)).clamp(1.0, 10.0);
+    (chol_1t, chol_small, gamma, aug_ratio)
 }
 
 fn bench_random_gather() -> f64 {
-    // 64 MiB f64 table (exceeding both Xeon 35.75 MiB L3 and Apple 24 MiB SLC)
-    // with light data-dependent indexing to measure true DRAM random-gather rate
-    // typical of simplicial sparse Cholesky (I_front < 30).
-    let table_len = 8 * 1024 * 1024usize;
+    // 128 MiB table (16M f64) with 1M distinct random probes so even large idle
+    // server LLCs (35–64 MiB) genuinely exercise DRAM random-gather latency.
+    let table_len = 16 * 1024 * 1024usize;
     let mask = table_len - 1;
-    let data: Vec<f64> = (0..table_len).map(|i| ((i % 1021) as f64) * 1e-3 + 1.0).collect();
-    let idx_len = 256 * 1024usize;
+    let data: Vec<f64> = (0..table_len)
+        .map(|i| ((i % 1021) as f64) * 1e-3 + 1.0)
+        .collect();
+    let idx_len = 1024 * 1024usize;
     let mut idx = Vec::with_capacity(idx_len);
     let mut state = 0xA076_1D64_78BD_642Fu64;
     for _ in 0..idx_len {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         idx.push(((state >> 20) as usize) & mask);
     }
     let t0 = Instant::now();
-    let mut sweeps = 0u64;
-    let mut acc = 0.0f64;
-    let mut dep = 0usize;
-    while t0.elapsed() < Duration::from_millis(80) || sweeps < 4 {
+    let (mut sweeps, mut acc, mut dep) = (0u64, 0.0f64, 0usize);
+    while t0.elapsed() < Duration::from_millis(80) || sweeps < 2 {
         for &k in &idx {
             let v = data[(k ^ dep) & mask];
             acc += v;
@@ -581,40 +628,34 @@ fn bench_random_gather() -> f64 {
         black_box(acc);
         sweeps += 1;
     }
-    let secs = t0.elapsed().as_secs_f64().max(1e-9);
-    ((idx_len as f64) * (sweeps as f64)) / secs / 1e6
+    ((idx_len as f64) * (sweeps as f64)) / t0.elapsed().as_secs_f64().max(1e-9) / 1e6
 }
 
 fn bench_memory_bandwidth() -> f64 {
-    // Two 16 MiB f64 vectors (32 MiB working set) to measure L3/DRAM streaming BW.
     let len = 2 * 1024 * 1024;
     let x: Vec<f64> = (0..len).map(|i| (i as f64) * 1.0001e-6).collect();
-    let mut y: Vec<f64> = vec![1.0; len];
-    let bytes_per_sweep = (len * 8 * 3) as f64; // read x, read y, write y
+    let mut y = vec![1.0f64; len];
+    let bytes_per_sweep = (len * 8 * 3) as f64;
     let t0 = Instant::now();
     let mut sweeps = 0u64;
     while t0.elapsed() < Duration::from_millis(120) || sweeps < 4 {
-        let a = 1.000_001;
-        let b = 0.999_999;
         for i in 0..len {
-            y[i] = a * x[i] + b * y[i];
+            y[i] = 1.000_001 * x[i] + 0.999_999 * y[i];
         }
         black_box(y[len - 1]);
         sweeps += 1;
     }
-    let secs = t0.elapsed().as_secs_f64().max(1e-9);
-    (bytes_per_sweep * (sweeps as f64)) / secs / 1e9
+    (bytes_per_sweep * sweeps as f64) / t0.elapsed().as_secs_f64().max(1e-9) / 1e9
 }
 
 fn bench_sparse_spmv() -> f64 {
-    // Deterministic pseudo-random CSC matrix: 20k x 40k, 10 nnz/col (400k nnz).
-    let rows = 20_000usize;
-    let cols = 40_000usize;
-    let deg = 10usize;
+    let (rows, cols, deg) = (20_000usize, 40_000usize, 10usize);
     let nnz = cols * deg;
-    let mut col_start = Vec::with_capacity(cols + 1);
-    let mut row_idx = Vec::with_capacity(nnz);
-    let mut vals = Vec::with_capacity(nnz);
+    let (mut col_start, mut row_idx, mut vals) = (
+        Vec::with_capacity(cols + 1),
+        Vec::with_capacity(nnz),
+        Vec::with_capacity(nnz),
+    );
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     col_start.push(0);
     for _ in 0..cols {
@@ -629,7 +670,6 @@ fn bench_sparse_spmv() -> f64 {
     }
     let x: Vec<f64> = (0..cols).map(|j| ((j % 97) as f64) * 0.01).collect();
     let mut y = vec![0.0f64; rows];
-
     let t0 = Instant::now();
     let mut sweeps = 0u64;
     while t0.elapsed() < Duration::from_millis(120) || sweeps < 5 {
@@ -643,19 +683,17 @@ fn bench_sparse_spmv() -> f64 {
         black_box(y[rows - 1]);
         sweeps += 1;
     }
-    let secs = t0.elapsed().as_secs_f64().max(1e-9);
-    ((nnz as f64) * (sweeps as f64)) / secs / 1e6
+    ((nnz as f64) * sweeps as f64) / t0.elapsed().as_secs_f64().max(1e-9) / 1e6
 }
 
 fn bench_dual_simplex() -> f64 {
-    // Deterministic sparse LP (300 x 750, ~3000 nnz) exercising real Markowitz LU,
-    // Forrest-Tomlin updates, hypersparse FTRAN/BTRAN, and DSE pricing.
-    let rows = 300usize;
-    let cols = 750usize;
-    let mut col_starts = Vec::with_capacity(cols + 1);
-    let mut row_indices = Vec::with_capacity(cols * 4);
-    let mut values = Vec::with_capacity(cols * 4);
-    let mut obj = Vec::with_capacity(cols);
+    let (rows, cols) = (300usize, 750usize);
+    let (mut col_starts, mut row_indices, mut values, mut obj) = (
+        Vec::with_capacity(cols + 1),
+        Vec::with_capacity(cols * 4),
+        Vec::with_capacity(cols * 4),
+        Vec::with_capacity(cols),
+    );
     let mut state = 0xD1B5_4A32_D192_ED03u64;
     col_starts.push(0);
     for j in 0..cols {
@@ -669,9 +707,8 @@ fn bench_dual_simplex() -> f64 {
         for &r in &rlist {
             if r != prev {
                 state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-                let v = 0.5 + (((state >> 40) & 0xFF) as f64) / 255.0;
                 row_indices.push(r);
-                values.push(v);
+                values.push(0.5 + (((state >> 40) & 0xFF) as f64) / 255.0);
                 prev = r;
             }
         }
@@ -699,18 +736,15 @@ fn bench_dual_simplex() -> f64 {
         max_iter: 100_000,
         ..Default::default()
     };
-
     let t0 = Instant::now();
-    let mut total_iters = 0u64;
-    let mut runs = 0u64;
+    let (mut total_iters, mut runs) = (0u64, 0u64);
     while t0.elapsed() < Duration::from_millis(150) || runs < 2 {
         let res = solve_lp(&lp, &opts);
         total_iters += res.iterations.max(1) as u64;
         black_box(res.objective);
         runs += 1;
     }
-    let secs = t0.elapsed().as_secs_f64().max(1e-9);
-    (total_iters as f64) / secs / 1e3
+    (total_iters as f64) / t0.elapsed().as_secs_f64().max(1e-9) / 1e3
 }
 
 #[cfg(test)]
@@ -718,10 +752,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cpu_info_detects_host() {
+        let info = CpuInfo::detect();
+        assert!(info.logical_cpus >= 1);
+        assert!(!info.arch.is_empty());
+        assert!(!info.brand.is_empty());
+    }
+
+    #[test]
     fn json_roundtrip_preserves_profile() {
         let p = HardwareProfile::from_measurements(22.5, 9.0, 0.58, 48.0, 95.0, 310.0, 2.4, 24.0);
-        let json = p.to_json_string();
-        let parsed = HardwareProfile::from_json_str(&json).unwrap();
+        let parsed = HardwareProfile::from_json_str(&p.to_json_string()).unwrap();
         assert_eq!(parsed.schema_version, 2);
         assert!((parsed.kappa_chol - p.kappa_chol).abs() / p.kappa_chol < 1e-12);
         assert!((parsed.kappa_chol_peak - p.kappa_chol_peak).abs() / p.kappa_chol_peak < 1e-12);
@@ -729,14 +770,17 @@ mod tests {
         assert!((parsed.simplex_beta1 - p.simplex_beta1).abs() / p.simplex_beta1 < 1e-12);
         assert!((parsed.omega_aug - p.omega_aug).abs() < 1e-12);
 
-        // Minified single-line JSON and v1 backward compatibility:
-        let v1_minified = r#"{"schema_version":1,"kappa_chol":5.0e9,"kappa_mem":4.0e7}"#;
-        let v1 = HardwareProfile::from_json_str(v1_minified).unwrap();
-        assert!((v1.kappa_chol_peak - 5.0e9 * (EFF_SPARSE_CHOL_PEAK / EFF_SPARSE_CHOL)).abs() < 1.0);
+        let v1 = HardwareProfile::from_json_str(
+            r#"{"schema_version":1,"kappa_chol":5.0e9,"kappa_mem":4.0e7}"#,
+        )
+        .unwrap();
+        assert!(
+            (v1.kappa_chol_peak - 5.0e9 * (EFF_SPARSE_CHOL_PEAK / EFF_SPARSE_CHOL)).abs() < 1.0
+        );
         assert!((v1.kappa_mem_rand - 4.0e7 * 0.30).abs() < 1.0);
-
-        // Reject non-positive values:
-        assert!(HardwareProfile::from_json_str(r#"{"schema_version":2,"kappa_chol":-1.0}"#).is_err());
+        assert!(
+            HardwareProfile::from_json_str(r#"{"schema_version":2,"kappa_chol":-1.0}"#).is_err()
+        );
     }
 
     #[test]

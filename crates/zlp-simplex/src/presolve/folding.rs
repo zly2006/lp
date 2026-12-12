@@ -174,7 +174,10 @@ fn refine(
                 let beg = row_entries.start[node];
                 let end = row_entries.start[node + 1];
                 for p in beg..end {
-                    add_edge(model.num_row + row_entries.col[p] as usize, row_entries.val[p]);
+                    add_edge(
+                        model.num_row + row_entries.col[p] as usize,
+                        row_entries.val[p],
+                    );
                 }
             } else {
                 let c = node - model.num_row;
@@ -197,9 +200,19 @@ fn refine(
         let mut bstart = 0;
         while bstart < touched.len() {
             let n0 = touched[bstart];
-            let key0 = (color[n0], signatures[n0].len(), sig_hash1[n0], sig_hash2[n0]);
+            let key0 = (
+                color[n0],
+                signatures[n0].len(),
+                sig_hash1[n0],
+                sig_hash2[n0],
+            );
             let blen = touched[bstart..].partition_point(|&node| {
-                (color[node], signatures[node].len(), sig_hash1[node], sig_hash2[node]) == key0
+                (
+                    color[node],
+                    signatures[node].len(),
+                    sig_hash1[node],
+                    sig_hash2[node],
+                ) == key0
             });
             if blen > 1 {
                 let bucket = &mut touched[bstart..bstart + blen];
@@ -211,7 +224,10 @@ fn refine(
                 }
                 // Check if any hash collision occurred inside the bucket.
                 let first_sig = &signatures[bucket[0]];
-                if bucket[1..].iter().any(|&node| &signatures[node] != first_sig) {
+                if bucket[1..]
+                    .iter()
+                    .any(|&node| &signatures[node] != first_sig)
+                {
                     bucket.sort_unstable_by(|&a, &b| signatures[a].cmp(&signatures[b]));
                 }
             }
@@ -321,7 +337,10 @@ fn build_folded_model(
         let beg = row_entries.start[r];
         let end = row_entries.start[r + 1];
         for p in beg..end {
-            entries.push((columns.colors[row_entries.col[p] as usize], row_entries.val[p]));
+            entries.push((
+                columns.colors[row_entries.col[p] as usize],
+                row_entries.val[p],
+            ));
         }
         entries.sort_unstable_by_key(|&(group, _)| group);
         for cluster in entries.chunk_by(|a, b| a.0 == b.0) {

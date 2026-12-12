@@ -1,3 +1,5 @@
+// Copyright (c) Liyan Zhao (zly2006), 2026, All rights reserved.
+
 //! Infeasible-start Mehrotra barrier with Gondzio centrality corrections.
 //!
 //! Bound slacks are independent variables until feasibility is attained. All
@@ -7,27 +9,19 @@ use super::api::{
     BarrierExit, BarrierStatus, Control, Form, Interior, IpmOptions, KktError, KktOptions,
     NewtonSystem, Reg, Tolerances,
 };
+use super::kkt::{CsrMatrix, PARALLEL_SPMV_NNZ, spmv_row_tasks};
 use rayon::prelude::*;
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+fn barrier_profile_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("ZLP_IPM_PROFILE").is_some())
+}
+
 const MAX_FACTOR_RETRIES: usize = 6;
 const RECENTER_AFTER: usize = 5;
-const PARALLEL_SPMV_NNZ: usize = 100_000;
-
-fn spmv_row_tasks(m: usize, cols: usize, nnz: usize, threads: usize) -> usize {
-    if threads <= 1 || nnz < PARALLEL_SPMV_NNZ || cols < 256 || m == 0 {
-        return 1;
-    }
-    let mut tasks = threads.min(rayon::current_num_threads()).min(cols / 64);
-    while tasks > 1
-        && (m.saturating_mul(tasks).saturating_mul(8) > nnz
-            || m.saturating_mul(tasks) > 2_000_000)
-    {
-        tasks /= 2;
-    }
-    tasks
-}
 
 struct Bounds {
     lower: Vec<usize>,
@@ -48,11 +42,10 @@ impl Bounds {
 
     fn diagonal(&self, p: &Interior, h: &mut [f64]) {
         h.fill(0.0);
-        for (k, &j) in self.lower.iter().enumerate() {
-            h[j] += p.zl[k] / p.sl[k];
-        }
-        for (k, &j) in self.upper.iter().enumerate() {
-            h[j] += p.zu[k] / p.su[k];
+        for (idx, s, z) in [(&self.lower, &p.sl, &p.zl), (&self.upper, &p.su, &p.zu)] {
+            for (k, &j) in idx.iter().enumerate() {
+                h[j] += z[k] / s[k];
+            }
         }
     }
 }
@@ -64,8 +57,7 @@ fn multiply(f: Form<'_>, x: &[f64], result: &mut [f64]) {
 
 fn multiply_par(f: Form<'_>, x: &[f64], result: &mut [f64], threads: usize) {
     result.fill(0.0);
-    let a = f.structural;
-    let m = result.len();
+    let (a, m) = (f.structural, result.len());
     let tasks = spmv_row_tasks(m, a.cols, a.row.len(), threads);
     if tasks > 1 {
         let chunk_cols = a.cols.div_ceil(tasks);
@@ -85,9 +77,7 @@ fn multiply_par(f: Form<'_>, x: &[f64], result: &mut [f64], threads: usize) {
             })
             .collect();
         for local in &partials {
-            for (dst, &src) in result.iter_mut().zip(local) {
-                *dst += src;
-            }
+            add(result, local, 1.0);
         }
     } else {
         for (j, &xj) in x.iter().take(a.cols).enumerate() {
@@ -109,28 +99,28 @@ fn transpose(f: Form<'_>, y: &[f64], result: &mut [f64]) {
 fn transpose_par(f: Form<'_>, y: &[f64], result: &mut [f64], threads: usize) {
     let a = f.structural;
     if threads > 1 && a.row.len() >= PARALLEL_SPMV_NNZ && a.cols >= 256 {
-        let chunk_cols =
-            (a.cols / (threads.min(rayon::current_num_threads()) * 4)).clamp(64, 4096);
+        let chunk_cols = (a.cols / (threads.min(rayon::current_num_threads()) * 4)).clamp(64, 4096);
         result[..a.cols]
             .par_chunks_mut(chunk_cols)
             .enumerate()
-            .for_each(|(chunk_idx, out_chunk)| {
-                let base = chunk_idx * chunk_cols;
-                for (offset, value) in out_chunk.iter_mut().enumerate() {
-                    let j = base + offset;
+            .for_each(|(ci, out)| {
+                let base = ci * chunk_cols;
+                for (off, val) in out.iter_mut().enumerate() {
+                    let j = base + off;
                     let mut sum = 0.0;
                     for k in a.start[j]..a.start[j + 1] {
                         sum += a.value[k] * y[a.row[k] as usize];
                     }
-                    *value = sum;
+                    *val = sum;
                 }
             });
     } else {
-        result[..a.cols].fill(0.0);
-        for (j, value) in result.iter_mut().take(a.cols).enumerate() {
+        for (j, val) in result.iter_mut().take(a.cols).enumerate() {
+            let mut sum = 0.0;
             for k in a.start[j]..a.start[j + 1] {
-                *value += a.value[k] * y[a.row[k] as usize];
+                sum += a.value[k] * y[a.row[k] as usize];
             }
+            *val = sum;
         }
     }
     for (k, &row) in f.logical_row.iter().enumerate() {
@@ -138,29 +128,32 @@ fn transpose_par(f: Form<'_>, y: &[f64], result: &mut [f64], threads: usize) {
     }
 }
 
-// Absolute dot-product scales give componentwise certificate checks. An
-// absolute epsilon alone would silently discard a small but nonzero column.
+/// Absolute dot-product scales give componentwise certificate checks. An
+/// absolute epsilon alone would silently discard a small but nonzero column.
 fn row_product_scales(f: Form<'_>, x: &[f64], result: &mut [f64]) {
     result.fill(0.0);
-    for (j, &xj) in x.iter().take(f.structural.cols).enumerate() {
-        for k in f.structural.start[j]..f.structural.start[j + 1] {
-            result[f.structural.row[k] as usize] += (f.structural.value[k] * xj).abs();
+    let a = f.structural;
+    for (j, &xj) in x.iter().take(a.cols).enumerate() {
+        for k in a.start[j]..a.start[j + 1] {
+            result[a.row[k] as usize] += (a.value[k] * xj).abs();
         }
     }
     for (k, &row) in f.logical_row.iter().enumerate() {
-        result[row as usize] += x[f.structural.cols + k].abs();
+        result[row as usize] += x[a.cols + k].abs();
     }
 }
 
 fn column_product_scales(f: Form<'_>, y: &[f64], result: &mut [f64]) {
-    result.fill(0.0);
-    for (j, value) in result.iter_mut().take(f.structural.cols).enumerate() {
-        for k in f.structural.start[j]..f.structural.start[j + 1] {
-            *value += (f.structural.value[k] * y[f.structural.row[k] as usize]).abs();
+    let a = f.structural;
+    for (j, val) in result.iter_mut().take(a.cols).enumerate() {
+        let mut sum = 0.0;
+        for k in a.start[j]..a.start[j + 1] {
+            sum += (a.value[k] * y[a.row[k] as usize]).abs();
         }
+        *val = sum;
     }
     for (k, &row) in f.logical_row.iter().enumerate() {
-        result[f.structural.cols + k] = y[row as usize].abs();
+        result[a.cols + k] = y[row as usize].abs();
     }
 }
 
@@ -212,20 +205,30 @@ fn error_status(error: KktError, ctl: &Control<'_>) -> BarrierStatus {
     }
 }
 
-// The barrier diagonal penalizes dx in the stationarity equations, while
-// the row shift penalizes dy in the primal equations. Let each shift decay
-// with its own residual and with relative complementarity. A successful
-// retry carries over for one decade at a time to avoid repeated refactors.
-fn regularization(r: &Residuals, initial_mu: f64, previous: Reg, y: &[f64]) -> Reg {
-    let relative_mu = if initial_mu > 0.0 {
+/// The barrier diagonal penalizes dx in the stationarity equations, while
+/// the row shift penalizes dy in the primal equations. Let each shift decay
+/// with its own residual and with relative complementarity. A successful
+/// retry carries over for one decade at a time to avoid repeated refactors.
+fn regularization(
+    r: &Residuals,
+    initial_mu: f64,
+    previous: Reg,
+    prev_retried: bool,
+    y: &[f64],
+) -> Reg {
+    let rel_mu = if initial_mu > 0.0 {
         r.mu / initial_mu
     } else {
         0.0
     };
-    let shift = |base: f64, residual: f64, last: f64| {
-        (base * relative_mu.max(residual).min(1.0))
+    // When the previous iteration had to escalate regularization to pass
+    // factorization/refinement, keep that floor for one iteration instead of
+    // immediately decaying by 10x and triggering a wasted refactor+retry loop.
+    let decay = if prev_retried { 1.0 } else { 0.1 };
+    let shift = |base: f64, res: f64, last: f64| {
+        (base * rel_mu.max(res).min(1.0))
             .max(1e-14)
-            .max(0.1 * last)
+            .max(decay * last)
     };
     let base = Reg::default();
     Reg {
@@ -262,15 +265,16 @@ fn retry_regularization(reg: &mut Reg, error: &KktError, attempt: usize) -> bool
     true
 }
 
-// Retry the whole set of right-hand sides using the new factors. Mixing
-// directions from different regularized systems invalidates Mehrotra's term.
+/// Retry the whole set of right-hand sides using the new factors. Mixing
+/// directions from different regularized systems invalidates Mehrotra's term.
+/// Returns `(result, attempts_used)` so the caller knows whether escalation happened.
 fn solve_regularized<T>(
     kkt: &mut dyn NewtonSystem,
     h: &[f64],
     reg: &mut Reg,
     ctl: &Control<'_>,
     mut solve: impl FnMut(&mut dyn NewtonSystem, Reg, Duration) -> Result<T, KktError>,
-) -> Result<T, KktError> {
+) -> Result<(T, usize), KktError> {
     for attempt in 0..=MAX_FACTOR_RETRIES {
         if ctl.is_stopped() {
             return Err(KktError::Interrupted);
@@ -281,7 +285,8 @@ fn solve_regularized<T>(
             .and_then(|_| solve(kkt, *reg, start.elapsed()))
         {
             Err(e) if attempt < MAX_FACTOR_RETRIES && retry_regularization(reg, &e, attempt) => {}
-            result => return result,
+            Ok(v) => return Ok((v, attempt)),
+            Err(e) => return Err(e),
         }
     }
     unreachable!()
@@ -303,9 +308,7 @@ fn starting_point(
     for (v, b) in rb.iter_mut().zip(f.b) {
         *v = b - *v;
     }
-    let dx = &mut work.d.x;
-    let reduced = &mut work.trial.x;
-    let cnorm = norm(f.c);
+    let (dx, reduced, cnorm) = (&mut work.d.x, &mut work.trial.x, norm(f.c));
     solve_regularized(kkt, identity, &mut Reg::default(), ctl, |kkt, _, _| {
         kkt.solve(&work.rhs.rc, rb, dx, &mut p.y, ctl)?;
         if cnorm != 0.0 {
@@ -352,13 +355,13 @@ fn starting_point(
         };
     }
     // Use one shift across both sides, as in HiPO/IPX.
-    let primal_min = p.sl.iter().chain(&p.su).copied().fold(0.0_f64, f64::min);
-    let dual_min = p.zl.iter().chain(&p.zu).copied().fold(0.0_f64, f64::min);
+    let primal_shift = 1.0 - 1.5 * p.sl.iter().chain(&p.su).copied().fold(0.0_f64, f64::min);
+    let dual_shift = 1.0 - 1.5 * p.zl.iter().chain(&p.zu).copied().fold(0.0_f64, f64::min);
     for v in p.sl.iter_mut().chain(&mut p.su) {
-        *v += 1.0 - 1.5 * primal_min;
+        *v += primal_shift;
     }
     for v in p.zl.iter_mut().chain(&mut p.zu) {
-        *v += 1.0 - 1.5 * dual_min;
+        *v += dual_shift;
     }
     let sum_s = 1.0 + p.sl.iter().chain(&p.su).sum::<f64>();
     let sum_z = 1.0 + p.zl.iter().chain(&p.zu).sum::<f64>();
@@ -427,19 +430,19 @@ impl Residuals {
         let mut primal = norm(&self.rb) / self.b_scale;
         let primal_obj = dot(f.c, &p.x);
         let mut dual_obj = dot(f.b, &p.y);
-        for (k, &j) in bounds.lower.iter().enumerate() {
-            self.rl[k] = f.lower[j] - p.x[j] + p.sl[k];
-            primal = primal.max(self.rl[k].abs() / (1.0 + f.lower[j].abs()));
-            primal = primal.max((f.lower[j] - p.x[j]).max(0.0) / (1.0 + f.lower[j].abs()));
-            self.rc[j] -= p.zl[k];
-            dual_obj += f.lower[j] * p.zl[k];
-        }
-        for (k, &j) in bounds.upper.iter().enumerate() {
-            self.ru[k] = f.upper[j] - p.x[j] - p.su[k];
-            primal = primal.max(self.ru[k].abs() / (1.0 + f.upper[j].abs()));
-            primal = primal.max((p.x[j] - f.upper[j]).max(0.0) / (1.0 + f.upper[j].abs()));
-            self.rc[j] += p.zu[k];
-            dual_obj -= f.upper[j] * p.zu[k];
+        for (sign, idx, bnd, s, z, r_out) in [
+            (1.0_f64, &bounds.lower, f.lower, &p.sl, &p.zl, &mut self.rl),
+            (-1.0_f64, &bounds.upper, f.upper, &p.su, &p.zu, &mut self.ru),
+        ] {
+            for (k, &j) in idx.iter().enumerate() {
+                let scale = 1.0 + bnd[j].abs();
+                r_out[k] = bnd[j] - p.x[j] + sign * s[k];
+                primal = primal
+                    .max(r_out[k].abs() / scale)
+                    .max((sign * (bnd[j] - p.x[j])).max(0.0) / scale);
+                self.rc[j] -= sign * z[k];
+                dual_obj += sign * bnd[j] * z[k];
+            }
         }
         self.dual = norm(&self.rc) / self.c_scale;
         // The offset cancels from the gap and must not make a bad gap look small.
@@ -475,7 +478,7 @@ impl Residuals {
     }
 }
 
-// The original RHS stays intact while refinement solves for six-block defects.
+/// The original RHS stays intact while refinement solves for six-block defects.
 struct NewtonRhs {
     rb: Vec<f64>,
     rc: Vec<f64>,
@@ -562,15 +565,24 @@ impl CoefficientNorms {
     }
 }
 
-// HiPO's componentwise backward error. For nearly zero equations use the
-// row norm and the direction norm instead of dividing by a tiny local scale.
-#[derive(Default)]
+/// HiPO's componentwise backward error. For nearly zero equations use the
+/// row norm and the direction norm instead of dividing by a tiny local scale.
+#[derive(Clone, Copy, Default)]
 struct BackwardError {
     local: f64,
     small: f64,
 }
 
 impl BackwardError {
+    #[inline]
+    fn merge(self, other: Self) -> Self {
+        Self {
+            local: self.local.max(other.local),
+            small: self.small.max(other.small),
+        }
+    }
+
+    #[inline]
     fn update(
         &mut self,
         defect: f64,
@@ -587,9 +599,9 @@ impl BackwardError {
         if defect == 0.0 {
             return;
         }
-        let tau = tau_factor * (norms.max * direction_norm + rhs.abs());
-        if product + rhs.abs() > tau {
-            self.local = self.local.max(defect.abs() / (product + rhs.abs()));
+        let denom = product + rhs.abs();
+        if denom > tau_factor * (norms.max * direction_norm + rhs.abs()) {
+            self.local = self.local.max(defect.abs() / denom);
         } else {
             self.small = self
                 .small
@@ -605,10 +617,15 @@ struct Refinement {
     abs_rows: Vec<f64>,
     row_norms: Vec<CoefficientNorms>,
     col_norms: Vec<CoefficientNorms>,
+    csr: Option<CsrMatrix>,
+    /// Reusable per-task row accumulators for parallel `NewtonRhs::residual`
+    /// fallback when CSR is not materialized.
+    par_rb: Vec<Vec<f64>>,
+    par_ar: Vec<Vec<f64>>,
 }
 
 impl Refinement {
-    fn new(f: Form<'_>, bounds: &Bounds, p: &Interior) -> Self {
+    fn new(f: Form<'_>, bounds: &Bounds, p: &Interior, threads: usize) -> Self {
         let mut row_norms = vec![CoefficientNorms::default(); f.num_rows()];
         let mut col_norms = vec![CoefficientNorms::default(); f.num_vars()];
         for (j, col) in col_norms.iter_mut().take(f.structural.cols).enumerate() {
@@ -622,6 +639,8 @@ impl Refinement {
             col_norms[f.structural.cols + k].include(1.0);
             row_norms[i as usize].include(1.0);
         }
+        let csr = (threads > 1 && f.structural.row.len() >= PARALLEL_SPMV_NNZ)
+            .then(|| CsrMatrix::from_csc(f.structural));
         Self {
             defect: NewtonRhs::new(f, bounds),
             candidate: p.clone(),
@@ -629,6 +648,9 @@ impl Refinement {
             abs_rows: vec![0.0; f.num_rows()],
             row_norms,
             col_norms,
+            csr,
+            par_rb: Vec::new(),
+            par_ar: Vec::new(),
         }
     }
 }
@@ -641,9 +663,126 @@ struct NewtonEquations<'a> {
     options: &'a KktOptions,
 }
 
+#[inline(always)]
+fn eval_bound_residual<const UPPER: bool>(
+    idx: &[usize],
+    rhs_r: &[f64],
+    rhs_c: &[f64],
+    dx: &[f64],
+    ps: &[f64],
+    pz: &[f64],
+    ds: &[f64],
+    dz: &[f64],
+    out_r: &mut [f64],
+    out_c: &mut [f64],
+    rc: &mut [f64],
+    abs_cols: &mut [f64],
+    dir_norm: f64,
+    tau: f64,
+    par_workers: Option<usize>,
+) -> BackwardError {
+    let bound_norms = CoefficientNorms { sum: 2.0, max: 1.0 };
+    let chunk_fn = |base: usize, r_ch: &mut [f64], c_ch: &mut [f64]| {
+        let mut loc = BackwardError::default();
+        for (off, (rv, cv)) in r_ch.iter_mut().zip(c_ch.iter_mut()).enumerate() {
+            let k = base + off;
+            let j = idx[k];
+            let r = rhs_r[k] - if UPPER { dx[j] + ds[k] } else { dx[j] - ds[k] };
+            let c = (-ps[k]).mul_add(dz[k], (-pz[k]).mul_add(ds[k], rhs_c[k]));
+            (*rv, *cv) = (r, c);
+            loc.update(
+                r,
+                rhs_r[k],
+                dx[j].abs() + ds[k].abs(),
+                bound_norms,
+                dir_norm,
+                tau,
+            );
+            loc.update(
+                c,
+                rhs_c[k],
+                (pz[k] * ds[k]).abs() + (ps[k] * dz[k]).abs(),
+                CoefficientNorms {
+                    sum: ps[k] + pz[k],
+                    max: ps[k].max(pz[k]),
+                },
+                dir_norm,
+                tau,
+            );
+        }
+        loc
+    };
+    let err = match par_workers {
+        Some(w) if !idx.is_empty() => {
+            let chunk = (idx.len() / (w * 4)).clamp(256, 8192);
+            out_r
+                .par_chunks_mut(chunk)
+                .zip(out_c.par_chunks_mut(chunk))
+                .enumerate()
+                .map(|(ci, (r_ch, c_ch))| chunk_fn(ci * chunk, r_ch, c_ch))
+                .reduce(BackwardError::default, BackwardError::merge)
+        }
+        _ => chunk_fn(0, out_r, out_c),
+    };
+    for (k, &j) in idx.iter().enumerate() {
+        rc[j] += if UPPER { dz[k] } else { -dz[k] };
+        abs_cols[j] += dz[k].abs();
+    }
+    err
+}
+
+#[inline(always)]
+fn eval_linear_residual<const DUAL_COL: bool>(
+    out: &mut [f64],
+    rhs: &[f64],
+    delta: &[f64],
+    abs_prod: &[f64],
+    norms: &[CoefficientNorms],
+    reg: f64,
+    dir_norm: f64,
+    tau: f64,
+    par_workers: Option<usize>,
+) -> BackwardError {
+    let reg_coef = if DUAL_COL { reg } else { -reg };
+    let chunk_fn = |base: usize, ch: &mut [f64]| {
+        let mut loc = BackwardError::default();
+        for (off, val) in ch.iter_mut().enumerate() {
+            let i = base + off;
+            *val = reg_coef.mul_add(delta[i], *val);
+            let mut n = norms[i];
+            n.include(reg);
+            if DUAL_COL {
+                n.sum += 2.0;
+                n.max = n.max.max(1.0);
+            }
+            loc.update(
+                *val,
+                rhs[i],
+                abs_prod[i] + (reg * delta[i]).abs(),
+                n,
+                dir_norm,
+                tau,
+            );
+        }
+        loc
+    };
+    match par_workers {
+        Some(w) => {
+            let chunk = (out.len() / (w * 4)).clamp(256, 8192);
+            out.par_chunks_mut(chunk)
+                .enumerate()
+                .map(|(ci, ch)| chunk_fn(ci * chunk, ch))
+                .reduce(BackwardError::default, BackwardError::merge)
+        }
+        None => chunk_fn(0, out),
+    }
+}
+
 impl NewtonRhs {
     /// Evaluate rhs - K*d and its backward error in the original six equations.
-    /// Accumulate both sparse products and both absolute products in one CSC pass.
+    /// Accumulate both sparse products and both absolute products in one CSC pass
+    /// (or lock-free CSR+CSC passes when a CSR copy is materialized).
+    #[allow(clippy::too_many_arguments)]
     fn residual(
         &mut self,
         equations: &NewtonEquations<'_>,
@@ -653,158 +792,199 @@ impl NewtonRhs {
         abs_cols: &mut [f64],
         row_norms: &[CoefficientNorms],
         col_norms: &[CoefficientNorms],
+        csr: Option<&CsrMatrix>,
+        par_rb: &mut Vec<Vec<f64>>,
+        par_ar: &mut Vec<Vec<f64>>,
         threads: usize,
     ) -> f64 {
         let NewtonEquations {
             f, bounds, p, reg, ..
         } = equations;
-        let direction_norm = [&d.x, &d.y, &d.sl, &d.su, &d.zl, &d.zu]
+        let dir_norm = [&d.x, &d.y, &d.sl, &d.su, &d.zl, &d.zu]
             .into_iter()
-            .map(|v| norm(v))
+            .map(|v| {
+                if threads > 1 && f.num_vars() >= 250_000 && v.len() >= 250_000 {
+                    v.par_chunks(8192).map(norm).reduce(|| 0.0_f64, f64::max)
+                } else {
+                    norm(v)
+                }
+            })
             .fold(0.0, f64::max);
-        let tau_factor = 1e-13 * (5.0 * f.num_vars() as f64 + f.num_rows() as f64);
-        let mut error = BackwardError::default();
-        let mut check = |defect, rhs, product, norms| {
-            error.update(defect, rhs, product, norms, direction_norm, tau_factor);
-        };
-        self.rb.copy_from_slice(&rhs.rb);
-        self.rc.copy_from_slice(&rhs.rc);
-        abs_rows.fill(0.0);
-        abs_cols.fill(0.0);
-        let a = f.structural;
-        let m = f.num_rows();
-        let row_tasks = spmv_row_tasks(m, a.cols, a.row.len(), threads);
-        if row_tasks > 1 {
-            let chunk_cols = a.cols.div_ceil(row_tasks);
-            let partials: Vec<(Vec<f64>, Vec<f64>)> = self.rc[..a.cols]
-                .par_chunks_mut(chunk_cols)
-                .zip(abs_cols[..a.cols].par_chunks_mut(chunk_cols))
-                .enumerate()
-                .map(|(chunk_idx, (rc_chunk, ac_chunk))| {
-                    let base = chunk_idx * chunk_cols;
-                    let mut rb_loc = vec![0.0; m];
-                    let mut ar_loc = vec![0.0; m];
-                    for (offset, (rc_j, ac_j)) in
-                        rc_chunk.iter_mut().zip(ac_chunk.iter_mut()).enumerate()
-                    {
-                        let j = base + offset;
-                        let dxj = d.x[j];
-                        let mut rc_val = *rc_j;
-                        let mut ac_val = *ac_j;
-                        for k in a.start[j]..a.start[j + 1] {
-                            let i = a.row[k] as usize;
-                            let val = a.value[k];
-                            rb_loc[i] = (-val).mul_add(dxj, rb_loc[i]);
-                            rc_val = (-val).mul_add(d.y[i], rc_val);
-                            ar_loc[i] += (val * dxj).abs();
-                            ac_val += (val * d.y[i]).abs();
-                        }
-                        *rc_j = rc_val;
-                        *ac_j = ac_val;
-                    }
-                    (rb_loc, ar_loc)
-                })
-                .collect();
-            for (rb_loc, ar_loc) in &partials {
-                for (dst, &src) in self.rb.iter_mut().zip(rb_loc) {
-                    *dst += src;
-                }
-                for (dst, &src) in abs_rows.iter_mut().zip(ar_loc) {
-                    *dst += src;
-                }
-            }
-            for (k, &i) in f.logical_row.iter().enumerate() {
-                let j = a.cols + k;
-                let i = i as usize;
-                self.rb[i] -= d.x[j];
-                self.rc[j] -= d.y[i];
-                abs_rows[i] += d.x[j].abs();
-                abs_cols[j] += d.y[i].abs();
-            }
+        let tau = 1e-13 * (5.0 * f.num_vars() as f64 + f.num_rows() as f64);
+        let (a, m) = (f.structural, f.num_rows());
+        if threads > 1
+            && let Some(csr) = csr
+        {
+            let w = threads.min(rayon::current_num_threads()).max(1);
+            let row_chunk = (m / (w * 4)).clamp(64, 4096);
+            let col_chunk = (a.cols / (w * 4)).clamp(64, 4096);
+            rayon::join(
+                || {
+                    self.rb
+                        .par_chunks_mut(row_chunk)
+                        .zip(abs_rows.par_chunks_mut(row_chunk))
+                        .enumerate()
+                        .for_each(|(ci, (rb_ch, ar_ch))| {
+                            let base = ci * row_chunk;
+                            for (off, (rb_i, ar_i)) in
+                                rb_ch.iter_mut().zip(ar_ch.iter_mut()).enumerate()
+                            {
+                                let i = base + off;
+                                let (mut r, mut ar) = (rhs.rb[i], 0.0);
+                                let (s, e) = (csr.row_ptr[i], csr.row_ptr[i + 1]);
+                                for (&j, &val) in csr.col_idx[s..e].iter().zip(&csr.value[s..e]) {
+                                    let dxj = d.x[j as usize];
+                                    r = (-val).mul_add(dxj, r);
+                                    ar += (val * dxj).abs();
+                                }
+                                (*rb_i, *ar_i) = (r, ar);
+                            }
+                        });
+                },
+                || {
+                    self.rc[..a.cols]
+                        .par_chunks_mut(col_chunk)
+                        .zip(abs_cols[..a.cols].par_chunks_mut(col_chunk))
+                        .enumerate()
+                        .for_each(|(ci, (rc_ch, ac_ch))| {
+                            let base = ci * col_chunk;
+                            for (off, (rc_j, ac_j)) in
+                                rc_ch.iter_mut().zip(ac_ch.iter_mut()).enumerate()
+                            {
+                                let j = base + off;
+                                let (mut rc_v, mut ac_v) = (rhs.rc[j], 0.0);
+                                for k in a.start[j]..a.start[j + 1] {
+                                    let (i, val) = (a.row[k] as usize, a.value[k]);
+                                    rc_v = (-val).mul_add(d.y[i], rc_v);
+                                    ac_v += (val * d.y[i]).abs();
+                                }
+                                (*rc_j, *ac_j) = (rc_v, ac_v);
+                            }
+                        });
+                },
+            );
         } else {
-            let mut entry = |j: usize, i: usize, a: f64| {
-                self.rb[i] = (-a).mul_add(d.x[j], self.rb[i]);
-                self.rc[j] = (-a).mul_add(d.y[i], self.rc[j]);
-                abs_rows[i] += (a * d.x[j]).abs();
-                abs_cols[j] += (a * d.y[i]).abs();
-            };
-            for j in 0..a.cols {
-                for k in a.start[j]..a.start[j + 1] {
-                    entry(j, a.row[k] as usize, a.value[k]);
+            self.rb.copy_from_slice(&rhs.rb);
+            self.rc[..a.cols].copy_from_slice(&rhs.rc[..a.cols]);
+            abs_rows.fill(0.0);
+            abs_cols[..a.cols].fill(0.0);
+            let row_tasks = spmv_row_tasks(m, a.cols, a.row.len(), threads);
+            if row_tasks > 1 {
+                let chunk_cols = a.cols.div_ceil(row_tasks);
+                let n_chunks = a.cols.div_ceil(chunk_cols);
+                if par_rb.len() < n_chunks {
+                    par_rb.resize_with(n_chunks, || vec![0.0; m]);
+                    par_ar.resize_with(n_chunks, || vec![0.0; m]);
+                }
+                self.rc[..a.cols]
+                    .par_chunks_mut(chunk_cols)
+                    .zip(abs_cols[..a.cols].par_chunks_mut(chunk_cols))
+                    .zip(par_rb[..n_chunks].par_iter_mut())
+                    .zip(par_ar[..n_chunks].par_iter_mut())
+                    .enumerate()
+                    .for_each(|(ci, (((rc_ch, ac_ch), rb_loc), ar_loc))| {
+                        let base = ci * chunk_cols;
+                        rb_loc.fill(0.0);
+                        ar_loc.fill(0.0);
+                        for (off, (rc_j, ac_j)) in
+                            rc_ch.iter_mut().zip(ac_ch.iter_mut()).enumerate()
+                        {
+                            let j = base + off;
+                            let (dxj, mut rc_v, mut ac_v) = (d.x[j], *rc_j, *ac_j);
+                            for k in a.start[j]..a.start[j + 1] {
+                                let (i, val) = (a.row[k] as usize, a.value[k]);
+                                rb_loc[i] = (-val).mul_add(dxj, rb_loc[i]);
+                                rc_v = (-val).mul_add(d.y[i], rc_v);
+                                ar_loc[i] += (val * dxj).abs();
+                                ac_v += (val * d.y[i]).abs();
+                            }
+                            (*rc_j, *ac_j) = (rc_v, ac_v);
+                        }
+                    });
+                for (rb_loc, ar_loc) in par_rb[..n_chunks].iter().zip(&par_ar[..n_chunks]) {
+                    add(&mut self.rb, rb_loc, 1.0);
+                    add(abs_rows, ar_loc, 1.0);
+                }
+            } else {
+                for j in 0..a.cols {
+                    let dxj = d.x[j];
+                    for k in a.start[j]..a.start[j + 1] {
+                        let (i, val) = (a.row[k] as usize, a.value[k]);
+                        self.rb[i] = (-val).mul_add(dxj, self.rb[i]);
+                        self.rc[j] = (-val).mul_add(d.y[i], self.rc[j]);
+                        abs_rows[i] += (val * dxj).abs();
+                        abs_cols[j] += (val * d.y[i]).abs();
+                    }
                 }
             }
-            for (k, &i) in f.logical_row.iter().enumerate() {
-                entry(a.cols + k, i as usize, 1.0);
-            }
         }
-        for (i, rb) in self.rb.iter_mut().enumerate() {
-            *rb = (-reg.dual).mul_add(d.y[i], *rb);
-            let mut norms = row_norms[i];
-            norms.include(reg.dual);
-            check(
-                *rb,
-                rhs.rb[i],
-                abs_rows[i] + (reg.dual * d.y[i]).abs(),
-                norms,
-            );
+        for (k, &i) in f.logical_row.iter().enumerate() {
+            let (j, i) = (a.cols + k, i as usize);
+            self.rb[i] -= d.x[j];
+            self.rc[j] = rhs.rc[j] - d.y[i];
+            abs_rows[i] += d.x[j].abs();
+            abs_cols[j] = d.y[i].abs();
         }
-        let bound_norms = CoefficientNorms { sum: 2.0, max: 1.0 };
-        for (k, &j) in bounds.lower.iter().enumerate() {
-            self.rl[k] = rhs.rl[k] - (d.x[j] - d.sl[k]);
-            self.cl[k] = (-p.sl[k]).mul_add(d.zl[k], (-p.zl[k]).mul_add(d.sl[k], rhs.cl[k]));
-            check(
-                self.rl[k],
-                rhs.rl[k],
-                d.x[j].abs() + d.sl[k].abs(),
-                bound_norms,
-            );
-            check(
-                self.cl[k],
-                rhs.cl[k],
-                (p.zl[k] * d.sl[k]).abs() + (p.sl[k] * d.zl[k]).abs(),
-                CoefficientNorms {
-                    sum: p.sl[k] + p.zl[k],
-                    max: p.sl[k].max(p.zl[k]),
-                },
-            );
-            self.rc[j] -= d.zl[k];
-            abs_cols[j] += d.zl[k].abs();
-        }
-        for (k, &j) in bounds.upper.iter().enumerate() {
-            self.ru[k] = rhs.ru[k] - (d.x[j] + d.su[k]);
-            self.cu[k] = (-p.su[k]).mul_add(d.zu[k], (-p.zu[k]).mul_add(d.su[k], rhs.cu[k]));
-            check(
-                self.ru[k],
-                rhs.ru[k],
-                d.x[j].abs() + d.su[k].abs(),
-                bound_norms,
-            );
-            check(
-                self.cu[k],
-                rhs.cu[k],
-                (p.zu[k] * d.su[k]).abs() + (p.su[k] * d.zu[k]).abs(),
-                CoefficientNorms {
-                    sum: p.su[k] + p.zu[k],
-                    max: p.su[k].max(p.zu[k]),
-                },
-            );
-            self.rc[j] += d.zu[k];
-            abs_cols[j] += d.zu[k].abs();
-        }
-        for (j, rc) in self.rc.iter_mut().enumerate() {
-            *rc = reg.primal.mul_add(d.x[j], *rc);
-            let mut norms = col_norms[j];
-            norms.include(reg.primal);
-            norms.sum += 2.0;
-            norms.max = norms.max.max(1.0);
-            check(
-                *rc,
-                rhs.rc[j],
-                abs_cols[j] + (reg.primal * d.x[j]).abs(),
-                norms,
-            );
-        }
-        error.local + error.small
+        let par_w = (threads > 1 && m + f.num_vars() >= 300_000)
+            .then(|| threads.min(rayon::current_num_threads()).max(1));
+        let e_rb = eval_linear_residual::<false>(
+            &mut self.rb,
+            &rhs.rb,
+            &d.y,
+            abs_rows,
+            row_norms,
+            reg.dual,
+            dir_norm,
+            tau,
+            par_w,
+        );
+        let e_lo = eval_bound_residual::<false>(
+            &bounds.lower,
+            &rhs.rl,
+            &rhs.cl,
+            &d.x,
+            &p.sl,
+            &p.zl,
+            &d.sl,
+            &d.zl,
+            &mut self.rl,
+            &mut self.cl,
+            &mut self.rc,
+            abs_cols,
+            dir_norm,
+            tau,
+            par_w,
+        );
+        let e_hi = eval_bound_residual::<true>(
+            &bounds.upper,
+            &rhs.ru,
+            &rhs.cu,
+            &d.x,
+            &p.su,
+            &p.zu,
+            &d.su,
+            &d.zu,
+            &mut self.ru,
+            &mut self.cu,
+            &mut self.rc,
+            abs_cols,
+            dir_norm,
+            tau,
+            par_w,
+        );
+        let e_rc = eval_linear_residual::<true>(
+            &mut self.rc,
+            &rhs.rc,
+            &d.x,
+            abs_cols,
+            col_norms,
+            reg.primal,
+            dir_norm,
+            tau,
+            par_w,
+        );
+        let err = e_rb.merge(e_lo).merge(e_hi).merge(e_rc);
+        err.local + err.small
     }
 }
 
@@ -816,14 +996,37 @@ impl Refinement {
         d: &mut Interior,
         kkt: &mut dyn NewtonSystem,
         ctl: &Control<'_>,
+        ref_tol: f64,
+        inaccurate_tol: f64,
     ) -> Result<Duration, KktError> {
-        let NewtonEquations {
-            bounds, p, options, ..
-        } = equations;
+        self.direction_with_steps(
+            equations,
+            rhs,
+            d,
+            kkt,
+            ctl,
+            equations.options.max_refinement_steps,
+            ref_tol,
+            inaccurate_tol,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn direction_with_steps(
+        &mut self,
+        equations: &NewtonEquations<'_>,
+        rhs: &NewtonRhs,
+        d: &mut Interior,
+        kkt: &mut dyn NewtonSystem,
+        ctl: &Control<'_>,
+        max_steps: usize,
+        ref_tol: f64,
+        inaccurate_tol: f64,
+    ) -> Result<Duration, KktError> {
+        let NewtonEquations { bounds, p, .. } = equations;
         let elapsed = rhs.solve(bounds, p, &mut self.rx, d, kkt, ctl)?;
-        let mut previous = f64::INFINITY;
-        let mut best_omega = f64::INFINITY;
-        for pass in 0..=options.max_refinement_steps {
+        let (mut previous, mut best_omega) = (f64::INFINITY, f64::INFINITY);
+        for pass in 0..=max_steps {
             if ctl.is_stopped() {
                 return Err(KktError::Interrupted);
             }
@@ -836,6 +1039,9 @@ impl Refinement {
                 &mut self.rx,
                 &self.row_norms,
                 &self.col_norms,
+                self.csr.as_ref(),
+                &mut self.par_rb,
+                &mut self.par_ar,
                 ctl.threads,
             );
             if pass == 0 && !omega.is_finite() {
@@ -848,25 +1054,18 @@ impl Refinement {
             if pass > 0 {
                 std::mem::swap(d, &mut self.candidate);
             }
-            if omega <= options.refinement_tol || pass == options.max_refinement_steps {
+            if omega <= ref_tol || pass == max_steps {
                 break;
             }
             previous = omega;
             self.defect
                 .solve(bounds, p, &mut self.rx, &mut self.candidate, kkt, ctl)?;
-            let c = &mut self.candidate;
-            add(&mut c.x, &d.x, 1.0);
-            add(&mut c.y, &d.y, 1.0);
-            add(&mut c.sl, &d.sl, 1.0);
-            add(&mut c.su, &d.su, 1.0);
-            add(&mut c.zl, &d.zl, 1.0);
-            add(&mut c.zu, &d.zu, 1.0);
+            add_interior(&mut self.candidate, d, 1.0, 1.0);
         }
         // Trigger barrier regularization retry when 6-block backward error
-        // remains > 1e-8 after outer refinement: accepts accurate 1e-10..1e-9
-        // directions (s250r10, triptim1) while still regularizing ill-conditioned
-        // steps (bohle, ns1760995) and keeping strict 1e-12 refinement target.
-        if options.max_refinement_steps > 0 && best_omega > 1e-8 {
+        // remains > inaccurate_tol after outer refinement (1e-8 for crossover,
+        // scaled up to 1e-6 for pure-interior fast profiles).
+        if max_steps > 0 && best_omega > inaccurate_tol {
             return Err(KktError::InaccurateSolve {
                 residual: best_omega,
             });
@@ -875,8 +1074,8 @@ impl Refinement {
     }
 }
 
-// Keep the paired variable of the first bound hit so damping can depend on
-// the complementarity left at that bound after the opposite step.
+/// Keep the paired variable of the first bound hit so damping can depend on
+/// the complementarity left at that bound after the opposite step.
 #[derive(Clone, Copy)]
 struct Blocker {
     alpha: f64,
@@ -955,6 +1154,15 @@ fn add(a: &mut [f64], b: &[f64], weight: f64) {
     }
 }
 
+fn add_interior(dst: &mut Interior, src: &Interior, wp: f64, wd: f64) {
+    add(&mut dst.x, &src.x, wp);
+    add(&mut dst.sl, &src.sl, wp);
+    add(&mut dst.su, &src.su, wp);
+    add(&mut dst.y, &src.y, wd);
+    add(&mut dst.zl, &src.zl, wd);
+    add(&mut dst.zu, &src.zu, wd);
+}
+
 fn centrality_rhs(
     s: &[f64],
     z: &[f64],
@@ -980,9 +1188,9 @@ fn centrality_rhs(
     }
 }
 
-// Use elapsed backend times since NewtonSystem exposes neither factor flops
-// nor sparse operation counts. The measured ratio already includes the
-// difference in factor/solve throughput estimated by HiPO's BLAS coefficient.
+/// Use elapsed backend times since NewtonSystem exposes neither factor flops
+/// nor sparse operation counts. The measured ratio already includes the
+/// difference in factor/solve throughput estimated by HiPO's BLAS coefficient.
 fn corrector_budget(factor: Duration, solve: Duration, refinements: usize, limit: usize) -> usize {
     if limit == 0 {
         return 0;
@@ -991,10 +1199,10 @@ fn corrector_budget(factor: Duration, solve: Duration, refinements: usize, limit
         return 1;
     }
     let ratio = factor.as_secs_f64() / solve.as_secs_f64();
-    let budget = (ratio / (1.0 + refinements as f64 / 2.0) - 1.0).floor();
-    (budget as usize).clamp(1, limit)
+    ((ratio / (1.0 + refinements as f64 / 2.0) - 1.0).floor() as usize).clamp(1, limit)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn correctors(
     equations: &NewtonEquations<'_>,
     refinement: &mut Refinement,
@@ -1003,6 +1211,8 @@ fn correctors(
     rhs: &mut NewtonRhs,
     target: f64,
     budget: usize,
+    ref_tol: f64,
+    inaccurate_tol: f64,
     kkt: &mut dyn NewtonSystem,
     ctl: &Control<'_>,
 ) -> Result<(), KktError> {
@@ -1019,11 +1229,22 @@ fn correctors(
         let target = target.max(0.1 * trial_mu(p, d, ap, ad));
         // Probe a quarter step beyond the current blocker. Only a measured
         // improvement in the feasible boundary can accept this correction.
-        let tp = (ap + 0.25).min(1.0);
-        let td = (ad + 0.25).min(1.0);
+        let (tp, td) = ((ap + 0.25).min(1.0), (ad + 0.25).min(1.0));
         centrality_rhs(&p.sl, &p.zl, &d.sl, &d.zl, tp, td, target, &mut rhs.cl);
         centrality_rhs(&p.su, &p.zu, &d.su, &d.zu, tp, td, target, &mut rhs.cu);
-        match refinement.direction(equations, rhs, correction, kkt, ctl) {
+        // Optional Gondzio centrality correctors are line-searched; accept pass-0
+        // whenever backward error <= corr_tol and cap rescue refinement to 1 pass.
+        let corr_steps = equations.options.max_refinement_steps.min(1);
+        match refinement.direction_with_steps(
+            equations,
+            rhs,
+            correction,
+            kkt,
+            ctl,
+            corr_steps,
+            ref_tol.max(1e-9),
+            inaccurate_tol,
+        ) {
             // This solve is optional. The accepted predictor-corrector direction
             // still uses the current factors and satisfies the linear equations.
             Err(KktError::InaccurateSolve { .. }) => break,
@@ -1031,39 +1252,30 @@ fn correctors(
                 result?;
             }
         }
-        // Select primal and dual weights independently; neither component may
-        // shorten its existing step. No numeric refactorization occurs here.
-        let mut wp = 0.0;
-        let mut wd = 0.0;
-        let mut best_ap = ap;
-        let mut best_ad = ad;
-        for weight in [1.0, 0.75, 0.5, 0.25, ap * ad] {
-            let combined_boundary = |v: &[f64], dv: &[f64], dc: &[f64]| {
-                v.iter()
-                    .zip(dv)
-                    .zip(dc)
-                    .fold(1.0_f64, |alpha, ((v, dv), dc)| {
-                        let step = dv + weight * dc;
-                        if -alpha * step > *v { -v / step } else { alpha }
-                    })
-            };
-            let cp = combined_boundary(&p.sl, &d.sl, &correction.sl).min(combined_boundary(
-                &p.su,
-                &d.su,
-                &correction.su,
-            ));
-            let cd = combined_boundary(&p.zl, &d.zl, &correction.zl).min(combined_boundary(
-                &p.zu,
-                &d.zu,
-                &correction.zu,
-            ));
-            if cp > best_ap && cp >= 1.01 * ap {
-                best_ap = cp;
-                wp = weight;
+        // Evaluate all 5 candidate weights in a single fused scan over each vector.
+        let weights = [1.0, 0.75, 0.5, 0.25, ap * ad];
+        let (mut cp_all, mut cd_all) = ([1.0_f64; 5], [1.0_f64; 5]);
+        let fused_scan = |v: &[f64], dv: &[f64], dc: &[f64], alphas: &mut [f64; 5]| {
+            for ((&v, &dv), &dc) in v.iter().zip(dv).zip(dc) {
+                for idx in 0..5 {
+                    let step = weights[idx].mul_add(dc, dv);
+                    if -alphas[idx] * step > v {
+                        alphas[idx] = -v / step;
+                    }
+                }
             }
-            if cd > best_ad && cd >= 1.01 * ad {
-                best_ad = cd;
-                wd = weight;
+        };
+        fused_scan(&p.sl, &d.sl, &correction.sl, &mut cp_all);
+        fused_scan(&p.su, &d.su, &correction.su, &mut cp_all);
+        fused_scan(&p.zl, &d.zl, &correction.zl, &mut cd_all);
+        fused_scan(&p.zu, &d.zu, &correction.zu, &mut cd_all);
+        let (mut wp, mut wd, mut best_ap, mut best_ad) = (0.0, 0.0, ap, ad);
+        for (idx, &w) in weights.iter().enumerate() {
+            if cp_all[idx] > best_ap && cp_all[idx] >= 1.01 * ap {
+                (best_ap, wp) = (cp_all[idx], w);
+            }
+            if cd_all[idx] > best_ad && cd_all[idx] >= 1.01 * ad {
+                (best_ad, wd) = (cd_all[idx], w);
             }
             if best_ap == 1.0 && best_ad == 1.0 {
                 break;
@@ -1072,14 +1284,8 @@ fn correctors(
         if wp == 0.0 && wd == 0.0 {
             break;
         }
-        add(&mut d.x, &correction.x, wp);
-        add(&mut d.sl, &correction.sl, wp);
-        add(&mut d.su, &correction.su, wp);
-        add(&mut d.y, &correction.y, wd);
-        add(&mut d.zl, &correction.zl, wd);
-        add(&mut d.zu, &correction.zu, wd);
-        ap = best_ap;
-        ad = best_ad;
+        add_interior(d, correction, wp, wd);
+        (ap, ad) = (best_ap, best_ad);
     }
     Ok(())
 }
@@ -1093,8 +1299,7 @@ fn update(p: &mut Interior, d: &Interior, trial: &mut Interior) -> bool {
     } else {
         0.0
     };
-    let mut ap = bp.damped(bd.alpha, target);
-    let mut ad = bd.damped(bp.alpha, target);
+    let (mut ap, mut ad) = (bp.damped(bd.alpha, target), bd.damped(bp.alpha, target));
     let stage = |out: &mut [f64], v: &[f64], d: &[f64], alpha: f64, strict: bool| {
         out.iter_mut().zip(v).zip(d).all(|((out, v), d)| {
             *out = alpha.mul_add(*d, *v);
@@ -1102,32 +1307,43 @@ fn update(p: &mut Interior, d: &Interior, trial: &mut Interior) -> bool {
         })
     };
     for _ in 0..32 {
-        let primal_ok = stage(&mut trial.x, &p.x, &d.x, ap, false)
+        let p_ok = stage(&mut trial.x, &p.x, &d.x, ap, false)
             && stage(&mut trial.sl, &p.sl, &d.sl, ap, true)
             && stage(&mut trial.su, &p.su, &d.su, ap, true);
-        let dual_ok = stage(&mut trial.y, &p.y, &d.y, ad, false)
+        let d_ok = stage(&mut trial.y, &p.y, &d.y, ad, false)
             && stage(&mut trial.zl, &p.zl, &d.zl, ad, true)
             && stage(&mut trial.zu, &p.zu, &d.zu, ad, true);
-        if primal_ok && dual_ok && ap > 0.0 && ad > 0.0 {
+        if p_ok && d_ok && ap > 0.0 && ad > 0.0 {
             std::mem::swap(p, trial);
             return true;
         }
-        if !primal_ok {
+        if !p_ok {
             ap *= 0.5;
         }
-        if !dual_ok {
+        if !d_ok {
             ad *= 0.5;
         }
     }
     false
 }
 
-// Certificate checks borrow the spare direction's x/y buffers. Absolute
-// product scales are needed only after the objective or Farkas margin passes.
+/// Certificate checks borrow the spare direction's x/y buffers. Absolute
+/// product scales are needed only after the objective or Farkas margin passes.
 struct CertificateWork<'a> {
     x: &'a mut [f64],
     y: &'a mut [f64],
     scales: &'a mut [f64],
+}
+
+fn normalize_vec(candidate: &[f64], out: &mut [f64]) -> bool {
+    let scale = norm(candidate);
+    if !scale.is_finite() || scale == 0.0 {
+        return false;
+    }
+    for (o, &v) in out.iter_mut().zip(candidate) {
+        *o = v / scale;
+    }
+    true
 }
 
 /// Validate a Farkas multiplier in the supplied (unregularized) LP. Choosing
@@ -1140,36 +1356,30 @@ fn primal_certificate(
     work: &mut CertificateWork<'_>,
     threads: usize,
 ) -> bool {
-    let scale = norm(candidate);
-    if !scale.is_finite() || scale == 0.0 {
+    if !normalize_vec(candidate, work.y) {
         return false;
     }
-    let y = &mut *work.y;
-    for (out, v) in y.iter_mut().zip(candidate) {
-        *out = v / scale;
-    }
-    let stationarity = &mut *work.x;
-    transpose_par(f, y, stationarity, threads);
+    let (y, st) = (&*work.y, &mut *work.x);
+    transpose_par(f, y, st, threads);
     let mut margin = dot(f.b, y);
-    let mut magnitude: f64 = f.b.iter().zip(y.iter()).map(|(b, y)| (b * y).abs()).sum();
-    for &j in &bounds.lower {
-        let z = (-stationarity[j]).max(0.0);
-        margin += f.lower[j] * z;
-        magnitude += (f.lower[j] * z).abs();
-        stationarity[j] += z;
+    let mut mag: f64 = f.b.iter().zip(y).map(|(b, y)| (b * y).abs()).sum();
+    for (sign, idx, bnd) in [
+        (1.0_f64, &bounds.lower, f.lower),
+        (-1.0_f64, &bounds.upper, f.upper),
+    ] {
+        for &j in idx {
+            let z = (-sign * st[j]).max(0.0);
+            margin += sign * bnd[j] * z;
+            mag += (bnd[j] * z).abs();
+            st[j] += sign * z;
+        }
     }
-    for &j in &bounds.upper {
-        let z = stationarity[j].max(0.0);
-        margin -= f.upper[j] * z;
-        magnitude += (f.upper[j] * z).abs();
-        stationarity[j] -= z;
-    }
-    if !margin.is_finite() || !magnitude.is_finite() || margin <= tol * (1.0 + magnitude) {
+    if !margin.is_finite() || !mag.is_finite() || margin <= tol * (1.0 + mag) {
         return false;
     }
-    let scales = &mut work.scales[..stationarity.len()];
+    let scales = &mut work.scales[..st.len()];
     column_product_scales(f, y, scales);
-    componentwise_zero(stationarity, scales, tol)
+    componentwise_zero(st, scales, tol)
 }
 
 fn primal_feasible(f: Form<'_>, bounds: &Bounds, x: &[f64], rb: &[f64], tol: f64) -> bool {
@@ -1186,8 +1396,8 @@ fn primal_feasible(f: Form<'_>, bounds: &Bounds, x: &[f64], rb: &[f64], tol: f64
             .all(|&j| x[j] <= f.upper[j] + tol * (1.0 + f.upper[j].abs()))
 }
 
-// Count accepted steps within a 1% band, starting only once all three
-// residuals and the mean complementarity are small enough for crossover.
+/// Count accepted steps within a 1% band, starting only once all three
+/// residuals and the mean complementarity are small enough for crossover.
 #[derive(Default)]
 struct CrossoverWindow {
     anchor: Option<f64>,
@@ -1202,18 +1412,13 @@ impl CrossoverWindow {
             || r.dual > crossover_tolerance(opts.tol.dual_tol)
             || r.gap > crossover_tolerance(opts.tol.gap_tol)
         {
-            self.anchor = None;
-            self.steps = 0;
+            (self.anchor, self.steps) = (None, 0);
             return false;
         }
-        if self
-            .anchor
-            .is_some_and(|anchor| (score - anchor).abs() <= 0.01 * anchor)
-        {
+        if self.anchor.is_some_and(|a| (score - a).abs() <= 0.01 * a) {
             self.steps += 1;
         } else {
-            self.anchor = Some(score);
-            self.steps = 0;
+            (self.anchor, self.steps) = (Some(score), 0);
         }
         self.steps >= 3
     }
@@ -1223,8 +1428,8 @@ fn crossover_tolerance(tol: f64) -> f64 {
     (10.0 * tol).min(1e-6)
 }
 
-// Check the estimated primal and dual infeasibility after dropping to
-// complementarity. Many small bound changes can accumulate in one row.
+/// Check the estimated primal and dual infeasibility after dropping to
+/// complementarity. Many small bound changes can accumulate in one row.
 fn ready_after_dropping(
     f: Form<'_>,
     bounds: &Bounds,
@@ -1247,8 +1452,7 @@ fn ready_after_dropping(
         } else {
             f.upper[j]
         };
-        let distance = (p.x[j] - bound).abs();
-        if bound.is_finite() && distance <= reduced.abs() {
+        if bound.is_finite() && (p.x[j] - bound).abs() <= reduced.abs() {
             *value = bound;
         } else if reduced.abs() <= dual_limit {
             *value = p.x[j];
@@ -1257,8 +1461,8 @@ fn ready_after_dropping(
         }
     }
     multiply_par(f, dropped, &mut trial.y, threads);
-    for (activity, b) in trial.y.iter_mut().zip(f.b) {
-        *activity -= b;
+    for (act, b) in trial.y.iter_mut().zip(f.b) {
+        *act -= b;
     }
     primal_feasible(f, bounds, dropped, &trial.y, primal_tol)
 }
@@ -1271,14 +1475,10 @@ fn dual_certificate(
     work: &mut CertificateWork<'_>,
     threads: usize,
 ) -> bool {
-    let scale = norm(candidate);
-    if !scale.is_finite() || scale == 0.0 {
+    if !normalize_vec(candidate, work.x) {
         return false;
     }
     let ray = &mut *work.x;
-    for (out, v) in ray.iter_mut().zip(candidate) {
-        *out = v / scale;
-    }
     // Project out forbidden signs before checking E*d = 0. In particular a
     // boxed variable has exactly zero recession direction, however small its
     // computed direction was compared with an unbounded variable.
@@ -1315,12 +1515,12 @@ struct StepWork {
 }
 
 impl StepWork {
-    fn new(f: Form<'_>, bounds: &Bounds, p: &Interior) -> Self {
+    fn new(f: Form<'_>, bounds: &Bounds, p: &Interior, threads: usize) -> Self {
         Self {
             d: p.clone(),
             trial: p.clone(),
             rhs: NewtonRhs::new(f, bounds),
-            refinement: Refinement::new(f, bounds, p),
+            refinement: Refinement::new(f, bounds, p, threads),
             scales: vec![0.0; f.num_rows().max(f.num_vars())],
         }
     }
@@ -1333,7 +1533,9 @@ impl StepWork {
         }
     }
 
-    // Return true if the affine direction is a verified recession ray.
+    /// Compute the Mehrotra predictor-corrector step with optional Gondzio correctors.
+    /// Returns `Ok(true)` if the affine direction is a verified recession ray.
+    #[allow(clippy::too_many_arguments)]
     fn compute(
         &mut self,
         equations: &NewtonEquations<'_>,
@@ -1341,6 +1543,8 @@ impl StepWork {
         factor_time: Duration,
         feasible: bool,
         cert_tol: f64,
+        ref_tol: f64,
+        inaccurate_tol: f64,
         stalled_steps: usize,
         max_correctors: usize,
         kkt: &mut dyn NewtonSystem,
@@ -1363,13 +1567,13 @@ impl StepWork {
         rhs.set_linear(r);
         let recenter = stalled_steps == RECENTER_AFTER;
         let center = if recenter { 0.5 * r.mu } else { 0.0 };
-        for (i, v) in rhs.cl.iter_mut().enumerate() {
-            *v = center - p.sl[i] * p.zl[i];
+        for (out, s, z) in [(&mut rhs.cl, &p.sl, &p.zl), (&mut rhs.cu, &p.su, &p.zu)] {
+            for (i, v) in out.iter_mut().enumerate() {
+                *v = center - s[i] * z[i];
+            }
         }
-        for (i, v) in rhs.cu.iter_mut().enumerate() {
-            *v = center - p.su[i] * p.zu[i];
-        }
-        let affine_time = refinement.direction(equations, rhs, d, kkt, ctl)?;
+        let affine_time =
+            refinement.direction(equations, rhs, d, kkt, ctl, ref_tol, inaccurate_tol)?;
         if feasible
             && dual_certificate(
                 f,
@@ -1399,17 +1603,17 @@ impl StepWork {
             0.0
         };
         let target = sigma * r.mu;
-        for (i, v) in rhs.cl.iter_mut().enumerate() {
-            *v += target - d.sl[i] * d.zl[i];
-        }
-        for (i, v) in rhs.cu.iter_mut().enumerate() {
-            *v += target - d.su[i] * d.zu[i];
+        for (out, ds, dz) in [(&mut rhs.cl, &d.sl, &d.zl), (&mut rhs.cu, &d.su, &d.zu)] {
+            for (i, v) in out.iter_mut().enumerate() {
+                *v += target - ds[i] * dz[i];
+            }
         }
         // Keep the affine predictor in the spare direction. On a stall, the
         // quadratic correction can shorten both steps without reducing mu.
         // In that case take the undominated predictor into the MCC search.
         std::mem::swap(d, trial);
-        let corrector_time = refinement.direction(equations, rhs, d, kkt, ctl)?;
+        let corrector_time =
+            refinement.direction(equations, rhs, d, kkt, ctl, ref_tol, inaccurate_tol)?;
         if stalled_steps >= 2 {
             let (cp, cd) = blockers(p, d);
             if bp.alpha >= cp.alpha
@@ -1432,7 +1636,17 @@ impl StepWork {
         }
         if budget > 0 {
             correctors(
-                equations, refinement, d, trial, rhs, target, budget, kkt, ctl,
+                equations,
+                refinement,
+                d,
+                trial,
+                rhs,
+                target,
+                budget,
+                ref_tol,
+                inaccurate_tol,
+                kkt,
+                ctl,
             )?;
         }
         Ok(false)
@@ -1497,40 +1711,65 @@ pub fn run_barrier(
     }
     // The bound-projected seed is also valid if initialization is interrupted.
     let mut best = p.clone();
-    let mut work = StepWork::new(f, &bounds, &p);
-    if let Err(error) = starting_point(f, &bounds, &mut p, &mut work, &mut r.rb, &h, kkt, ctl) {
+    let mut work = StepWork::new(f, &bounds, &p, ctl.threads);
+    let (prof, t_all, t_sp) = (barrier_profile_enabled(), Instant::now(), Instant::now());
+    if let Err(err) = starting_point(f, &bounds, &mut p, &mut work, &mut r.rb, &h, kkt, ctl) {
         return finish(
             f,
             &bounds,
             best,
-            error_status(error, ctl),
+            error_status(err, ctl),
             0,
             &mut r,
             h,
             ctl.threads,
         );
     }
-    let mut best_score = f64::INFINITY;
-    let mut progress_score = f64::INFINITY;
-    let mut last_progress = 0;
+    let dt_start = t_sp.elapsed().as_secs_f64();
+    let (mut dt_eval, mut dt_cert, mut dt_step, mut dt_upd) = (0.0, 0.0, 0.0, 0.0);
+    let (mut best_score, mut progress_score, mut last_progress) = (f64::INFINITY, f64::INFINITY, 0);
     let mut crossover_window = CrossoverWindow::default();
-    let mut previous_reg = Reg {
-        primal: 0.0,
-        dual: 0.0,
-    };
-    let mut initial_mu = 0.0;
-    // The original-unit crossover check has its own tolerance. Require eight
-    // digits for an optimal interior exit and honor tighter requested accuracy.
-    let tol = Tolerances {
-        primal_tol: opts.tol.primal_tol.min(1e-8),
-        dual_tol: opts.tol.dual_tol.min(1e-8),
-        gap_tol: opts.tol.gap_tol.min(1e-8),
+    let (mut previous_reg, mut prev_retried, mut initial_mu) = (
+        Reg {
+            primal: 0.0,
+            dual: 0.0,
+        },
+        false,
+        0.0,
+    );
+    // The original-unit crossover check needs 8 digits; pure interior solves
+    // (`run_crossover == false`) honor the caller's requested tolerances.
+    let tol = if opts.run_crossover {
+        Tolerances {
+            primal_tol: opts.tol.primal_tol.min(1e-8),
+            dual_tol: opts.tol.dual_tol.min(1e-8),
+            gap_tol: opts.tol.gap_tol.min(1e-8),
+        }
+    } else {
+        opts.tol
     };
     let cert_tol = tol.primal_tol.min(tol.dual_tol) * 0.1;
+    let ref_tol = if opts.run_crossover {
+        opts.kkt.refinement_tol
+    } else {
+        let t = opts
+            .tol
+            .primal_tol
+            .min(opts.tol.dual_tol)
+            .min(opts.tol.gap_tol);
+        opts.kkt.refinement_tol.max((t * 1e-4).min(1e-9))
+    };
+    let inaccurate_tol = if opts.run_crossover {
+        1e-8
+    } else {
+        (ref_tol * 100.0).clamp(1e-8, 1e-6)
+    };
     let mut iteration = 0usize;
     let status = loop {
+        let t0 = Instant::now();
         r.evaluate_par(f, &bounds, &p, ctl.threads);
         bounds.diagonal(&p, &mut h);
+        dt_eval += t0.elapsed().as_secs_f64();
         if !r.is_finite() || !finite(&h) {
             break BarrierStatus::NumericalError;
         }
@@ -1546,13 +1785,20 @@ pub fn run_barrier(
             break stop_status(ctl);
         }
         if score < 0.99 * progress_score {
-            progress_score = score;
-            last_progress = iteration;
+            (progress_score, last_progress) = (score, iteration);
         }
         if r.primal <= tol.primal_tol && r.dual <= tol.dual_tol && r.gap <= tol.gap_tol {
             break BarrierStatus::OptimalInterior;
         }
-        if primal_certificate(f, &bounds, &p.y, cert_tol, &mut work.certificates(), ctl.threads) {
+        let t_c = Instant::now();
+        if primal_certificate(
+            f,
+            &bounds,
+            &p.y,
+            cert_tol,
+            &mut work.certificates(),
+            ctl.threads,
+        ) {
             break BarrierStatus::PrimalInfeasible;
         }
         let mut feasible = primal_feasible(f, &bounds, &p.x, &r.rb, opts.tol.primal_tol);
@@ -1568,6 +1814,7 @@ pub fn run_barrier(
         {
             break BarrierStatus::DualInfeasible;
         }
+        dt_cert += t_c.elapsed().as_secs_f64();
         if iteration == opts.max_iter {
             break BarrierStatus::MaxIterations;
         }
@@ -1593,15 +1840,15 @@ pub fn run_barrier(
         }
         // Recenter from the best accepted point once per stagnant spell.
         // Dropping the second-order product avoids repeating the blocked step.
-        let recenter = stalled == RECENTER_AFTER;
-        if recenter {
+        if stalled == RECENTER_AFTER {
             crossover_window = CrossoverWindow::default();
             copy_iterate(&mut p, &best);
             r.evaluate_par(f, &bounds, &p, ctl.threads);
             bounds.diagonal(&p, &mut h);
             feasible = primal_feasible(f, &bounds, &p.x, &r.rb, opts.tol.primal_tol);
         }
-        let mut reg = regularization(&r, initial_mu, previous_reg, &p.y);
+        let mut reg = regularization(&r, initial_mu, previous_reg, prev_retried, &p.y);
+        let t_st = Instant::now();
         let step = solve_regularized(kkt, &h, &mut reg, ctl, |kkt, reg, factor_time| {
             work.compute(
                 &NewtonEquations {
@@ -1615,20 +1862,25 @@ pub fn run_barrier(
                 factor_time,
                 feasible,
                 cert_tol,
+                ref_tol,
+                inaccurate_tol,
                 stalled,
                 opts.max_correctors,
                 kkt,
                 ctl,
             )
         });
+        dt_step += t_st.elapsed().as_secs_f64();
         match step {
-            Ok(true) => break BarrierStatus::DualInfeasible,
-            Ok(false) => previous_reg = reg,
+            Ok((true, _)) => break BarrierStatus::DualInfeasible,
+            Ok((false, attempts)) => (previous_reg, prev_retried) = (reg, attempts > 0),
             Err(e) => break error_status(e, ctl),
         }
+        let t_u = Instant::now();
         if !update(&mut p, &work.d, &mut work.trial) {
             break BarrierStatus::NumericalError;
         }
+        dt_upd += t_u.elapsed().as_secs_f64();
         iteration += 1;
     };
     let accepted = match status {
@@ -1637,19 +1889,43 @@ pub fn run_barrier(
         | BarrierStatus::DualInfeasible => p,
         _ => best,
     };
-    finish(f, &bounds, accepted, status, iteration, &mut r, h, ctl.threads)
+    if prof {
+        eprintln!(
+            "  [BAR prof] it={} tot={:.3}s start={:.3}s eval={:.3}s cert={:.3}s step={:.3}s upd={:.3}s (p={:.1e} d={:.1e} g={:.1e})",
+            iteration,
+            t_all.elapsed().as_secs_f64(),
+            dt_start,
+            dt_eval,
+            dt_cert,
+            dt_step,
+            dt_upd,
+            r.primal,
+            r.dual,
+            r.gap,
+        );
+    }
+    finish(
+        f,
+        &bounds,
+        accepted,
+        status,
+        iteration,
+        &mut r,
+        h,
+        ctl.threads,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zlp_simplex::dual_row::INF;
     use crate::api::{Csc, FactorStats, SolveStats, Tolerances};
     use crate::test_oracle::DenseOracleNewton;
-    use zlp_simplex::mps::LpModel;
-    use zlp_simplex::simplex::{self, DualSimplexOptions, LpStatus};
     use std::sync::atomic::AtomicBool;
     use std::time::Instant;
+    use zlp_simplex::dual_row::INF;
+    use zlp_simplex::mps::LpModel;
+    use zlp_simplex::simplex::{self, DualSimplexOptions, LpStatus};
 
     fn check_certificate(f: Form<'_>, candidate: &[f64], tol: f64, primal: bool) -> bool {
         let bounds = Bounds::new(f);
@@ -1757,6 +2033,8 @@ mod tests {
             }
         }
 
+        /// Eliminate the two bound and two complementarity equations, then recover
+        /// their directions using the same RHS. Time only the backend solve.
         fn solve(&self) -> BarrierExit {
             let f = self.form();
             run_barrier(
@@ -2190,6 +2468,8 @@ mod tests {
             }
             self.inner.refactor(h, reg, ctl)
         }
+        /// Eliminate the two bound and two complementarity equations, then recover
+        /// their directions using the same RHS. Time only the backend solve.
         fn solve(
             &mut self,
             rx: &[f64],
@@ -2530,7 +2810,7 @@ mod tests {
         rhs.cl.copy_from_slice(&cl);
         rhs.cu.copy_from_slice(&cu);
         rhs.set_linear(&r);
-        Refinement::new(f, &bounds, &initial)
+        Refinement::new(f, &bounds, &initial, 1)
             .direction(
                 &NewtonEquations {
                     f,
@@ -2546,6 +2826,8 @@ mod tests {
                 &mut d,
                 &mut kkt,
                 &ctl,
+                KktOptions::default().refinement_tol,
+                1e-8,
             )
             .unwrap();
         let mut edx = vec![0.0; f.num_rows()];
@@ -2606,7 +2888,7 @@ mod tests {
         assert_eq!(d.x, [1.0, -1.0]);
         assert_eq!((d.zl[0], d.zu[0]), (0.0, 0.0));
 
-        Refinement::new(f, &bounds, &p)
+        Refinement::new(f, &bounds, &p, 1)
             .direction(
                 &NewtonEquations {
                     f,
@@ -2619,6 +2901,8 @@ mod tests {
                 &mut d,
                 &mut kkt,
                 &ctl,
+                KktOptions::default().refinement_tol,
+                1e-8,
             )
             .unwrap();
         assert_eq!(kkt.factors, 1);
@@ -2679,19 +2963,21 @@ mod tests {
         let p = result.iterate;
         assert_eq!(p.sl.len(), 2);
         assert_eq!(p.su.len(), 2);
-        assert!(p
-            .sl
-            .iter()
-            .chain(&p.su)
-            .all(|&s| s >= scaled && s.is_finite()));
+        assert!(
+            p.sl.iter()
+                .chain(&p.su)
+                .all(|&s| s >= scaled && s.is_finite())
+        );
         // Boxed initialization clips the wrong-sign reduced cost before the
         // common positivity shifts. The resulting spread is exactly |c_j|.
         assert!((p.zu[0] - p.zl[0] - 8.0).abs() < 1e-12);
         assert!((p.zl[1] - p.zu[1] - 8.0).abs() < 1e-12);
-        assert!(result
-            .barrier_diag
-            .iter()
-            .all(|&h| h > 0.0 && h.is_finite()));
+        assert!(
+            result
+                .barrier_diag
+                .iter()
+                .all(|&h| h > 0.0 && h.is_finite())
+        );
     }
 
     #[test]
@@ -2757,9 +3043,7 @@ mod tests {
         let mut value = Vec::with_capacity(cols * 20);
         start.push(0);
         for j in 0..cols {
-            let mut rlist: Vec<u32> = (0..20)
-                .map(|k| ((j * 13 + k * 17) % m) as u32)
-                .collect();
+            let mut rlist: Vec<u32> = (0..20).map(|k| ((j * 13 + k * 17) % m) as u32).collect();
             rlist.sort_unstable();
             rlist.dedup();
             for (idx, r) in rlist.into_iter().enumerate() {
@@ -2809,7 +3093,10 @@ mod tests {
             transpose_par(f, &y, &mut aty_par, 4);
         });
         for (a, b) in ax_seq.iter().zip(&ax_par) {
-            assert!((a - b).abs() <= 1e-11 * (1.0 + a.abs()), "Ax mismatch: {a} vs {b}");
+            assert!(
+                (a - b).abs() <= 1e-11 * (1.0 + a.abs()),
+                "Ax mismatch: {a} vs {b}"
+            );
         }
         for (a, b) in aty_seq.iter().zip(&aty_par) {
             assert_eq!(a.to_bits(), b.to_bits(), "A^T y not bitwise equal");
@@ -2833,7 +3120,7 @@ mod tests {
             zu: vec![-0.05; bounds.upper.len()],
         };
         let rhs = NewtonRhs::new(f, &bounds);
-        let rf = Refinement::new(f, &bounds, &p);
+        let rf = Refinement::new(f, &bounds, &p, 4);
         let eq = NewtonEquations {
             f,
             bounds: &bounds,
@@ -2847,6 +3134,8 @@ mod tests {
         let mut ac_seq = vec![0.0; n];
         let mut ar_par = vec![0.0; m];
         let mut ac_par = vec![0.0; n];
+        let mut par_rb = Vec::new();
+        let mut par_ar = Vec::new();
         let w_seq = def_seq.residual(
             &eq,
             &d,
@@ -2855,6 +3144,9 @@ mod tests {
             &mut ac_seq,
             &rf.row_norms,
             &rf.col_norms,
+            None,
+            &mut par_rb,
+            &mut par_ar,
             1,
         );
         let w_par = workers.install(|| {
@@ -2866,6 +3158,9 @@ mod tests {
                 &mut ac_par,
                 &rf.row_norms,
                 &rf.col_norms,
+                rf.csr.as_ref(),
+                &mut par_rb,
+                &mut par_ar,
                 4,
             )
         });

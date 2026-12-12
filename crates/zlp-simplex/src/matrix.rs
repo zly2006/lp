@@ -6,30 +6,30 @@ use crate::vector::{SparseVec, TINY};
 pub struct SparseMatrix {
     pub num_row: usize,
     pub num_col: usize,
-    // Column-wise (CSC)
+    /// Column-wise (CSC)
     pub a_start: Vec<usize>,
     pub a_index: Vec<u32>,
     pub a_value: Vec<f64>,
-    // Row-wise (CSR) partitioned so nonbasic columns occupy [ar_start[r] .. ar_start[r] + ar_ncount[r]].
-    // Keep these arrays in sync when moving entries across the partition.
+    /// Row-wise (CSR) partitioned so nonbasic columns occupy [ar_start[r] .. ar_start[r] + ar_ncount[r]].
+    /// Keep these arrays in sync when moving entries across the partition.
     ar_start: Vec<usize>,
     ar_ncount: Vec<usize>,
     /// Stores nonbasic position `0..num_col` for entries in the nonbasic prefix,
     /// and original column id `0..num_col` for basic entries in the suffix.
     ar_index: Vec<u32>,
     ar_value: Vec<f64>,
-    // Exact O(1) bijection between CSC positions `0..nnz` and CSR positions `0..nnz`
-    // so `update_partition` locates each moved entry without linear row scans.
+    /// Exact O(1) bijection between CSC positions `0..nnz` and CSR positions `0..nnz`
+    /// so `update_partition` locates each moved entry without linear row scans.
     csc_to_csr: Vec<u32>,
     csr_to_csc: Vec<u32>,
     pub pivot_row_density_thresh: f64,
-    // One bit per nonbasic slot, cleared during sparse result compaction.
+    /// One bit per nonbasic slot, cleared during sparse result compaction.
     touch_mark: Vec<u64>,
-    // Reusable row cursors for single-pass `rebuild_partition` (zero heap allocs).
+    /// Reusable row cursors for single-pass `rebuild_partition` (zero heap allocs).
     nb_pos: Vec<usize>,
     b_pos: Vec<usize>,
-    // Exact bound for slots in the private CSR. The public num_col can be
-    // changed by a caller and the final word of touch_mark may have padding.
+    /// Exact bound for slots in the private CSR. The public num_col can be
+    /// changed by a caller and the final word of touch_mark may have padding.
     partition_cols: usize,
 }
 
@@ -38,8 +38,8 @@ pub struct SparseMatrix {
 /// encounter-ordered SparseVec instead, to preserve ratio-test tie breaking.
 pub(crate) struct PrimalRow {
     values: Vec<f64>,
-    // One bit per nonbasic slot. Record nonempty words so that a
-    // unit BTRAN on a wide LP never needs to scan or clear the whole vector.
+    /// One bit per nonbasic slot. Record nonempty words so that a
+    /// unit BTRAN on a wide LP never needs to scan or clear the whole vector.
     blocks: Vec<u64>,
     dirty_words: Vec<usize>,
     dense: bool,
@@ -234,42 +234,39 @@ impl SparseMatrix {
         }
     }
 
+    #[inline]
+    fn move_csr_slot(&mut self, p: usize, dst: usize, k: usize, new_idx: u32, new_val: f64) {
+        if p != dst {
+            let dst_csc = self.csr_to_csc[dst] as usize;
+            self.ar_index[p] = self.ar_index[dst];
+            self.ar_value[p] = self.ar_value[dst];
+            self.csr_to_csc[p] = dst_csc as u32;
+            self.csc_to_csr[dst_csc] = p as u32;
+            self.csr_to_csc[dst] = k as u32;
+            self.csc_to_csr[k] = dst as u32;
+        }
+        self.ar_index[dst] = new_idx;
+        self.ar_value[dst] = new_val;
+    }
+
     /// Update CSR nonbasic partition after swapping nonbasic slot `entering_nb_pos`
     /// (currently holding `col_in`) with basic variable `col_out`.
     pub fn update_partition(&mut self, entering_nb_pos: usize, col_in: usize, col_out: usize) {
         assert!(
-            entering_nb_pos < self.partition_cols,
-            "update_partition: entering_nb_pos {} out of bounds (num_col={})",
-            entering_nb_pos,
+            entering_nb_pos < self.partition_cols && self.num_col == self.partition_cols,
+            "update_partition: invalid nonbasic slot {entering_nb_pos} (num_col={})",
             self.num_col
         );
-        assert_eq!(self.num_col, self.partition_cols);
         let entering_nb_u32 = entering_nb_pos as u32;
-
         // 1. Move `col_in` (if structural) from nonbasic prefix to basic suffix.
         if col_in < self.num_col {
-            let col_in_u32 = col_in as u32;
-            let a_s = self.a_start[col_in];
-            let a_e = self.a_start[col_in + 1];
-            for k in a_s..a_e {
+            for k in self.a_start[col_in]..self.a_start[col_in + 1] {
                 let r = self.a_index[k] as usize;
-                let start = self.ar_start[r];
-                let ncnt = self.ar_ncount[r];
+                let (start, ncnt) = (self.ar_start[r], self.ar_ncount[r]);
                 let end = start + ncnt;
                 let p = self.csc_to_csr[k] as usize;
                 if p >= start && p < end && self.ar_index[p] == entering_nb_u32 {
-                    let last = end - 1;
-                    if p != last {
-                        let last_csc = self.csr_to_csc[last] as usize;
-                        self.ar_index[p] = self.ar_index[last];
-                        self.ar_value[p] = self.ar_value[last];
-                        self.csr_to_csc[p] = last_csc as u32;
-                        self.csc_to_csr[last_csc] = p as u32;
-                        self.csr_to_csc[last] = k as u32;
-                        self.csc_to_csr[k] = last as u32;
-                    }
-                    self.ar_index[last] = col_in_u32;
-                    self.ar_value[last] = self.a_value[k];
+                    self.move_csr_slot(p, end - 1, k, col_in as u32, self.a_value[k]);
                     self.ar_ncount[r] = ncnt - 1;
                 }
             }
@@ -277,35 +274,20 @@ impl SparseMatrix {
         // 2. Move `col_out` (if structural) from basic suffix to nonbasic prefix at `entering_nb_pos`.
         if col_out < self.num_col {
             let col_out_u32 = col_out as u32;
-            let a_s = self.a_start[col_out];
-            let a_e = self.a_start[col_out + 1];
-            for k in a_s..a_e {
+            for k in self.a_start[col_out]..self.a_start[col_out + 1] {
                 let r = self.a_index[k] as usize;
-                let start = self.ar_start[r];
-                let ncnt = self.ar_ncount[r];
+                let (start, ncnt) = (self.ar_start[r], self.ar_ncount[r]);
                 let mid = start + ncnt;
-                let row_end = self.ar_start[r + 1];
                 let p = self.csc_to_csr[k] as usize;
-                if p >= mid && p < row_end && self.ar_index[p] == col_out_u32 {
+                if p >= mid && p < self.ar_start[r + 1] && self.ar_index[p] == col_out_u32 {
                     let val = self.ar_value[p];
-                    if p != mid {
-                        let mid_csc = self.csr_to_csc[mid] as usize;
-                        self.ar_index[p] = self.ar_index[mid];
-                        self.ar_value[p] = self.ar_value[mid];
-                        self.csr_to_csc[p] = mid_csc as u32;
-                        self.csc_to_csr[mid_csc] = p as u32;
-                        self.csr_to_csc[mid] = k as u32;
-                        self.csc_to_csr[k] = mid as u32;
-                    }
-                    self.ar_index[mid] = entering_nb_u32;
-                    self.ar_value[mid] = val;
+                    self.move_csr_slot(p, mid, k, entering_nb_u32, val);
                     self.ar_ncount[r] = ncnt + 1;
                 }
             }
         }
     }
 
-    /// Visit structural products in CSR order and the logical entry last.
     #[inline]
     fn scatter_row(&self, r: usize, mult: f64, logical: &[i32], mut add: impl FnMut(usize, f64)) {
         let start = self.ar_start[r];
@@ -321,37 +303,25 @@ impl SparseMatrix {
         }
     }
 
+    #[inline]
+    fn scatter_row_dense(&self, r: usize, mult: f64, logical: &[i32], values: &mut [f64]) {
+        let start = self.ar_start[r];
+        let end = start + self.ar_ncount[r];
+        axpy_u4(
+            &self.ar_index[start..end],
+            &self.ar_value[start..end],
+            mult,
+            values,
+        );
+        if logical[r] >= 0 {
+            values[logical[r] as usize] += mult;
+        }
+    }
+
     fn scatter_dense_input(&self, input: &[f64], logical: &[i32], values: &mut [f64]) {
-        let num_row = self.num_row;
-        let ar_start = &self.ar_start[..num_row];
-        let ar_ncount = &self.ar_ncount[..num_row];
-        let ar_index = &self.ar_index;
-        let ar_value = &self.ar_value;
-        let logical = &logical[..num_row];
-        for (r, &mult) in input[..num_row].iter().enumerate() {
-            if mult == 0.0 {
-                continue;
-            }
-            let start = ar_start[r];
-            let end = start + ar_ncount[r];
-            let (idx_chunks, idx_rem) = ar_index[start..end].as_chunks::<4>();
-            let (val_chunks, val_rem) = ar_value[start..end].as_chunks::<4>();
-            for (ic, vc) in idx_chunks.iter().zip(val_chunks) {
-                let p0 = mult * vc[0];
-                let p1 = mult * vc[1];
-                let p2 = mult * vc[2];
-                let p3 = mult * vc[3];
-                values[ic[0] as usize] += p0;
-                values[ic[1] as usize] += p1;
-                values[ic[2] as usize] += p2;
-                values[ic[3] as usize] += p3;
-            }
-            for (&col, &a) in idx_rem.iter().zip(val_rem) {
-                values[col as usize] += mult * a;
-            }
-            let log_nb = logical[r];
-            if log_nb >= 0 {
-                values[log_nb as usize] += mult;
+        for (r, &mult) in input[..self.num_row].iter().enumerate() {
+            if mult != 0.0 {
+                self.scatter_row_dense(r, mult, logical, values);
             }
         }
     }
@@ -362,42 +332,14 @@ impl SparseMatrix {
         logical: &[i32],
         values: &mut [f64],
     ) {
-        let num_row = self.num_row;
-        let cnt = input.count;
         self.nb_pos.clear();
-        self.nb_pos.extend_from_slice(&input.index[..cnt]);
+        self.nb_pos.extend_from_slice(&input.index[..input.count]);
         self.nb_pos.sort_unstable();
-        let ar_start = &self.ar_start[..num_row];
-        let ar_ncount = &self.ar_ncount[..num_row];
-        let ar_index = &self.ar_index;
-        let ar_value = &self.ar_value;
-        let logical = &logical[..num_row];
-        let inp_arr = &input.array[..num_row];
-        for &r in &self.nb_pos {
-            let mult = inp_arr[r];
-            if mult == 0.0 {
-                continue;
-            }
-            let start = ar_start[r];
-            let end = start + ar_ncount[r];
-            let (idx_chunks, idx_rem) = ar_index[start..end].as_chunks::<4>();
-            let (val_chunks, val_rem) = ar_value[start..end].as_chunks::<4>();
-            for (ic, vc) in idx_chunks.iter().zip(val_chunks) {
-                let p0 = mult * vc[0];
-                let p1 = mult * vc[1];
-                let p2 = mult * vc[2];
-                let p3 = mult * vc[3];
-                values[ic[0] as usize] += p0;
-                values[ic[1] as usize] += p1;
-                values[ic[2] as usize] += p2;
-                values[ic[3] as usize] += p3;
-            }
-            for (&col, &a) in idx_rem.iter().zip(val_rem) {
-                values[col as usize] += mult * a;
-            }
-            let log_nb = logical[r];
-            if log_nb >= 0 {
-                values[log_nb as usize] += mult;
+        for i in 0..self.nb_pos.len() {
+            let r = self.nb_pos[i];
+            let mult = input.array[r];
+            if mult != 0.0 {
+                self.scatter_row_dense(r, mult, logical, values);
             }
         }
     }
@@ -462,8 +404,6 @@ impl SparseMatrix {
     }
 
     /// Compute `result = input^T * A_N` (pivot row for dual simplex).
-    /// Structural columns contribute `A_j`, logical/slack columns `num_col + r` contribute `+e_r`,
-    /// matching ZLP's `A * x_struct + I * x_logical = 0`.
     pub fn collect_nonbasic_row(
         &mut self,
         input: &SparseVec,
@@ -475,22 +415,22 @@ impl SparseMatrix {
         if input.count == 0 {
             return;
         }
-        let num_row = self.num_row;
-        let num_col = self.num_col;
-        assert!(input.array.len() >= num_row);
-        assert!(input.index.len() >= input.count);
-        assert_eq!(num_col, self.partition_cols);
-        assert!(result.array.len() >= num_col);
-        assert!(result.index.len() >= num_col);
-        assert!(inverse_nonbase.len() >= num_col + num_row);
-        assert!(self.ar_start.len() > num_row);
-        assert!(self.ar_ncount.len() >= num_row);
-        assert_eq!(self.ar_index.len(), self.ar_value.len());
-        assert!(self.touch_mark.len() >= num_col.div_ceil(64));
+        let (num_row, num_col) = (self.num_row, self.num_col);
+        assert!(
+            input.array.len() >= num_row
+                && input.index.len() >= input.count
+                && num_col == self.partition_cols
+                && result.array.len() >= num_col
+                && result.index.len() >= num_col
+                && inverse_nonbase.len() >= num_col + num_row
+                && self.ar_start.len() > num_row
+                && self.ar_ncount.len() >= num_row
+                && self.ar_index.len() == self.ar_value.len()
+                && self.touch_mark.len() >= num_col.div_ceil(64)
+        );
 
         let use_dense = force_dense
             || (input.count as f64) >= (input.size as f64) * self.pivot_row_density_thresh;
-
         if use_dense {
             let res_arr = &mut result.array[..num_col];
             let res_idx = &mut result.index[..num_col];
@@ -510,18 +450,16 @@ impl SparseMatrix {
                     continue;
                 }
                 if chunk.iter().fold(true, |all, v| all & (v.abs() > TINY)) {
-                    let indices = &mut res_idx[cnt..cnt + 8];
-                    for (j, slot) in indices.iter_mut().enumerate() {
+                    for (j, slot) in res_idx[cnt..cnt + 8].iter_mut().enumerate() {
                         *slot = first + j;
                     }
                     cnt += 8;
                 } else {
                     for (j, v) in chunk.iter_mut().enumerate() {
-                        let val = *v;
-                        let keep = val.abs() > TINY;
+                        let keep = v.abs() > TINY;
                         res_idx[cnt] = first + j;
                         cnt += usize::from(keep);
-                        if !keep && val != 0.0 {
+                        if !keep && *v != 0.0 {
                             *v = 0.0;
                         }
                     }
@@ -529,269 +467,21 @@ impl SparseMatrix {
             }
             let tail_first = chunks.len() * 8;
             for (j, v) in rem.iter_mut().enumerate() {
-                let val = *v;
-                let keep = val.abs() > TINY;
+                let keep = v.abs() > TINY;
                 res_idx[cnt] = tail_first + j;
                 cnt += usize::from(keep);
-                if !keep && val != 0.0 {
+                if !keep && *v != 0.0 {
                     *v = 0.0;
                 }
             }
             result.count = cnt;
             return;
         }
-
-        let ar_start = &self.ar_start;
-        let ar_ncount = &self.ar_ncount;
-        let ar_index = &self.ar_index;
-        let ar_value = &self.ar_value;
-        let res_arr = &mut result.array[..num_col];
-        let res_idx = &mut result.index[..num_col];
-        let inp_arr = input.array.as_slice();
-        let inp_idx = input.index.as_slice();
-
-        // Hyper-sparse single-row fast path: every column in one CSR row is
-        // unique and `res_arr` is already zero, so skip `touch_mark` and the
-        // second compaction pass entirely.
-        if input.count == 1 {
-            let r = inp_idx[0];
-            let mult = inp_arr[r];
-            let start = ar_start[r];
-            let end = start + ar_ncount[r];
-            let mut cnt = 0usize;
-            for (&col, &a) in ar_index[start..end].iter().zip(&ar_value[start..end]) {
-                let v = mult * a;
-                if v.abs() > TINY {
-                    let nb_col = col as usize;
-                    res_arr[nb_col] = v;
-                    res_idx[cnt] = nb_col;
-                    cnt += 1;
-                }
-            }
-            let log_nb = inverse_nonbase[num_col + r];
-            if log_nb >= 0 && mult.abs() > TINY {
-                let nb_col = log_nb as usize;
-                res_arr[nb_col] = mult;
-                res_idx[cnt] = nb_col;
-                cnt += 1;
-            }
-            result.count = cnt;
-            return;
-        }
-
-        let mark = self.touch_mark.as_mut_slice();
-
-        // First row: every entry is guaranteed unseen and `res_arr[nb_col] == 0.0`.
-        let mut touched = {
-            let r = inp_idx[0];
-            let mult = inp_arr[r];
-            let start = ar_start[r];
-            let row_len = ar_ncount[r];
-            let end = start + row_len;
-            let dst = &mut res_idx[..row_len];
-            for (slot, (&col, &a)) in dst
-                .iter_mut()
-                .zip(ar_index[start..end].iter().zip(&ar_value[start..end]))
-            {
-                let nb_col = col as usize;
-                mark[nb_col >> 6] |= 1u64 << (nb_col & 63);
-                *slot = nb_col;
-                res_arr[nb_col] = mult * a;
-            }
-            let mut t = row_len;
-            let log_nb = inverse_nonbase[num_col + r];
-            if log_nb >= 0 {
-                let nb_col = log_nb as usize;
-                let bit = 1u64 << (nb_col & 63);
-                if mark[nb_col >> 6] & bit == 0 {
-                    mark[nb_col >> 6] |= bit;
-                    res_idx[t] = nb_col;
-                    t += 1;
-                }
-                res_arr[nb_col] += mult;
-            }
-            t
-        };
-
-        // Remaining rows: skip mark/index updates once all nonbasic slots are touched.
-        for &r in &inp_idx[1..input.count] {
-            let mult = inp_arr[r];
-            let start = ar_start[r];
-            let end = start + ar_ncount[r];
-            let columns = &ar_index[start..end];
-            let coefficients = &ar_value[start..end];
-            if touched == num_col {
-                let (idx_chunks, idx_rem) = columns.as_chunks::<4>();
-                let (val_chunks, val_rem) = coefficients.as_chunks::<4>();
-                for (ic, vc) in idx_chunks.iter().zip(val_chunks) {
-                    res_arr[ic[0] as usize] += mult * vc[0];
-                    res_arr[ic[1] as usize] += mult * vc[1];
-                    res_arr[ic[2] as usize] += mult * vc[2];
-                    res_arr[ic[3] as usize] += mult * vc[3];
-                }
-                for (&col, &a) in idx_rem.iter().zip(val_rem) {
-                    res_arr[col as usize] += mult * a;
-                }
-            } else if touched + columns.len() < num_col {
-                // Branchless encounter-order tracking: `touched < num_col` holds
-                // for every element in this row, so `res_idx[touched]` is always
-                // in bounds and overwritten by the next unseen column.
-                let (idx_chunks, idx_rem) = columns.as_chunks::<4>();
-                let (val_chunks, val_rem) = coefficients.as_chunks::<4>();
-                for (ic, vc) in idx_chunks.iter().zip(val_chunks) {
-                    let c0 = ic[0] as usize;
-                    let c1 = ic[1] as usize;
-                    let c2 = ic[2] as usize;
-                    let c3 = ic[3] as usize;
-
-                    let b0 = 1u64 << (c0 & 63);
-                    let w0 = &mut mark[c0 >> 6];
-                    let old0 = *w0;
-                    *w0 = old0 | b0;
-                    res_idx[touched] = c0;
-                    touched += usize::from((old0 & b0) == 0);
-
-                    let b1 = 1u64 << (c1 & 63);
-                    let w1 = &mut mark[c1 >> 6];
-                    let old1 = *w1;
-                    *w1 = old1 | b1;
-                    res_idx[touched] = c1;
-                    touched += usize::from((old1 & b1) == 0);
-
-                    let b2 = 1u64 << (c2 & 63);
-                    let w2 = &mut mark[c2 >> 6];
-                    let old2 = *w2;
-                    *w2 = old2 | b2;
-                    res_idx[touched] = c2;
-                    touched += usize::from((old2 & b2) == 0);
-
-                    let b3 = 1u64 << (c3 & 63);
-                    let w3 = &mut mark[c3 >> 6];
-                    let old3 = *w3;
-                    *w3 = old3 | b3;
-                    res_idx[touched] = c3;
-                    touched += usize::from((old3 & b3) == 0);
-
-                    let p0 = mult * vc[0];
-                    let p1 = mult * vc[1];
-                    let p2 = mult * vc[2];
-                    let p3 = mult * vc[3];
-                    res_arr[c0] += p0;
-                    res_arr[c1] += p1;
-                    res_arr[c2] += p2;
-                    res_arr[c3] += p3;
-                }
-                for (&col, &a) in idx_rem.iter().zip(val_rem) {
-                    let nb_col = col as usize;
-                    let bit = 1u64 << (nb_col & 63);
-                    let w = &mut mark[nb_col >> 6];
-                    let word = *w;
-                    *w = word | bit;
-                    res_idx[touched] = nb_col;
-                    touched += usize::from((word & bit) == 0);
-                    res_arr[nb_col] += mult * a;
-                }
-            } else {
-                let (idx_chunks, idx_rem) = columns.as_chunks::<4>();
-                let (val_chunks, val_rem) = coefficients.as_chunks::<4>();
-                for (ic, vc) in idx_chunks.iter().zip(val_chunks) {
-                    let c0 = ic[0] as usize;
-                    let c1 = ic[1] as usize;
-                    let c2 = ic[2] as usize;
-                    let c3 = ic[3] as usize;
-                    let b0 = 1u64 << (c0 & 63);
-                    let w0 = &mut mark[c0 >> 6];
-                    if *w0 & b0 == 0 {
-                        *w0 |= b0;
-                        res_idx[touched] = c0;
-                        touched += 1;
-                    }
-                    let b1 = 1u64 << (c1 & 63);
-                    let w1 = &mut mark[c1 >> 6];
-                    if *w1 & b1 == 0 {
-                        *w1 |= b1;
-                        res_idx[touched] = c1;
-                        touched += 1;
-                    }
-                    let b2 = 1u64 << (c2 & 63);
-                    let w2 = &mut mark[c2 >> 6];
-                    if *w2 & b2 == 0 {
-                        *w2 |= b2;
-                        res_idx[touched] = c2;
-                        touched += 1;
-                    }
-                    let b3 = 1u64 << (c3 & 63);
-                    let w3 = &mut mark[c3 >> 6];
-                    if *w3 & b3 == 0 {
-                        *w3 |= b3;
-                        res_idx[touched] = c3;
-                        touched += 1;
-                    }
-                    res_arr[c0] += mult * vc[0];
-                    res_arr[c1] += mult * vc[1];
-                    res_arr[c2] += mult * vc[2];
-                    res_arr[c3] += mult * vc[3];
-                }
-                for (&col, &a) in idx_rem.iter().zip(val_rem) {
-                    let nb_col = col as usize;
-                    let bit = 1u64 << (nb_col & 63);
-                    let word = &mut mark[nb_col >> 6];
-                    if *word & bit == 0 {
-                        *word |= bit;
-                        res_idx[touched] = nb_col;
-                        touched += 1;
-                    }
-                    res_arr[nb_col] += mult * a;
-                }
-            }
-            let log_nb = inverse_nonbase[num_col + r];
-            if log_nb >= 0 {
-                let nb_col = log_nb as usize;
-                let bit = 1u64 << (nb_col & 63);
-                let word = &mut mark[nb_col >> 6];
-                if *word & bit == 0 {
-                    *word |= bit;
-                    res_idx[touched] = nb_col;
-                    touched += 1;
-                }
-                res_arr[nb_col] += mult;
-            }
-        }
-
-        let touched_idx = &mut res_idx[..touched];
-        let mut cnt = 0usize;
-        if touched >= mark.len() * 4 {
-            mark.fill(0);
-            for k in 0..touched {
-                let c = touched_idx[k];
-                let v = res_arr[c];
-                if v.abs() > TINY {
-                    touched_idx[cnt] = c;
-                    cnt += 1;
-                } else {
-                    res_arr[c] = 0.0;
-                }
-            }
-        } else {
-            for k in 0..touched {
-                let c = touched_idx[k];
-                mark[c >> 6] = 0;
-                let v = res_arr[c];
-                if v.abs() > TINY {
-                    touched_idx[cnt] = c;
-                    cnt += 1;
-                } else {
-                    res_arr[c] = 0.0;
-                }
-            }
-        }
-        result.count = cnt;
+        self.collect_nonbasic_sparse::<false>(input, inverse_nonbase, result);
     }
 
-    /// Compute exact `result = input^T * A_N` keeping every nonzero (`v != 0.0`,
-    /// without dropping `<= TINY`), using the partitioned CSR when `input` is sparse.
-    /// Returns `true` if computed via CSR into `result`; returns `false` if `input`
-    /// is too dense and the caller should fall back to column dots.
+    /// Compute exact `result = input^T * A_N` keeping every nonzero (`v != 0.0`).
+    /// Returns `false` if `input` is too dense and the caller should fall back to column dots.
     pub fn collect_nonbasic_row_exact(
         &mut self,
         input: &SparseVec,
@@ -802,8 +492,7 @@ impl SparseMatrix {
         if input.count == 0 {
             return true;
         }
-        let num_row = self.num_row;
-        let num_col = self.num_col;
+        let (num_row, num_col) = (self.num_row, self.num_col);
         if input.count * 2 >= num_row {
             return false;
         }
@@ -815,33 +504,46 @@ impl SparseMatrix {
                 return false;
             }
         }
+        assert!(
+            input.array.len() >= num_row
+                && input.index.len() >= input.count
+                && num_col == self.partition_cols
+                && result.array.len() >= num_col
+                && result.index.len() >= num_col
+                && inverse_nonbase.len() >= num_col + num_row
+                && self.touch_mark.len() >= num_col.div_ceil(64)
+        );
+        self.collect_nonbasic_sparse::<true>(input, inverse_nonbase, result);
+        true
+    }
 
-        assert!(input.array.len() >= num_row);
-        assert!(input.index.len() >= input.count);
-        assert_eq!(num_col, self.partition_cols);
-        assert!(result.array.len() >= num_col);
-        assert!(result.index.len() >= num_col);
-        assert!(inverse_nonbase.len() >= num_col + num_row);
-        assert!(self.touch_mark.len() >= num_col.div_ceil(64));
-
-        let ar_start = &self.ar_start;
-        let ar_ncount = &self.ar_ncount;
-        let ar_index = &self.ar_index;
-        let ar_value = &self.ar_value;
+    fn collect_nonbasic_sparse<const EXACT: bool>(
+        &mut self,
+        input: &SparseVec,
+        inverse_nonbase: &[i32],
+        result: &mut SparseVec,
+    ) {
+        let num_col = self.num_col;
         let res_arr = &mut result.array[..num_col];
         let res_idx = &mut result.index[..num_col];
         let inp_arr = input.array.as_slice();
         let inp_idx = &input.index[..input.count];
+        let keep_val = |v: f64| if EXACT { v != 0.0 } else { v.abs() > TINY };
 
+        // Hyper-sparse single-row fast path: every column in one CSR row is
+        // unique and `res_arr` is already zero, so skip `touch_mark` and compaction.
         if input.count == 1 {
             let r = inp_idx[0];
             let mult = inp_arr[r];
-            let start = ar_start[r];
-            let end = start + ar_ncount[r];
+            let start = self.ar_start[r];
+            let end = start + self.ar_ncount[r];
             let mut cnt = 0usize;
-            for (&col, &a) in ar_index[start..end].iter().zip(&ar_value[start..end]) {
+            for (&col, &a) in self.ar_index[start..end]
+                .iter()
+                .zip(&self.ar_value[start..end])
+            {
                 let v = mult * a;
-                if v != 0.0 {
+                if keep_val(v) {
                     let nb_col = col as usize;
                     res_arr[nb_col] = v;
                     res_idx[cnt] = nb_col;
@@ -849,83 +551,104 @@ impl SparseMatrix {
                 }
             }
             let log_nb = inverse_nonbase[num_col + r];
-            if log_nb >= 0 && mult != 0.0 {
+            if log_nb >= 0 && keep_val(mult) {
                 let nb_col = log_nb as usize;
                 res_arr[nb_col] = mult;
                 res_idx[cnt] = nb_col;
                 cnt += 1;
             }
             result.count = cnt;
-            return true;
+            return;
         }
 
         let mark = self.touch_mark.as_mut_slice();
         let mut touched = 0usize;
-        for &r in inp_idx {
+        for (idx_pos, &r) in inp_idx.iter().enumerate() {
             let mult = inp_arr[r];
-            if mult == 0.0 {
+            if EXACT && mult == 0.0 {
                 continue;
             }
-            let start = ar_start[r];
-            let end = start + ar_ncount[r];
-            for (&col, &a) in ar_index[start..end].iter().zip(&ar_value[start..end]) {
-                let nb_col = col as usize;
-                let bit = 1u64 << (nb_col & 63);
-                let w = &mut mark[nb_col >> 6];
-                if *w & bit == 0 {
-                    *w |= bit;
-                    res_idx[touched] = nb_col;
-                    touched += 1;
+            let start = self.ar_start[r];
+            let row_len = self.ar_ncount[r];
+            let columns = &self.ar_index[start..start + row_len];
+            let coeffs = &self.ar_value[start..start + row_len];
+            // First row in non-exact mode: every entry is unseen and `res_arr[nb_col] == 0.0`.
+            if idx_pos == 0 && !EXACT {
+                for (slot, (&col, &a)) in res_idx[..row_len]
+                    .iter_mut()
+                    .zip(columns.iter().zip(coeffs))
+                {
+                    let nb_col = col as usize;
+                    mark[nb_col >> 6] |= 1u64 << (nb_col & 63);
+                    *slot = nb_col;
+                    res_arr[nb_col] = mult * a;
                 }
-                res_arr[nb_col] += mult * a;
+                touched = row_len;
+            } else if touched == num_col {
+                axpy_u4(columns, coeffs, mult, res_arr);
+            } else if touched + columns.len() < num_col {
+                // Branchless encounter-order tracking: `touched < num_col` holds
+                // for every element in this row, so `res_idx[touched]` stays in bounds.
+                for (&col, &a) in columns.iter().zip(coeffs) {
+                    let nb = col as usize;
+                    let bit = 1u64 << (nb & 63);
+                    let w = &mut mark[nb >> 6];
+                    let old = *w;
+                    *w = old | bit;
+                    res_idx[touched] = nb;
+                    touched += usize::from((old & bit) == 0);
+                    res_arr[nb] += mult * a;
+                }
+            } else {
+                for (&col, &a) in columns.iter().zip(coeffs) {
+                    let nb = col as usize;
+                    touch_mark_checked(mark, res_idx, &mut touched, nb);
+                    res_arr[nb] += mult * a;
+                }
             }
             let log_nb = inverse_nonbase[num_col + r];
             if log_nb >= 0 {
-                let nb_col = log_nb as usize;
-                let bit = 1u64 << (nb_col & 63);
-                let w = &mut mark[nb_col >> 6];
-                if *w & bit == 0 {
-                    *w |= bit;
-                    res_idx[touched] = nb_col;
-                    touched += 1;
-                }
-                res_arr[nb_col] += mult;
+                let nb = log_nb as usize;
+                touch_mark_checked(mark, res_idx, &mut touched, nb);
+                res_arr[nb] += mult;
             }
         }
 
-        let touched_idx = &mut res_idx[..touched];
+        let clear_all = !EXACT && touched >= mark.len() * 4;
+        if clear_all {
+            mark.fill(0);
+        }
         let mut cnt = 0usize;
         for k in 0..touched {
-            let c = touched_idx[k];
-            mark[c >> 6] = 0;
-            let v = res_arr[c];
-            if v != 0.0 {
-                touched_idx[cnt] = c;
+            let c = res_idx[k];
+            if !clear_all {
+                mark[c >> 6] = 0;
+            }
+            if keep_val(res_arr[c]) {
+                res_idx[cnt] = c;
                 cnt += 1;
             } else {
                 res_arr[c] = 0.0;
             }
         }
         result.count = cnt;
-        true
     }
 
-    /// Collect a single column `col` (either structural `0..num_col` or logical `num_col..num_col+num_row`) into `out`.
+    /// Collect a single column `col` (structural or logical) into `out`.
     #[inline]
     pub fn collect_col(&self, col: usize, out: &mut SparseVec) {
         out.clear();
         if col < self.num_col {
-            let start = self.a_start[col];
-            let end = self.a_start[col + 1];
-            let mut cnt = 0usize;
-            for k in start..end {
-                let r = self.a_index[k] as usize;
-                let v = self.a_value[k];
-                out.array[r] = v;
-                out.index[cnt] = r;
-                cnt += 1;
+            let (s, e) = (self.a_start[col], self.a_start[col + 1]);
+            for (cnt, (&r, &v)) in self.a_index[s..e]
+                .iter()
+                .zip(&self.a_value[s..e])
+                .enumerate()
+            {
+                out.array[r as usize] = v;
+                out.index[cnt] = r as usize;
             }
-            out.count = cnt;
+            out.count = e - s;
         } else {
             let r = col - self.num_col;
             out.array[r] = 1.0;
@@ -938,22 +661,38 @@ impl SparseMatrix {
     #[inline]
     pub fn axpy_col(&self, col: usize, scale: f64, acc: &mut [f64]) {
         if col < self.num_col {
-            let s = self.a_start[col];
-            let e = self.a_start[col + 1];
-            let (idx_chunks, idx_rem) = self.a_index[s..e].as_chunks::<4>();
-            let (val_chunks, val_rem) = self.a_value[s..e].as_chunks::<4>();
-            for (ic, vc) in idx_chunks.iter().zip(val_chunks) {
-                acc[ic[0] as usize] += scale * vc[0];
-                acc[ic[1] as usize] += scale * vc[1];
-                acc[ic[2] as usize] += scale * vc[2];
-                acc[ic[3] as usize] += scale * vc[3];
-            }
-            for (&r, &v) in idx_rem.iter().zip(val_rem) {
-                acc[r as usize] += scale * v;
-            }
+            let (s, e) = (self.a_start[col], self.a_start[col + 1]);
+            axpy_u4(&self.a_index[s..e], &self.a_value[s..e], scale, acc);
         } else {
             acc[col - self.num_col] += scale;
         }
+    }
+}
+
+#[inline(always)]
+fn axpy_u4(indices: &[u32], values: &[f64], mult: f64, acc: &mut [f64]) {
+    let (idx_chunks, idx_rem) = indices.as_chunks::<4>();
+    let (val_chunks, val_rem) = values.as_chunks::<4>();
+    for (ic, vc) in idx_chunks.iter().zip(val_chunks) {
+        let (p0, p1, p2, p3) = (mult * vc[0], mult * vc[1], mult * vc[2], mult * vc[3]);
+        acc[ic[0] as usize] += p0;
+        acc[ic[1] as usize] += p1;
+        acc[ic[2] as usize] += p2;
+        acc[ic[3] as usize] += p3;
+    }
+    for (&col, &a) in idx_rem.iter().zip(val_rem) {
+        acc[col as usize] += mult * a;
+    }
+}
+
+#[inline(always)]
+fn touch_mark_checked(mark: &mut [u64], res_idx: &mut [usize], touched: &mut usize, nb: usize) {
+    let bit = 1u64 << (nb & 63);
+    let w = &mut mark[nb >> 6];
+    if *w & bit == 0 {
+        *w |= bit;
+        res_idx[*touched] = nb;
+        *touched += 1;
     }
 }
 

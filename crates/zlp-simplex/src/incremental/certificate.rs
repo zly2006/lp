@@ -65,7 +65,7 @@ struct Activity {
 }
 
 impl Activity {
-    // Accumulate lower endpoints. The negated row gives the upper endpoints.
+    /// Accumulate lower endpoints. The negated row gives the upper endpoints.
     fn add(&mut self, term: Option<f64>) {
         if let Some(term) = term {
             self.sum = add_down(self.sum, term);
@@ -183,11 +183,13 @@ impl CertificateBounds {
     }
 }
 
-/// For any finite y and every feasible (x, s), A x + s = 0 gives
-/// c'x + offset = (c - A'y)'x - y's + offset. Minimize each term over
-/// its bounds using an outward enclosure of the exact reduced cost.
-/// An empty cost vector gives a bound on the zero objective for infeasibility checks.
-pub(super) fn multiplier_bound(
+/// Core certified dual lower-bound accumulator shared by `multiplier_bound`,
+/// `multiplier_bound_with_residuals`, and `multiplier_bound_with_all_residuals`.
+/// When `rc_out` is `Some((buf, keep_all))`, writes each column's outward reduced-cost
+/// interval into `buf` (`keep_all = false` zeroes entries that relied on implied bounds
+/// or fixed-zero short-circuiting).
+#[allow(clippy::too_many_arguments)]
+fn multiplier_bound_core(
     matrix: CertMatrix<'_>,
     cost: &[f64],
     offset: f64,
@@ -195,32 +197,52 @@ pub(super) fn multiplier_bound(
     implied: Option<&CertificateBounds>,
     multipliers: &[f64],
     denominator: f64,
+    mut rc_out: Option<(&mut Vec<(f64, f64)>, bool)>,
 ) -> Option<f64> {
     let num_col = matrix.num_col();
-    let mut bound = mul_down(offset, denominator);
+    if let Some((buf, _)) = rc_out.as_mut() {
+        buf.clear();
+        buf.reserve(num_col);
+    }
+    let mut bound = if denominator == 1.0 {
+        offset
+    } else {
+        mul_down(offset, denominator)
+    };
+    let keep_all = rc_out.as_ref().is_some_and(|(_, all)| *all);
     for col in 0..num_col {
         let (lb, ub) = bounds.intersect(col, implied);
-        if lb == 0.0 && ub == 0.0 {
+        if !keep_all && lb == 0.0 && ub == 0.0 {
+            if let Some((buf, _)) = rc_out.as_mut() {
+                buf.push((0.0, 0.0));
+            }
             continue;
         }
         let c = cost.get(col).copied().unwrap_or(0.0);
         let (rows, vals) = matrix.col_slices(col);
-        let contrib = if denominator == 1.0 {
+        let (lo, hi, contrib) = if denominator == 1.0 {
             let (lo, hi) = residual_interval_fast(rows, vals, multipliers, c);
             if let Some(term) = contribution(lo, hi, lb, ub) {
-                term
+                (lo, hi, term)
             } else {
                 // Fall back to exact outward interval arithmetic if the fast
                 // running error bound triggered an unbounded-direction screen
                 // or overflow/underflow edge case.
                 let (lo, hi) = residual_interval_exact(rows, vals, multipliers, (c, c));
-                contribution(lo, hi, lb, ub)?
+                (lo, hi, contribution(lo, hi, lb, ub)?)
             }
         } else {
-            let initial = product_interval(c, denominator);
-            let (lo, hi) = residual_interval_exact(rows, vals, multipliers, initial);
-            contribution(lo, hi, lb, ub)?
+            let (lo, hi) =
+                residual_interval_exact(rows, vals, multipliers, product_interval(c, denominator));
+            (lo, hi, contribution(lo, hi, lb, ub)?)
         };
+        if let Some((buf, all)) = rc_out.as_mut() {
+            if *all || (lb == bounds.col_lower[col] && ub == bounds.col_upper[col]) {
+                buf.push((lo, hi));
+            } else {
+                buf.push((0.0, 0.0));
+            }
+        }
         if contrib != 0.0 {
             bound = add_down(bound, contrib);
         }
@@ -238,6 +260,31 @@ pub(super) fn multiplier_bound(
         bound = (bound / denominator).next_down();
     }
     bound.is_finite().then_some(bound)
+}
+
+/// For any finite y and every feasible (x, s), A x + s = 0 gives
+/// c'x + offset = (c - A'y)'x - y's + offset. Minimize each term over
+/// its bounds using an outward enclosure of the exact reduced cost.
+/// An empty cost vector gives a bound on the zero objective for infeasibility checks.
+pub(super) fn multiplier_bound(
+    matrix: CertMatrix<'_>,
+    cost: &[f64],
+    offset: f64,
+    bounds: Bounds<'_>,
+    implied: Option<&CertificateBounds>,
+    multipliers: &[f64],
+    denominator: f64,
+) -> Option<f64> {
+    multiplier_bound_core(
+        matrix,
+        cost,
+        offset,
+        bounds,
+        implied,
+        multipliers,
+        denominator,
+        None,
+    )
 }
 
 /// Verified zero-objective witness in the original row and column units.
@@ -356,47 +403,16 @@ pub(super) fn multiplier_bound_with_residuals(
     multipliers: &[f64],
     rc_intervals: &mut Vec<(f64, f64)>,
 ) -> Option<f64> {
-    let num_col = matrix.num_col();
-    rc_intervals.clear();
-    rc_intervals.reserve(num_col);
-    let mut bound = offset;
-    for col in 0..num_col {
-        let (lb, ub) = bounds.intersect(col, implied);
-        if lb == 0.0 && ub == 0.0 {
-            rc_intervals.push((0.0, 0.0));
-            continue;
-        }
-        let c = cost.get(col).copied().unwrap_or(0.0);
-        let (rows, vals) = matrix.col_slices(col);
-        let (lo, hi, contrib) = {
-            let (lo, hi) = residual_interval_fast(rows, vals, multipliers, c);
-            if let Some(term) = contribution(lo, hi, lb, ub) {
-                (lo, hi, term)
-            } else {
-                let (lo, hi) = residual_interval_exact(rows, vals, multipliers, (c, c));
-                let term = contribution(lo, hi, lb, ub)?;
-                (lo, hi, term)
-            }
-        };
-        if lb == bounds.col_lower[col] && ub == bounds.col_upper[col] {
-            rc_intervals.push((lo, hi));
-        } else {
-            rc_intervals.push((0.0, 0.0));
-        }
-        if contrib != 0.0 {
-            bound = add_down(bound, contrib);
-        }
-    }
-    for (row, &y) in multipliers.iter().enumerate() {
-        if y != 0.0 {
-            let (lb, ub) = bounds.intersect(num_col + row, implied);
-            let contrib = contribution(-y, -y, lb, ub)?;
-            if contrib != 0.0 {
-                bound = add_down(bound, contrib);
-            }
-        }
-    }
-    bound.is_finite().then_some(bound)
+    multiplier_bound_core(
+        matrix,
+        cost,
+        offset,
+        bounds,
+        implied,
+        multipliers,
+        1.0,
+        Some((rc_intervals, false)),
+    )
 }
 
 /// Certify a lower bound over an arbitrary column box without implied bounds,
@@ -410,39 +426,16 @@ pub(super) fn multiplier_bound_with_all_residuals(
     multipliers: &[f64],
     rc_intervals: &mut Vec<(f64, f64)>,
 ) -> Option<f64> {
-    let num_col = matrix.num_col();
-    rc_intervals.clear();
-    rc_intervals.reserve(num_col);
-    let mut bound = offset;
-    for col in 0..num_col {
-        let lb = bounds.col_lower[col];
-        let ub = bounds.col_upper[col];
-        let c = cost.get(col).copied().unwrap_or(0.0);
-        let (rows, vals) = matrix.col_slices(col);
-        let (lo, hi) = {
-            let (lo, hi) = residual_interval_fast(rows, vals, multipliers, c);
-            if contribution(lo, hi, lb, ub).is_some() {
-                (lo, hi)
-            } else {
-                residual_interval_exact(rows, vals, multipliers, (c, c))
-            }
-        };
-        let contrib = contribution(lo, hi, lb, ub)?;
-        rc_intervals.push((lo, hi));
-        if contrib != 0.0 {
-            bound = add_down(bound, contrib);
-        }
-    }
-    for (row, &y) in multipliers.iter().enumerate() {
-        if y != 0.0 {
-            let (lb, ub) = bounds.get(num_col + row);
-            let contrib = contribution(-y, -y, lb, ub)?;
-            if contrib != 0.0 {
-                bound = add_down(bound, contrib);
-            }
-        }
-    }
-    bound.is_finite().then_some(bound)
+    multiplier_bound_core(
+        matrix,
+        cost,
+        offset,
+        bounds,
+        None,
+        multipliers,
+        1.0,
+        Some((rc_intervals, true)),
+    )
 }
 
 #[inline]
@@ -522,6 +515,15 @@ fn residual_interval_exact(
 }
 
 #[inline]
+fn endpoint_mul_down(bound: f64, lo: f64, hi: f64) -> Option<f64> {
+    if bound == 0.0 {
+        return Some(0.0);
+    }
+    let v = mul_down(bound, if bound < 0.0 { hi } else { lo });
+    (!v.is_nan()).then_some(v)
+}
+
+#[inline]
 fn contribution(residual_lower: f64, residual_upper: f64, lb: f64, ub: f64) -> Option<f64> {
     if !residual_lower.is_finite() || !residual_upper.is_finite() {
         return None;
@@ -530,68 +532,22 @@ fn contribution(residual_lower: f64, residual_upper: f64, lb: f64, ub: f64) -> O
         if residual_upper == 0.0 {
             return Some(0.0);
         }
-        if lb <= -INF * 0.5 {
-            return None;
-        }
-        if lb == 0.0 {
-            return Some(0.0);
-        }
-        let v = mul_down(
-            lb,
-            if lb < 0.0 {
-                residual_upper
-            } else {
-                residual_lower
-            },
-        );
-        return (!v.is_nan()).then_some(v);
+        return (lb > -INF * 0.5)
+            .then(|| endpoint_mul_down(lb, residual_lower, residual_upper))
+            .flatten();
     }
     if residual_upper <= 0.0 {
-        if ub >= INF * 0.5 {
-            return None;
-        }
-        if ub == 0.0 {
-            return Some(0.0);
-        }
-        let v = mul_down(
-            ub,
-            if ub < 0.0 {
-                residual_upper
-            } else {
-                residual_lower
-            },
-        );
-        return (!v.is_nan()).then_some(v);
+        return (ub < INF * 0.5)
+            .then(|| endpoint_mul_down(ub, residual_lower, residual_upper))
+            .flatten();
     }
     // Interval straddles 0: both finite bounds are required.
     if lb <= -INF * 0.5 || ub >= INF * 0.5 {
         return None;
     }
-    let at_lower = if lb == 0.0 {
-        0.0
-    } else {
-        mul_down(
-            lb,
-            if lb < 0.0 {
-                residual_upper
-            } else {
-                residual_lower
-            },
-        )
-    };
-    let at_upper = if ub == 0.0 {
-        0.0
-    } else {
-        mul_down(
-            ub,
-            if ub < 0.0 {
-                residual_upper
-            } else {
-                residual_lower
-            },
-        )
-    };
-    (!at_lower.is_nan() && !at_upper.is_nan()).then(|| at_lower.min(at_upper))
+    let at_lower = endpoint_mul_down(lb, residual_lower, residual_upper)?;
+    let at_upper = endpoint_mul_down(ub, residual_lower, residual_upper)?;
+    Some(at_lower.min(at_upper))
 }
 
 /// Propose local dual corrections for small residuals on unbounded columns.
@@ -672,26 +628,7 @@ fn add_down(a: f64, b: f64) -> f64 {
 
 #[inline]
 fn mul_down(a: f64, b: f64) -> f64 {
-    let product = a * b;
-    if !product.is_finite() {
-        return f64::NAN;
-    }
-    if a == 0.0 || b == 0.0 || a.abs() == 1.0 || b.abs() == 1.0 {
-        return product;
-    }
-    let error = a.mul_add(b, -product);
-    if error == 0.0 && product.abs() <= f64::from_bits(54 << 52) {
-        return if a.is_sign_negative() == b.is_sign_negative() {
-            product.next_down().max(0.0)
-        } else {
-            product.next_down()
-        };
-    }
-    if error < 0.0 {
-        product.next_down()
-    } else {
-        product
-    }
+    product_interval(a, b).0
 }
 
 #[inline]

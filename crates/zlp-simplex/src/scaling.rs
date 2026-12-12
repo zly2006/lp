@@ -3,7 +3,7 @@
 use crate::dual_row::INF;
 use crate::mps::LpModel;
 
-// A row and a column together can shift a coefficient by at most 40 bits.
+/// A row and a column together can shift a coefficient by at most 40 bits.
 const MAX_FACTOR: f64 = (1_u64 << 20) as f64;
 const MAX_PRODUCT: f64 = MAX_FACTOR * MAX_FACTOR;
 const WELL_SCALED: std::ops::RangeInclusive<f64> = 0.2..=5.0;
@@ -222,7 +222,8 @@ impl Scaling {
             // Further powers-of-two updates can change pivot choices without
             // improving either extreme. Use the same band as the entry check,
             // and only stop on actual matrix magnitudes (not clipped estimates).
-            let disable_plateau = std::env::var_os("ZLP_NO_PLATEAU_SCALE").is_some_and(|v| v != "0");
+            let disable_plateau =
+                std::env::var_os("ZLP_NO_PLATEAU_SCALE").is_some_and(|v| v != "0");
             if !disable_plateau
                 && changed
                 && WELL_SCALED.contains(&range.min)
@@ -276,8 +277,8 @@ impl Scaling {
         scaling
     }
 
-    // Transfer any shared column amplification/attenuation to the rows. This
-    // preserves every entry of R A C while bringing c_j C_j closer to c_j.
+    /// Transfer any shared column amplification/attenuation to the rows. This
+    /// preserves every entry of R A C while bringing c_j C_j closer to c_j.
     fn preserve_cost_units(&mut self, rows: &[usize], columns: &[usize]) {
         if rows.is_empty() {
             return;

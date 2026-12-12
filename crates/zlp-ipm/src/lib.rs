@@ -6,21 +6,21 @@ pub mod crossover;
 pub use zlp_simplex::ipm_form as form;
 pub mod kkt;
 
+use api::{BarrierStatus, BasicSolution, KktError, Tolerances};
+pub use api::{Control, IpmOptions};
+use std::time::{Duration, Instant};
 use zlp_simplex::mps::LpModel;
 use zlp_simplex::primal::solve_primal_with_dual;
 use zlp_simplex::simplex::{
     self, DualSimplexOptions, LpStatus, SimplexMethod, SolveResult, StallBailoutOptions,
 };
-use api::{BarrierStatus, BasicSolution, KktError, Tolerances};
-pub use api::{Control, IpmOptions};
-use std::time::{Duration, Instant};
 
 /// The IPM entry point preserves the existing LP result contract.
+/// `MemoryLimit` has no legacy `LpStatus` equivalent: it maps to NumericalError
+/// and is retained here rather than being misreported as a mathematical status.
 pub type LpSolution = SolveResult;
 
 /// Diagnostics distinguish a verified crossover from a cold simplex recovery.
-/// `MemoryLimit` has no legacy `LpStatus` equivalent: it maps to NumericalError
-/// and is retained here rather than being misreported as a mathematical status.
 #[derive(Default, Debug, serde::Serialize, serde::Deserialize)]
 pub struct IpmReport {
     /// Wall times of attempted phases, including unsuccessful attempts.
@@ -60,10 +60,38 @@ fn stopped_result(status: LpStatus, iterations: usize) -> LpSolution {
     }
 }
 
-fn valid_tolerances(tol: &Tolerances) -> bool {
-    [tol.primal_tol, tol.dual_tol, tol.gap_tol]
-        .iter()
-        .all(|t| t.is_finite() && *t > 0.0)
+fn optimal_result(
+    objective: f64,
+    iterations: usize,
+    primal_residual: f64,
+    dual_residual: f64,
+    col_value: Vec<f64>,
+) -> LpSolution {
+    LpSolution {
+        status: LpStatus::Optimal,
+        objective,
+        iterations,
+        primal_residual,
+        dual_residual,
+        col_value,
+        profile: Default::default(),
+    }
+}
+
+fn stop_or_num_err(ctl: &Control<'_>) -> LpStatus {
+    if ctl.is_stopped() {
+        LpStatus::TimeLimit
+    } else {
+        LpStatus::NumericalError
+    }
+}
+
+fn simplex_tol(opts: &DualSimplexOptions) -> Tolerances {
+    Tolerances {
+        primal_tol: opts.primal_tol,
+        dual_tol: opts.dual_tol,
+        gap_tol: opts.dual_tol,
+    }
 }
 
 /// Solve a minimization LP, returning Optimal only after original-unit checks.
@@ -73,12 +101,13 @@ pub fn solve_ipm_lp(lp: &LpModel, opts: &IpmOptions, ctl: &Control<'_>) -> LpSol
     solve_ipm_lp_with_report(lp, opts, ctl).0
 }
 
+/// Solve a minimization LP and return both the certified solution and phase diagnostics.
 pub fn solve_ipm_lp_with_report(
     lp: &LpModel,
     opts: &IpmOptions,
     ctl: &Control<'_>,
 ) -> (LpSolution, IpmReport) {
-    solve_ipm_lp_with_scaling(lp, opts, ctl, true)
+    solve_ipm_driver(lp, opts, ctl, true, None, None, None)
 }
 
 /// As above, with explicit control over both barrier and recovery equilibration.
@@ -125,7 +154,7 @@ pub fn solve_ipm_with_probed(
     )
 }
 
-// Typical number of numeric factorizations for the auto router's forecast.
+/// Typical number of numeric factorizations for the auto router's forecast.
 const EXPECTED_IPM_ITERATIONS: f64 = 40.0;
 
 /// The router compares unordered CSC estimates in sparse-entry visits before
@@ -147,11 +176,10 @@ fn symbolic_factor_work_fits(
     threads: usize,
     remaining: Option<Duration>,
 ) -> bool {
-    let factor_seconds = EXPECTED_IPM_ITERATIONS * cost.estimated_factor_seconds_for_threads(threads);
+    let factor_s = EXPECTED_IPM_ITERATIONS * cost.estimated_factor_seconds_for_threads(threads);
     // Leave half the remaining solve time for crossover or simplex recovery.
     // Without a deadline, allow up to a minute of predicted factorization.
-    let budget_seconds = remaining.map_or(60.0, |time| time.as_secs_f64() * 0.5);
-    factor_seconds <= budget_seconds
+    factor_s <= remaining.map_or(60.0, |t| t.as_secs_f64() * 0.5)
 }
 
 /// Try one admitted IPM solve. Return to the router after refusal or failed
@@ -181,16 +209,22 @@ fn solve_ipm_driver(
         res.profile.total_secs = start.elapsed().as_secs_f64();
         (res, report)
     };
+    let fits = |cost: &kkt::KktProbeSummary| {
+        let rem = ctl
+            .deadline
+            .map(|d| d.saturating_duration_since(Instant::now()));
+        symbolic_factor_work_fits(cost, ctl.threads, rem)
+    };
     if ctl.is_stopped() {
         return finish(stopped_result(LpStatus::TimeLimit, 0), report);
     }
-    if !valid_tolerances(&opts.tol) {
+    if ![opts.tol.primal_tol, opts.tol.dual_tol, opts.tol.gap_tol]
+        .iter()
+        .all(|t| t.is_finite() && *t > 0.0)
+    {
         return finish(stopped_result(LpStatus::NumericalError, 0), report);
     }
-    if auto
-        .as_ref()
-        .is_some_and(|admission| !admission.favors_ipm())
-    {
+    if auto.as_ref().is_some_and(|a| !a.favors_ipm()) {
         report.fallback_reason = Some("ipm-factor-work".into());
         return finish(stopped_result(LpStatus::NumericalError, 0), report);
     }
@@ -206,50 +240,36 @@ fn solve_ipm_driver(
     // Preparation owns the reversible canonicalization and equilibration maps.
     let barrier_start = Instant::now();
     let (prepared, pre_probed) = match precomputed {
-        Some((prepared, probed)) => (prepared, Some(probed)),
+        Some((p, probed)) => (p, Some(probed)),
         None => match form::PreparedForm::prepare(lp, enable_scaling, &analysis_ctl) {
-            Ok(prepared) => (prepared, None),
-            Err(error) => {
+            Ok(p) => (p, None),
+            Err(err) => {
                 report.barrier_time = barrier_start.elapsed();
-                report.analysis_failure("preparation", error, ctl);
-                let status = if ctl.is_stopped() {
-                    LpStatus::TimeLimit
-                } else {
-                    LpStatus::NumericalError
-                };
-                return finish(stopped_result(status, 0), report);
+                report.analysis_failure("preparation", err, ctl);
+                return finish(stopped_result(stop_or_num_err(ctl), 0), report);
             }
         },
     };
     if auto.is_some() && pre_probed.is_none() {
         // Probe the actual ordered pattern before allocating any numeric factors.
         match kkt::probe_kkt_cost(prepared.form(), &opts.kkt, &analysis_ctl) {
-            Ok(cost) => {
-                let remaining = ctl
-                    .deadline
-                    .map(|end| end.saturating_duration_since(Instant::now()));
-                if !symbolic_factor_work_fits(&cost, ctl.threads, remaining) {
-                    report.fallback_reason = Some("ipm-symbolic-factor-work".into());
-                }
+            Ok(cost) if !fits(&cost) => {
+                report.fallback_reason = Some("ipm-symbolic-factor-work".into())
             }
-            Err(error) => report.analysis_failure("KKT analysis", error, ctl),
+            Ok(_) => {}
+            Err(err) => report.analysis_failure("KKT analysis", err, ctl),
         }
         if report.fallback_reason.is_some() {
             report.barrier_time = barrier_start.elapsed();
-            let status = if ctl.is_stopped() {
-                LpStatus::TimeLimit
-            } else {
-                LpStatus::NumericalError
-            };
-            return finish(stopped_result(status, 0), report);
+            return finish(stopped_result(stop_or_num_err(ctl), 0), report);
         }
     }
-    let used_normal_equations = match &pre_probed {
-        Some(probed) => !probed.summary.selected_augmented,
-        None => opts.kkt.formulation != api::KktFormulation::Augmented,
-    };
+    let used_ne = pre_probed.as_ref().map_or(
+        opts.kkt.formulation != api::KktFormulation::Augmented,
+        |p| !p.summary.selected_augmented,
+    );
     let mut exit = match match pre_probed {
-        Some(probed) => kkt::materialize_kkt(prepared.form(), &opts.kkt, &analysis_ctl, probed),
+        Some(p) => kkt::materialize_kkt(prepared.form(), &opts.kkt, &analysis_ctl, p),
         None => kkt::analyze_kkt(prepared.form(), &opts.kkt, &analysis_ctl),
     } {
         Ok(_) if analysis_ctl.is_stopped() => {
@@ -257,40 +277,31 @@ fn solve_ipm_driver(
             None
         }
         Ok(mut kkt) => Some(barrier::run_barrier(prepared.form(), &mut *kkt, opts, ctl)),
-        Err(error) => {
-            report.analysis_failure("KKT analysis", error, ctl);
+        Err(err) => {
+            report.analysis_failure("KKT analysis", err, ctl);
             None
         }
-    }; // Drop Newton factors before allocating the crossover matrix and LU.
+    };
     // If NormalEquations aborted early with NumericalError at an unconverged
     // iterate (kappa(A D A^T) = kappa(A)^2 ill-conditioning), retry once with
     // Augmented KKT (which avoids squaring kappa) before handing an unconverged
     // iterate to crossover.
-    if used_normal_equations
+    if used_ne
         && !ctl.is_stopped()
-        && let Some(ref first_exit) = exit
-        && first_exit.status == BarrierStatus::NumericalError
-        && (first_exit.primal_residual > 1e-4
-            || first_exit.dual_residual > 1e-4
-            || first_exit.rel_gap > 1e-3)
+        && let Some(ref first) = exit
+        && first.status == BarrierStatus::NumericalError
+        && (first.primal_residual > 1e-4 || first.dual_residual > 1e-4 || first.rel_gap > 1e-3)
     {
-        let mut aug_kkt_opts = opts.kkt.clone();
-        aug_kkt_opts.formulation = api::KktFormulation::Augmented;
-        if let Ok(aug_probed) = kkt::probe_kkt_plan(prepared.form(), &aug_kkt_opts, &analysis_ctl) {
-            let remaining = ctl
-                .deadline
-                .map(|end| end.saturating_duration_since(Instant::now()));
-            if !analysis_ctl.is_stopped()
-                && symbolic_factor_work_fits(&aug_probed.summary, ctl.threads, remaining)
-                && let Ok(mut aug_kkt) =
-                    kkt::materialize_kkt(prepared.form(), &aug_kkt_opts, &analysis_ctl, aug_probed)
-            {
-                let aug_exit = barrier::run_barrier(prepared.form(), &mut *aug_kkt, opts, ctl);
-                if aug_exit.status == BarrierStatus::OptimalInterior
-                    || aug_exit.iterations > first_exit.iterations
-                {
-                    exit = Some(aug_exit);
-                }
+        let mut aug = opts.kkt.clone();
+        aug.formulation = api::KktFormulation::Augmented;
+        if let Ok(p) = kkt::probe_kkt_plan(prepared.form(), &aug, &analysis_ctl)
+            && !analysis_ctl.is_stopped()
+            && fits(&p.summary)
+            && let Ok(mut kkt) = kkt::materialize_kkt(prepared.form(), &aug, &analysis_ctl, p)
+        {
+            let e = barrier::run_barrier(prepared.form(), &mut *kkt, opts, ctl);
+            if e.status == BarrierStatus::OptimalInterior || e.iterations > first.iterations {
+                exit = Some(e);
             }
         }
     }
@@ -298,7 +309,9 @@ fn solve_ipm_driver(
     if let Some(exit) = exit {
         report.barrier_status = Some(exit.status);
         report.barrier_iterations = exit.iterations;
-        if !ctl.is_stopped()
+        // A finite best iterate after a Newton failure is still a warm-start
+        // hint. Crossover and the independent verifier carry the entire proof.
+        let can_cross = !ctl.is_stopped()
             && opts.run_crossover
             && matches!(
                 exit.status,
@@ -312,37 +325,24 @@ fn solve_ipm_driver(
                 .x
                 .iter()
                 .chain(&exit.iterate.y)
-                .all(|v| v.is_finite())
-        {
-            // A finite best iterate after a Newton failure is still a warm-start
-            // hint. Crossover and the independent verifier carry the entire proof.
+                .all(|v| v.is_finite());
+        if can_cross {
             report.crossover_attempted = true;
-            let crossover_start = Instant::now();
+            let t0 = Instant::now();
             let seed = prepared.crossover_seed(&exit);
-            let barrier_iterations = exit.iterations;
-            drop(exit);
-            drop(prepared);
+            let iters = exit.iterations;
+            drop((exit, prepared));
             let crossed = verified_crossover(lp, &seed, &opts.tol, ctl, enable_scaling);
-            report.crossover_time = crossover_start.elapsed();
+            report.crossover_time = t0.elapsed();
             match crossed {
-                Ok((basic, (primal, dual, complementarity))) if !ctl.is_stopped() => {
-                    report.complementarity = Some(complementarity);
-                    let res = LpSolution {
-                        status: LpStatus::Optimal,
-                        objective: basic.objective,
-                        iterations: barrier_iterations,
-                        primal_residual: primal,
-                        dual_residual: dual,
-                        col_value: basic.col_value.clone(),
-                        profile: Default::default(),
-                    };
+                Ok((basic, (p, d, comp))) if !ctl.is_stopped() => {
+                    report.complementarity = Some(comp);
+                    let res = optimal_result(basic.objective, iters, p, d, basic.col_value.clone());
                     report.basic_solution = Some(basic);
                     return finish(res, report);
                 }
                 Ok(_) => {}
-                Err(error) => {
-                    report.fallback_reason = Some(format!("crossover/verification: {error}"))
-                }
+                Err(err) => report.fallback_reason = Some(format!("crossover/verification: {err}")),
             }
         } else {
             report.fallback_reason = Some(format!(
@@ -354,19 +354,13 @@ fn solve_ipm_driver(
     } else {
         drop(prepared);
     }
-    if ctl.is_stopped() {
-        return finish(
-            stopped_result(LpStatus::TimeLimit, report.barrier_iterations),
-            report,
-        );
-    }
-    if auto.is_some() || report.memory_limit {
-        return finish(
-            stopped_result(LpStatus::NumericalError, report.barrier_iterations),
-            report,
-        );
-    }
     // Barrier infeasibility/recession indications are hints, never public certificates.
+    if ctl.is_stopped() || auto.is_some() || report.memory_limit {
+        return finish(
+            stopped_result(stop_or_num_err(ctl), report.barrier_iterations),
+            report,
+        );
+    }
     let mut simplex_opts = DualSimplexOptions {
         method: SimplexMethod::Auto,
         primal_tol: opts.tol.primal_tol,
@@ -384,9 +378,9 @@ fn solve_ipm_driver(
             );
         }
     }
-    let fallback_start = Instant::now();
+    let t0 = Instant::now();
     let (mut res, dual) = solve_simplex_with_dual(lp, &simplex_opts, ctl);
-    report.fallback_time = Some(fallback_start.elapsed());
+    report.fallback_time = Some(t0.elapsed());
     report.fallback_row_dual = dual;
     res.iterations = res.iterations.saturating_add(report.barrier_iterations);
     finish(res, report)
@@ -410,9 +404,9 @@ fn verified_crossover(
     let mut basic = crossover::run_crossover_with_scaling(lp, seed, tol, ctl, enable_scaling)?;
     basic.objective = form::original_objective(lp, &basic.col_value);
     basic.row_activity = form::original_activities(lp, &basic.col_value);
-    let quality = verify_ipm_basic(lp, &basic, tol).or_else(|error| {
+    let quality = verify_ipm_basic(lp, &basic, tol).or_else(|err| {
         if !form::repair_dual_support(lp, &mut basic.row_dual, ctl) {
-            return Err(error);
+            return Err(err);
         }
         // Export the repaired multipliers in both row and column coordinates.
         basic.col_dual = reduced_costs(lp, &basic.row_dual);
@@ -440,45 +434,25 @@ fn checked_simplex(
     ctl: &Control<'_>,
     row_dual: &mut Option<Vec<f64>>,
 ) -> SolveResult {
-    let native_dual = row_dual.take();
+    let native = row_dual.take().filter(|y| y.len() == lp.num_row);
     if res.status == LpStatus::Optimal {
-        let tol = Tolerances {
-            primal_tol: opts.primal_tol,
-            dual_tol: opts.dual_tol,
-            gap_tol: opts.dual_tol,
-        };
-        let objective = form::original_objective(lp, &res.col_value);
-        if let Some(y) = native_dual
-            && y.len() == lp.num_row
-            && let Ok((obj, p, d)) = form::verify_primal_dual(
-                lp,
-                &res.col_value,
-                &y,
-                &reduced_costs(lp, &y),
-                objective,
-                &tol,
-            )
+        let tol = simplex_tol(opts);
+        let obj = form::original_objective(lp, &res.col_value);
+        for (i, y) in [native, Some(vec![0.0; lp.num_row])]
+            .into_iter()
+            .enumerate()
         {
-            res.objective = obj;
-            res.primal_residual = p;
-            res.dual_residual = d;
-            *row_dual = Some(y);
-            return res;
-        }
-        let zero_dual = vec![0.0; lp.num_row];
-        if let Ok((obj, p, d)) = form::verify_primal_dual(
-            lp,
-            &res.col_value,
-            &zero_dual,
-            &lp.col_cost,
-            objective,
-            &tol,
-        ) {
-            res.objective = obj;
-            res.primal_residual = p;
-            res.dual_residual = d;
-            *row_dual = Some(zero_dual);
-            return res;
+            let Some(y) = y else { continue };
+            let z = if i == 0 {
+                reduced_costs(lp, &y)
+            } else {
+                lp.col_cost.clone()
+            };
+            if let Ok((o, p, d)) = form::verify_primal_dual(lp, &res.col_value, &y, &z, obj, &tol) {
+                (res.objective, res.primal_residual, res.dual_residual) = (o, p, d);
+                *row_dual = Some(y);
+                return res;
+            }
         }
         let mut primal = res.col_value.clone();
         primal.extend(
@@ -489,17 +463,17 @@ fn checked_simplex(
         let seed = api::CrossoverSeed {
             col_weight: vec![1.0; primal.len()],
             reduced_cost: vec![0.0; primal.len()],
-            row_dual: zero_dual,
+            row_dual: vec![0.0; lp.num_row],
             primal,
         };
-        if let Ok((basic, (p, d, _))) =
-            verified_crossover(lp, &seed, &tol, ctl, opts.enable_scaling)
-        {
-            res.primal_residual = p;
-            res.dual_residual = d;
-            res.objective = basic.objective;
-            res.col_value = basic.col_value;
-            *row_dual = Some(basic.row_dual);
+        if let Ok((b, (p, d, _))) = verified_crossover(lp, &seed, &tol, ctl, opts.enable_scaling) {
+            (
+                res.primal_residual,
+                res.dual_residual,
+                res.objective,
+                res.col_value,
+            ) = (p, d, b.objective, b.col_value);
+            *row_dual = Some(b.row_dual);
             return res;
         }
         res.status = LpStatus::NumericalError;
@@ -532,20 +506,25 @@ fn check_recession(
     if res.iterations >= opts.max_iter || lp.col_cost.iter().all(|&c| c == 0.0) {
         return res;
     }
+    // The auxiliary objective is identically zero, so it cannot start a
+    // second recession search. Preserve the portfolio cancellation slices.
+    let solve_aux = |sub_lp: &LpModel, iters: usize| {
+        let sub_opts = DualSimplexOptions {
+            max_iter: opts.max_iter.saturating_sub(iters),
+            ..*opts
+        };
+        solve_simplex_controlled(sub_lp, &sub_opts, ctl)
+    };
     if !form::feasible_ray_origin(lp, &res.col_value) {
         if !claimed_unbounded {
             return res;
         }
         // Some simplex exits return a partial vertex. Recover an origin
         // independently on the original constraints with a zero objective.
-        let mut feasibility = lp.clone();
-        feasibility.col_cost.fill(0.0);
-        feasibility.obj_offset = 0.0;
-        let origin_opts = DualSimplexOptions {
-            max_iter: opts.max_iter - res.iterations,
-            ..*opts
-        };
-        let origin = solve_simplex_controlled(&feasibility, &origin_opts, ctl);
+        let mut feas = lp.clone();
+        feas.col_cost.fill(0.0);
+        feas.obj_offset = 0.0;
+        let origin = solve_aux(&feas, res.iterations);
         res.iterations = res.iterations.saturating_add(origin.iterations);
         if !form::feasible_ray_origin(lp, &origin.col_value) {
             if matches!(origin.status, LpStatus::TimeLimit | LpStatus::MaxIterations) {
@@ -555,23 +534,15 @@ fn check_recession(
         }
         res.col_value = origin.col_value;
     }
-    let ray_lp = recession_feasibility(lp);
-    let ray_opts = DualSimplexOptions {
-        max_iter: opts.max_iter.saturating_sub(res.iterations),
-        ..*opts
-    };
-    // The auxiliary objective is identically zero, so it cannot start a
-    // second recession search. Preserve the portfolio cancellation slices.
-    let ray = solve_simplex_controlled(&ray_lp, &ray_opts, ctl);
+    let ray = solve_aux(&recession_feasibility(lp), res.iterations);
     res.iterations = res.iterations.saturating_add(ray.iterations);
     if ctl.is_stopped() {
         res.status = LpStatus::TimeLimit;
     } else if ray.col_value.len() == lp.num_col
         && zlp_simplex::incremental::certifies_primal_ray(lp, &ray.col_value)
     {
-        res.status = LpStatus::Unbounded;
-        res.objective = f64::NEG_INFINITY;
-    } else if ray.status == LpStatus::TimeLimit || ray.status == LpStatus::MaxIterations {
+        (res.status, res.objective) = (LpStatus::Unbounded, f64::NEG_INFINITY);
+    } else if matches!(ray.status, LpStatus::TimeLimit | LpStatus::MaxIterations) {
         res.status = ray.status;
     }
     res
@@ -584,14 +555,17 @@ fn recession_feasibility(lp: &LpModel) -> LpModel {
     let mut ray = lp.clone();
     ray.obj_offset = 0.0;
     ray.col_cost.fill(0.0);
-    for v in ray.col_lb.iter_mut().chain(&mut ray.row_lb) {
-        if *v > -0.5 * INF {
-            *v = 0.0;
+    for (lb, ub) in ray
+        .col_lb
+        .iter_mut()
+        .chain(&mut ray.row_lb)
+        .zip(ray.col_ub.iter_mut().chain(&mut ray.row_ub))
+    {
+        if *lb > -0.5 * INF {
+            *lb = 0.0;
         }
-    }
-    for v in ray.col_ub.iter_mut().chain(&mut ray.row_ub) {
-        if *v < 0.5 * INF {
-            *v = 0.0;
+        if *ub < 0.5 * INF {
+            *ub = 0.0;
         }
     }
     ray.row_lb.push(-1.0);
@@ -600,9 +574,9 @@ fn recession_feasibility(lp: &LpModel) -> LpModel {
     ray.a_index.clear();
     ray.a_value.clear();
     for j in 0..lp.num_col {
-        let entries = lp.a_start[j]..lp.a_start[j + 1];
-        ray.a_index.extend_from_slice(&lp.a_index[entries.clone()]);
-        ray.a_value.extend_from_slice(&lp.a_value[entries]);
+        let r = lp.a_start[j]..lp.a_start[j + 1];
+        ray.a_index.extend_from_slice(&lp.a_index[r.clone()]);
+        ray.a_value.extend_from_slice(&lp.a_value[r]);
         if lp.col_cost[j] != 0.0 {
             ray.a_index.push(lp.num_row);
             ray.a_value.push(lp.col_cost[j]);
@@ -677,24 +651,17 @@ fn solve_simplex_controlled_with_slice(
     if ctl.is_stopped() {
         return stopped_result(LpStatus::TimeLimit, 0);
     }
-    let required = estimate_simplex_bytes(lp.num_row, lp.num_col, lp.a_value.len());
-    if required > ctl.max_bytes {
+    if estimate_simplex_bytes(lp.num_row, lp.num_col, lp.a_value.len()) > ctl.max_bytes {
         return stopped_result(LpStatus::NumericalError, 0);
     }
     let mut local = DualSimplexOptions {
-        max_iter: opts.max_iter,
         deadline: ctl.deadline.into_iter().chain(opts.deadline).min(),
-        primal_tol: opts.primal_tol,
-        dual_tol: opts.dual_tol,
-        refactor_freq: opts.refactor_freq,
-        enable_scaling: opts.enable_scaling,
-        seed: opts.seed,
-        method: opts.method,
+        ..*opts
     };
     let mut solve_checked = |local: &DualSimplexOptions, control: &Control<'_>| {
         let (res, prices) = match (local.method, policy) {
             (SimplexMethod::Primal, _) => solve_primal_with_dual(lp, local),
-            (_, Some(policy)) => local.solve_with_stall_bailout(lp, policy),
+            (_, Some(p)) => local.solve_with_stall_bailout(lp, p),
             (_, None) => simplex::solve_lp_with_dual(lp, local),
         };
         *certified_dual = prices;
@@ -705,97 +672,86 @@ fn solve_simplex_controlled_with_slice(
     }
     let start = Instant::now();
     let deadline = local.deadline;
+    let expired = || ctl.is_stopped() || deadline.is_some_and(|e| Instant::now() >= e);
     let slice = Instant::now() + initial_budget;
-    local.deadline = Some(deadline.map_or(slice, |end| end.min(slice)));
-    let slice_ctl = Control {
-        deadline: local.deadline,
-        ..*ctl
-    };
-    let initial = solve_checked(&local, &slice_ctl);
-    if ctl.is_stopped() || deadline.is_some_and(|end| Instant::now() >= end) {
+    local.deadline = Some(deadline.map_or(slice, |e| e.min(slice)));
+    let initial = solve_checked(
+        &local,
+        &Control {
+            deadline: local.deadline,
+            ..*ctl
+        },
+    );
+    if expired() {
         return stopped_result(LpStatus::TimeLimit, initial.iterations);
     }
     if initial.status != LpStatus::TimeLimit
         && !(initial.status == LpStatus::NumericalError
-            && local.deadline.is_some_and(|end| Instant::now() >= end))
+            && local.deadline.is_some_and(|e| Instant::now() >= e))
     {
         return initial;
     }
     use zlp_simplex::incremental::{IncLpStatus, IncrementalDualSimplex};
-    let mut iterations = initial.iterations;
-    if iterations >= opts.max_iter {
-        return stopped_result(LpStatus::MaxIterations, iterations);
+    let mut iters = initial.iterations;
+    if iters >= opts.max_iter {
+        return stopped_result(LpStatus::MaxIterations, iters);
     }
     let mut solver = IncrementalDualSimplex::new(lp, opts.enable_scaling);
     loop {
-        if ctl.is_stopped() || deadline.is_some_and(|end| Instant::now() >= end) {
-            return stopped_result(LpStatus::TimeLimit, iterations);
+        if expired() {
+            return stopped_result(LpStatus::TimeLimit, iters);
         }
-        let res = solver.solve_with_deadline((opts.max_iter - iterations).min(16), None, deadline);
-        iterations = iterations.saturating_add(res.iterations);
+        let res = solver.solve_with_deadline((opts.max_iter - iters).min(16), None, deadline);
+        iters = iters.saturating_add(res.iterations);
         if ctl.is_stopped() {
-            return stopped_result(LpStatus::TimeLimit, iterations);
+            return stopped_result(LpStatus::TimeLimit, iters);
         }
         match res.status {
             IncLpStatus::Optimal => {
                 let x = solver.col_values();
                 let row_dual: Vec<_> = (0..lp.num_row).map(|r| solver.row_dual(r)).collect();
-                let activity = form::original_activities(lp, &x);
-                let col_dual = reduced_costs(lp, &row_dual);
                 let basic = BasicSolution {
                     objective: form::original_objective(lp, &x),
+                    row_activity: form::original_activities(lp, &x),
+                    col_dual: reduced_costs(lp, &row_dual),
                     col_value: x,
-                    row_activity: activity,
                     row_dual,
-                    col_dual,
                     basis: solver.save_basis(),
                 };
-                let tol = Tolerances {
-                    primal_tol: opts.primal_tol,
-                    dual_tol: opts.dual_tol,
-                    gap_tol: opts.dual_tol,
-                };
-                return match verify_ipm_basic(lp, &basic, &tol) {
-                    Ok((primal, dual, _)) => {
-                        let mut result = stopped_result(LpStatus::Optimal, iterations);
-                        result.objective = basic.objective;
-                        result.col_value = basic.col_value;
+                return match verify_ipm_basic(lp, &basic, &simplex_tol(opts)) {
+                    Ok((p, d, _)) => {
                         *certified_dual = Some(basic.row_dual);
-                        result.primal_residual = primal;
-                        result.dual_residual = dual;
-                        result.profile.total_secs = start.elapsed().as_secs_f64();
-                        result
+                        let mut r = optimal_result(basic.objective, iters, p, d, basic.col_value);
+                        r.profile.total_secs = start.elapsed().as_secs_f64();
+                        r
                     }
                     Err(_) => {
                         drop(solver);
-                        let mut result = stopped_result(LpStatus::NumericalError, iterations);
-                        result.col_value = basic.col_value;
-                        check_recession(lp, result, opts, ctl)
+                        let mut r = stopped_result(LpStatus::NumericalError, iters);
+                        r.col_value = basic.col_value;
+                        check_recession(lp, r, opts, ctl)
                     }
                 };
             }
             IncLpStatus::Infeasible => {
-                let mut result = stopped_result(LpStatus::Infeasible, iterations);
-                result.objective = res.objective;
-                return result;
+                let mut r = stopped_result(LpStatus::Infeasible, iters);
+                r.objective = res.objective;
+                return r;
             }
-            IncLpStatus::Unbounded => {
-                let mut result = stopped_result(LpStatus::Unbounded, iterations);
-                result.col_value = solver.col_values();
+            IncLpStatus::Unbounded | IncLpStatus::NumericalError => {
+                let st = if res.status == IncLpStatus::Unbounded {
+                    LpStatus::Unbounded
+                } else {
+                    LpStatus::NumericalError
+                };
+                let mut r = stopped_result(st, iters);
+                r.col_value = solver.col_values();
                 drop(solver);
-                return check_recession(lp, result, opts, ctl);
+                return check_recession(lp, r, opts, ctl);
             }
-            IncLpStatus::MaxIterations if iterations < opts.max_iter => continue,
-            IncLpStatus::MaxIterations => {
-                return stopped_result(LpStatus::MaxIterations, iterations);
-            }
-            IncLpStatus::NumericalError => {
-                let mut result = stopped_result(LpStatus::NumericalError, iterations);
-                result.col_value = solver.col_values();
-                drop(solver);
-                return check_recession(lp, result, opts, ctl);
-            }
-            _ => return stopped_result(LpStatus::NumericalError, iterations),
+            IncLpStatus::MaxIterations if iters < opts.max_iter => continue,
+            IncLpStatus::MaxIterations => return stopped_result(LpStatus::MaxIterations, iters),
+            _ => return stopped_result(LpStatus::NumericalError, iters),
         }
     }
 }
@@ -805,9 +761,9 @@ mod tests {
     use super::api::*;
 
     use super::*;
-    use zlp_simplex::dual_row::INF;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use zlp_simplex::dual_row::INF;
 
     fn model(
         rows: &[&[f64]],
@@ -1042,7 +998,10 @@ mod tests {
         let mut warm = zlp_simplex::incremental::IncrementalDualSimplex::new(lp, false);
         warm.load_basis(&basic.basis).unwrap();
         let cleaned = warm.solve(1000, None);
-        assert_eq!(cleaned.status, zlp_simplex::incremental::IncLpStatus::Optimal);
+        assert_eq!(
+            cleaned.status,
+            zlp_simplex::incremental::IncLpStatus::Optimal
+        );
         assert!((cleaned.objective - res.objective).abs() < 1e-7);
     }
 
@@ -1642,8 +1601,8 @@ ENDATA
 
     #[test]
     fn support_repair_certifies_wrong_sign_logical_on_one_sided_rows() {
-        use zlp_simplex::dual_row::INF;
         use form::{repair_dual_support, verify_basic, verify_basic_solution};
+        use zlp_simplex::dual_row::INF;
         for (lower, upper, wrong_sign) in [(-INF, 2., 1.), (0., INF, -1.)] {
             let lp = LpModel {
                 name: String::new(),

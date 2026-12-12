@@ -15,7 +15,7 @@ const PIVOT_ABS_TOL: f64 = 1e-10;
 const MARKOWITZ_SEARCH_LIMIT: usize = 4;
 const UR_EXTRA_SLACK: usize = 4;
 
-// During zero-fill column peeling the active entries still have their CSC values.
+/// During zero-fill column peeling the active entries still have their CSC values.
 enum BasisColumn<'a> {
     Structural(&'a [u32], &'a [f64]),
     Slack(u32),
@@ -61,17 +61,17 @@ impl<'a> BasisColumn<'a> {
 pub struct LuFactor {
     pub num_row: usize,
     pub u_pivot_count: usize,
-    // L column-wise (unit lower triangular, strictly below diagonal in pivot order)
+    /// L column-wise (unit lower triangular, strictly below diagonal in pivot order)
     pub l_pivot_index: Vec<u32>,
     pub l_pivot_lookup: Vec<u32>,
     pub l_start: Vec<usize>,
     pub l_index: Vec<u32>,
     pub l_value: Vec<f64>,
-    // LR row-wise (transpose of L, indexed by pivot step k = l_pivot_lookup[row])
+    /// LR row-wise (transpose of L, indexed by pivot step k = l_pivot_lookup[row])
     pub lr_start: Vec<usize>,
     pub lr_index: Vec<u32>,
     pub lr_value: Vec<f64>,
-    // U column-wise & UR row-wise (strictly above diagonal in pivot order)
+    /// U column-wise & UR row-wise (strictly above diagonal in pivot order)
     pub u_pivot_index: Vec<i32>, // -1 if deleted by FT update
     pub u_pivot_lookup: Vec<u32>,
     pub u_pivot_value: Vec<f64>,
@@ -81,7 +81,7 @@ pub struct LuFactor {
     lr_nonempty: Vec<TriangularSpan>,
     u_col_nontrivial: Vec<u32>,
     u_col_stale: usize,
-    // FT can add an edge to any earlier UR row. Keep its traversal in pivot order.
+    /// FT can add an edge to any earlier UR row. Keep its traversal in pivot order.
     ur_nontrivial: PivotRows,
     pub u_start: Vec<usize>,
     pub u_lastp: Vec<usize>,
@@ -91,7 +91,7 @@ pub struct LuFactor {
     pub ur_lastp: Vec<usize>,
     pub ur_index: Vec<u32>,
     pub ur_value: Vec<f64>,
-    // Forrest-Tomlin row-ETA updates: B = L * T_0^-1 ... T_{k-1}^-1 * U * Q
+    /// Forrest-Tomlin row-ETA updates: B = L * T_0^-1 ... T_{k-1}^-1 * U * Q
     pub pf_pivot_index: Vec<u32>,
     pub pf_start: Vec<usize>,
     pub pf_index: Vec<u32>,
@@ -99,44 +99,49 @@ pub struct LuFactor {
     eta_reach: EtaReach,
     relative_pivot_tol: f64,
     abs_pivot_tol: f64,
-    // Dispatch thresholds
+    /// Dispatch thresholds
     pub hyper_current_density: f64,
     pub hyper_history_density: f64,
     pub dense_vector_density: f64,
     pub half_sparsity_density: f64,
-    // Scratch for hyper-sparse DFS
+    /// Scratch for hyper-sparse DFS
     reach: TriangularReach,
-    // Column permutation Q between basis slot j and pivot row r:
-    // Q e_j = e_{col_to_row[j]}, Q^T e_r = e_{row_to_col[r]}
+    /// Column permutation Q between basis slot j and pivot row r:
+    /// Q e_j = e_{col_to_row[j]}, Q^T e_r = e_{row_to_col[r]}
     col_to_row: Vec<u32>,
     row_to_col: Vec<u32>,
     has_col_perm: bool,
-    // Exclusive end capacity per UR row for O(1) amortized in-place FT appends
+    /// Exclusive end capacity per UR row for O(1) amortized in-place FT appends
     ur_cap: Vec<usize>,
-    // Scratch buffers for permutations and FT updates
+    /// Scratch buffers for permutations and FT updates
     perm_idx: Vec<u32>,
     perm_val: Vec<f64>,
     ft_eta: SparseVec,
-    // Persistent reusable workspaces for Markowitz LU `build()`, `build_lr()`, `build_ur()`
-    ws_col_rows: Vec<Vec<u32>>,
-    ws_col_vals: Vec<Vec<f64>>,
-    ws_row_cols: Vec<Vec<u32>>,
-    ws_u_col_rows: Vec<Vec<u32>>,
-    ws_u_col_vals: Vec<Vec<f64>>,
-    ws_col_deg: Vec<u32>,
-    ws_col_max: Vec<f64>,
-    ws_row_deg: Vec<u32>,
-    ws_col_buckets: DegreeBuckets,
-    ws_row_buckets: DegreeBuckets,
-    ws_row_pivoted: Vec<u8>,
-    ws_col_pivoted: Vec<u8>,
-    ws_work_pos: Vec<u32>,
-    ws_sing_queue: Vec<u32>,
-    ws_row_incidence: Vec<u32>,
-    ws_piv_row: Vec<u32>,
-    ws_counts: Vec<usize>,
-    ws_pos: Vec<usize>,
-    ws_singular_replacements: Vec<(usize, usize)>,
+    /// Persistent reusable workspaces for Markowitz LU `build()`, `build_lr()`, `build_ur()`
+    ws: BuildWorkspace,
+}
+
+#[derive(Clone, Debug, Default)]
+struct BuildWorkspace {
+    col_rows: Vec<Vec<u32>>,
+    col_vals: Vec<Vec<f64>>,
+    row_cols: Vec<Vec<u32>>,
+    u_col_rows: Vec<Vec<u32>>,
+    u_col_vals: Vec<Vec<f64>>,
+    col_deg: Vec<u32>,
+    col_max: Vec<f64>,
+    row_deg: Vec<u32>,
+    col_buckets: DegreeBuckets,
+    row_buckets: DegreeBuckets,
+    row_pivoted: Vec<u8>,
+    col_pivoted: Vec<u8>,
+    work_pos: Vec<u32>,
+    sing_queue: Vec<u32>,
+    row_incidence: Vec<u32>,
+    piv_row: Vec<u32>,
+    counts: Vec<usize>,
+    pos: Vec<usize>,
+    singular_replacements: Vec<(usize, usize)>,
 }
 
 struct DeadlineClock {
@@ -193,10 +198,10 @@ enum SolveMode {
     Dense,
 }
 
-// FT appends and removals can toggle any UR row. Group 64 adjacent pivot
-// steps in one word and 64 words in one summary word (4096 steps/u64) so
-// dense sweeps stream bits in L1 cache with zero heap pointer chasing, while
-// an almost-identity factor still visits only nonempty groups.
+/// FT appends and removals can toggle any UR row. Group 64 adjacent pivot
+/// steps in one word and 64 words in one summary word (4096 steps/u64) so
+/// dense sweeps stream bits in L1 cache with zero heap pointer chasing, while
+/// an almost-identity factor still visits only nonempty groups.
 #[derive(Clone, Debug, Default)]
 struct PivotRows {
     words: Vec<u64>,
@@ -416,73 +421,67 @@ impl TriangularReach {
                 }
             }
         }
-        // Independent branches commute until two updates meet at one row.
-        // In that case use the dense pivot order to reproduce its rounding
-        // even when large contributions cancel just before diagonal division.
         if cross_edge {
-            let order = |pivot: &ReachPivot| {
-                let step = pivot.step;
-                if ASCENDING { !step } else { step }
-            };
+            let order = |p: &ReachPivot| if ASCENDING { !p.step } else { p.step };
             if !self.postorder.is_sorted_by_key(order) {
                 self.postorder.sort_unstable_by_key(order);
             }
         }
-        let arr = rhs.array.as_mut_slice();
-        let idx = rhs.index.as_mut_slice();
-        let marks = rhs.marks.as_mut_slice();
-        let f_value = file.value;
-        let mut count = 0usize;
         // SAFETY: All pivot rows and edge targets are `< m`, `k < inv.len()`,
-        // `pivot.end <= f_index.len() == f_value.len()`, and each row in `postorder` is distinct so `count <= m`.
-        unsafe {
+        // `pivot.end <= f_index.len() == f_value.len()`, and each row in `postorder` is distinct.
+        rhs.count = unsafe {
             if let Some(inv) = diagonal_inv {
-                for pivot in self.postorder.iter().rev() {
-                    let row = pivot.row as usize;
-                    *marks.get_unchecked_mut(row) = 0;
-                    let val = *arr.get_unchecked(row);
-                    if val != 0.0 {
-                        let k = pivot.step as usize;
-                        let x = val * *inv.get_unchecked(k);
-                        *arr.get_unchecked_mut(row) = x;
-                        if x != 0.0 {
-                            *idx.get_unchecked_mut(count) = row;
-                            count += 1;
-                            let start = pivot.start as usize;
-                            let end = pivot.end as usize;
-                            for t in start..end {
-                                let target = *f_index.get_unchecked(t) as usize;
-                                *arr.get_unchecked_mut(target) -= x * *f_value.get_unchecked(t);
-                            }
-                        }
-                    }
-                }
+                reach_numeric::<true>(&self.postorder, file.index, file.value, inv, rhs)
             } else {
-                for pivot in self.postorder.iter().rev() {
-                    let row = pivot.row as usize;
-                    *marks.get_unchecked_mut(row) = 0;
-                    let x = *arr.get_unchecked(row);
-                    if x != 0.0 {
-                        *idx.get_unchecked_mut(count) = row;
-                        count += 1;
-                        let start = pivot.start as usize;
-                        let end = pivot.end as usize;
-                        for t in start..end {
-                            let target = *f_index.get_unchecked(t) as usize;
-                            *arr.get_unchecked_mut(target) -= x * *f_value.get_unchecked(t);
-                        }
-                    }
-                }
+                reach_numeric::<false>(&self.postorder, file.index, file.value, &[], rhs)
             }
-        }
-        rhs.count = count;
+        };
         true
     }
 }
 
-// In the time-ordered ETA graph, a nonzero on row r can activate later
-// ETAs reading r (FTRAN), or earlier ETAs with pivot r (BTRAN). Incidence
-// lists store only step numbers and links; the numeric files stay contiguous.
+#[inline(always)]
+unsafe fn reach_numeric<const HAS_DIAG: bool>(
+    postorder: &[ReachPivot],
+    f_index: &[u32],
+    f_value: &[f64],
+    inv: &[f64],
+    rhs: &mut SparseVec,
+) -> usize {
+    let arr = rhs.array.as_mut_slice();
+    let idx = rhs.index.as_mut_slice();
+    let marks = rhs.marks.as_mut_slice();
+    let mut count = 0usize;
+    unsafe {
+        for pivot in postorder.iter().rev() {
+            let row = pivot.row as usize;
+            *marks.get_unchecked_mut(row) = 0;
+            let val = *arr.get_unchecked(row);
+            if val != 0.0 {
+                let x = if HAS_DIAG {
+                    let scaled = val * *inv.get_unchecked(pivot.step as usize);
+                    *arr.get_unchecked_mut(row) = scaled;
+                    scaled
+                } else {
+                    val
+                };
+                if x != 0.0 {
+                    *idx.get_unchecked_mut(count) = row;
+                    count += 1;
+                    for t in pivot.start as usize..pivot.end as usize {
+                        let target = *f_index.get_unchecked(t) as usize;
+                        *arr.get_unchecked_mut(target) -= x * *f_value.get_unchecked(t);
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+/// In the time-ordered ETA graph, a nonzero on row r can activate later
+/// ETAs reading r (FTRAN), or earlier ETAs with pivot r (BTRAN). Incidence
+/// lists store only step numbers and links; the numeric files stay contiguous.
 #[derive(Clone, Debug, Default)]
 struct EtaReach {
     read_head: Vec<u32>,
@@ -518,9 +517,9 @@ impl EtaReach {
         }
     }
 
-    // Follow only edges on the correct side of the originating ETA. A row
-    // can be the pivot repeatedly, so visiting the physical row once would
-    // miss dependencies. Each pending bit represents an ETA time instead.
+    /// Follow only edges on the correct side of the originating ETA. A row
+    /// can be the pivot repeatedly, so visiting the physical row once would
+    /// miss dependencies. Each pending bit represents an ETA time instead.
     fn visit_row<const TRANSPOSE: bool>(
         &mut self,
         row: usize,
@@ -667,30 +666,12 @@ impl LuFactor {
             perm_idx: vec![0; num_row],
             perm_val: vec![0.0; num_row],
             ft_eta: SparseVec::new(num_row),
-            ws_col_rows: Vec::new(),
-            ws_col_vals: Vec::new(),
-            ws_row_cols: Vec::new(),
-            ws_u_col_rows: Vec::new(),
-            ws_u_col_vals: Vec::new(),
-            ws_col_deg: vec![0; num_row],
-            ws_col_max: Vec::new(),
-            ws_row_deg: vec![0; num_row],
-            ws_col_buckets: DegreeBuckets::default(),
-            ws_row_buckets: DegreeBuckets::default(),
-            ws_row_pivoted: vec![0; num_row],
-            ws_col_pivoted: vec![0; num_row],
-            ws_work_pos: vec![NONE_U32; num_row],
-            ws_sing_queue: Vec::with_capacity(num_row),
-            ws_row_incidence: Vec::new(),
-            ws_piv_row: Vec::with_capacity(64),
-            ws_counts: vec![0; num_row],
-            ws_pos: vec![0; num_row],
-            ws_singular_replacements: Vec::new(),
+            ws: BuildWorkspace::default(),
         }
     }
 
     pub(crate) fn singular_replacements(&self) -> &[(usize, usize)] {
-        &self.ws_singular_replacements
+        &self.ws.singular_replacements
     }
 
     /// Limit elimination multipliers to two on a numerical recovery build.
@@ -720,6 +701,23 @@ impl LuFactor {
         inverse_nonbase: &mut [i32],
     ) -> Result<usize, String> {
         self.build_with_deadline(matrix, base_index, nonbase_index, inverse_nonbase, None)
+    }
+
+    #[inline]
+    fn record_pivot(&mut self, step: usize, r_k: usize, c_k: usize, pivot_val: f64) -> f64 {
+        let r_u32 = r_k as u32;
+        let step_u32 = step as u32;
+        let inv = 1.0 / pivot_val;
+        self.l_pivot_index[step] = r_u32;
+        self.l_pivot_lookup[r_k] = step_u32;
+        self.u_pivot_index[step] = r_k as i32;
+        self.u_pivot_lookup[r_k] = step_u32;
+        self.u_pivot_value[step] = pivot_val;
+        self.u_pivot_inv[step] = inv;
+        self.col_to_row[c_k] = r_u32;
+        self.row_to_col[r_k] = c_k as u32;
+        self.has_col_perm |= c_k != r_k;
+        inv
     }
 
     pub fn build_with_deadline(
@@ -756,7 +754,7 @@ impl LuFactor {
         self.pf_index.clear();
         self.pf_value.clear();
         self.eta_reach.clear();
-        self.ws_singular_replacements.clear();
+        self.ws.singular_replacements.clear();
 
         self.col_to_row.resize(m, 0);
         self.row_to_col.resize(m, 0);
@@ -825,22 +823,49 @@ impl LuFactor {
             return Ok(0);
         }
 
-        // Borrow the workspaces so an interrupted build retains their allocations.
-        let col_rows = &mut self.ws_col_rows;
-        let col_vals = &mut self.ws_col_vals;
-        let row_cols = &mut self.ws_row_cols;
-        let u_col_rows = &mut self.ws_u_col_rows;
-        let u_col_vals = &mut self.ws_u_col_vals;
+        // Take the workspace out temporarily so `self.record_pivot` can borrow `&mut self`
+        // while keeping all workspace allocations persistent across rebuilds.
+        let mut ws = std::mem::take(&mut self.ws);
+        let result = self.build_core(
+            matrix,
+            base_index,
+            nonbase_index,
+            inverse_nonbase,
+            &mut clock,
+            &mut ws,
+        );
+        self.ws = ws;
+        let singular_count = result?;
+        self.u_pivot_count = m;
+        self.build_lr();
+        self.build_ur();
+        Ok(singular_count)
+    }
 
-        let col_deg = &mut self.ws_col_deg;
-        let row_deg = &mut self.ws_row_deg;
-        let col_buckets = &mut self.ws_col_buckets;
-        let row_buckets = &mut self.ws_row_buckets;
-        let row_pivoted = &mut self.ws_row_pivoted;
-        let col_pivoted = &mut self.ws_col_pivoted;
-        let work_pos = &mut self.ws_work_pos;
-        let sing_queue = &mut self.ws_sing_queue;
-        let piv_row = &mut self.ws_piv_row;
+    fn build_core(
+        &mut self,
+        matrix: &SparseMatrix,
+        base_index: &mut [usize],
+        nonbase_index: &mut [usize],
+        inverse_nonbase: &mut [i32],
+        clock: &mut DeadlineClock,
+        ws: &mut BuildWorkspace,
+    ) -> Result<usize, String> {
+        let m = self.num_row;
+        let col_rows = &mut ws.col_rows;
+        let col_vals = &mut ws.col_vals;
+        let row_cols = &mut ws.row_cols;
+        let u_col_rows = &mut ws.u_col_rows;
+        let u_col_vals = &mut ws.u_col_vals;
+        let col_deg = &mut ws.col_deg;
+        let row_deg = &mut ws.row_deg;
+        let col_buckets = &mut ws.col_buckets;
+        let row_buckets = &mut ws.row_buckets;
+        let row_pivoted = &mut ws.row_pivoted;
+        let col_pivoted = &mut ws.col_pivoted;
+        let work_pos = &mut ws.work_pos;
+        let sing_queue = &mut ws.sing_queue;
+        let piv_row = &mut ws.piv_row;
 
         col_deg.resize(m, 0);
         row_deg.resize(m, 0);
@@ -885,19 +910,19 @@ impl LuFactor {
         }
 
         if !sing_queue.is_empty() || row_deg.contains(&1) {
-            self.ws_counts.resize(m + 1, 0);
-            self.ws_counts[0] = 0;
+            ws.counts.resize(m + 1, 0);
+            ws.counts[0] = 0;
             for r in 0..m {
-                self.ws_counts[r + 1] = self.ws_counts[r] + row_deg[r] as usize;
+                ws.counts[r + 1] = ws.counts[r] + row_deg[r] as usize;
             }
-            let total_nnz = self.ws_counts[m];
-            self.ws_pos.resize(m, 0);
-            self.ws_pos.copy_from_slice(&self.ws_counts[..m]);
-            if self.ws_row_incidence.len() < total_nnz {
-                self.ws_row_incidence.resize(total_nnz, 0);
+            let total_nnz = ws.counts[m];
+            ws.pos.resize(m, 0);
+            ws.pos.copy_from_slice(&ws.counts[..m]);
+            if ws.row_incidence.len() < total_nnz {
+                ws.row_incidence.resize(total_nnz, 0);
             }
-            let ws_pos = self.ws_pos.as_mut_slice();
-            let ws_inc = self.ws_row_incidence.as_mut_slice();
+            let ws_pos = ws.pos.as_mut_slice();
+            let ws_inc = ws.row_incidence.as_mut_slice();
             for (c, &var) in base_index.iter().enumerate() {
                 clock.check()?;
                 let c_u32 = c as u32;
@@ -922,10 +947,7 @@ impl LuFactor {
         let mut step = 0usize;
         let mut singular_count = 0usize;
 
-        // ---------------------------------------------------------------------
         // Phase A: Deferred-compaction column-singleton peeling (zero fill, no L entries).
-        // Avoids O(nnz * m) linear scans on dense columns during triangular peeling!
-        // ---------------------------------------------------------------------
         while let Some(c_u32) = sing_queue.pop() {
             clock.check()?;
             let c_k = c_u32 as usize;
@@ -949,7 +971,8 @@ impl LuFactor {
                         self.u_value.push(value);
                     }
                 }
-                let Some((r_k, pivot_val)) = candidate.filter(|(_, v)| v.abs() >= self.abs_pivot_tol)
+                let Some((r_k, pivot_val)) =
+                    candidate.filter(|(_, v)| v.abs() >= self.abs_pivot_tol)
                 else {
                     self.u_index.truncate(u_start);
                     self.u_value.truncate(u_start);
@@ -964,24 +987,9 @@ impl LuFactor {
                 (r as u32, 1.0)
             };
             let r_k_usize = r_k as usize;
-            let step_u32 = step as u32;
-
-            self.l_pivot_index[step] = r_k;
-            self.l_pivot_lookup[r_k_usize] = step_u32;
-            self.u_pivot_index[step] = r_k as i32;
-            self.u_pivot_lookup[r_k_usize] = step_u32;
-            self.u_pivot_value[step] = pivot_val;
-            self.u_pivot_inv[step] = 1.0 / pivot_val;
-            self.col_to_row[c_k] = r_k;
-            self.row_to_col[r_k_usize] = c_u32;
-            if c_k != r_k_usize {
-                self.has_col_perm = true;
-            }
-
+            self.record_pivot(step, r_k_usize, c_k, pivot_val);
             self.u_start[step] = u_start;
             self.u_lastp[step] = self.u_index.len();
-
-            // Empty L column.
             self.l_start[step + 1] = self.l_index.len();
 
             col_pivoted[c_k] = 1;
@@ -990,9 +998,8 @@ impl LuFactor {
             row_deg[r_k_usize] = 0;
             step += 1;
 
-            // Decrement column degrees for active columns intersecting `r_k`.
-            let incident = self.ws_counts[r_k_usize]..self.ws_counts[r_k_usize + 1];
-            for &cc_u32 in &self.ws_row_incidence[incident] {
+            let incident = ws.counts[r_k_usize]..ws.counts[r_k_usize + 1];
+            for &cc_u32 in &ws.row_incidence[incident] {
                 let cc = cc_u32 as usize;
                 if col_pivoted[cc] == 0 {
                     let nd = col_deg[cc] - 1;
@@ -1004,9 +1011,8 @@ impl LuFactor {
             }
         }
 
-        // A peeled column has no entries in surviving rows. Their original
-        // degrees and row incidence lists are therefore still valid here.
-        let col_max = &mut self.ws_col_max;
+        // Phase B: Row-singleton peeling.
+        let col_max = &mut ws.col_max;
         if step < m {
             col_max.resize(m, -1.0);
             for (r, &degree) in row_deg.iter().enumerate() {
@@ -1027,8 +1033,8 @@ impl LuFactor {
                 if row_deg[r] != 1 {
                     continue;
                 }
-                let incident = self.ws_counts[r]..self.ws_counts[r + 1];
-                let &c_u32 = self.ws_row_incidence[incident]
+                let incident = ws.counts[r]..ws.counts[r + 1];
+                let &c_u32 = ws.row_incidence[incident]
                     .iter()
                     .find(|&&c| col_pivoted[c as usize] == 0)
                     .expect("singleton row has an active column");
@@ -1038,8 +1044,6 @@ impl LuFactor {
                 if pivot.abs() < self.abs_pivot_tol {
                     continue;
                 }
-                // Removing a row singleton cannot change any other active
-                // column, even if several candidates fail this threshold.
                 if col_max[c] < 0.0 {
                     col_max[c] = column
                         .entries()
@@ -1050,17 +1054,7 @@ impl LuFactor {
                     continue;
                 }
 
-                self.l_pivot_index[step] = r_u32;
-                self.l_pivot_lookup[r] = step as u32;
-                self.u_pivot_index[step] = r_u32 as i32;
-                self.u_pivot_lookup[r] = step as u32;
-                self.u_pivot_value[step] = pivot;
-                let inv = 1.0 / pivot;
-                self.u_pivot_inv[step] = inv;
-                self.col_to_row[c] = r_u32;
-                self.row_to_col[r] = c_u32;
-                self.has_col_perm |= c != r;
-
+                let inv = self.record_pivot(step, r, c, pivot);
                 self.u_start[step] = self.u_index.len();
                 for (i_u32, value) in column.entries() {
                     let i = i_u32 as usize;
@@ -1089,9 +1083,7 @@ impl LuFactor {
             }
 
             if step < m {
-                // -------------------------------------------------------------
                 // Phase C: Markowitz 2-core elimination with intrusive degree buckets.
-                // -------------------------------------------------------------
                 let rem = m - step;
                 col_buckets.reset(m, rem);
                 row_buckets.reset(m, rem);
@@ -1149,7 +1141,6 @@ impl LuFactor {
                 while step < m {
                     clock.check()?;
                     let remaining = m - step;
-                    // 1. Choose pivot (r_k, c_k, pivot_val).
                     let pivot = if singular_tail.is_some() {
                         PivotSearch::Singular
                     } else {
@@ -1166,7 +1157,7 @@ impl LuFactor {
                             col_buckets,
                             row_buckets,
                             eligible_rows.as_ref(),
-                            &mut clock,
+                            clock,
                         )
                     };
 
@@ -1183,14 +1174,11 @@ impl LuFactor {
                                 col_pivoted,
                                 self.abs_pivot_tol,
                                 self.relative_pivot_tol,
-                                &mut clock,
+                                clock,
                             )?);
                             continue;
                         }
                         PivotSearch::Singular => {
-                            // Rank deficiency: replace an unpivoted column with the slack of an unpivoted row.
-                            // All entries are below the absolute threshold. Slack
-                            // replacement can only delete entries from the core.
                             let (first_row, first_col) = singular_tail.unwrap_or((0, 0));
                             let r_k = (first_row..m).find(|&r| row_pivoted[r] == 0);
                             let c_k = (first_col..m).find(|&c| col_pivoted[c] == 0);
@@ -1200,7 +1188,6 @@ impl LuFactor {
                                     return Err("Internal error: no unpivoted row/col".to_string());
                                 }
                             };
-
                             singular_tail = Some((r_k + 1, c_k + 1));
                             let slack_var = matrix.num_col + r_k;
                             let old_var = base_index[c_k];
@@ -1209,7 +1196,7 @@ impl LuFactor {
                             {
                                 let nb_pos = inverse_nonbase[slack_var] as usize;
                                 if nb_pos < nonbase_index.len() {
-                                    self.ws_singular_replacements
+                                    ws.singular_replacements
                                         .push((nb_pos, nonbase_index[nb_pos]));
                                     nonbase_index[nb_pos] = old_var;
                                 }
@@ -1227,31 +1214,15 @@ impl LuFactor {
 
                     let r_k_u32 = r_k as u32;
                     let c_k_u32 = c_k as u32;
-                    let step_u32 = step as u32;
+                    let inv_piv = self.record_pivot(step, r_k, c_k, pivot_val);
 
-                    // 2. Record pivot metadata and permutation.
-                    self.l_pivot_index[step] = r_k_u32;
-                    self.l_pivot_lookup[r_k] = step_u32;
-                    self.u_pivot_index[step] = r_k as i32;
-                    self.u_pivot_lookup[r_k] = step_u32;
-                    self.u_pivot_value[step] = pivot_val;
-                    self.u_pivot_inv[step] = 1.0 / pivot_val;
-                    self.col_to_row[c_k] = r_k_u32;
-                    self.row_to_col[r_k] = c_k_u32;
-                    if c_k != r_k {
-                        self.has_col_perm = true;
-                    }
-
-                    // 3. Emit column `step` of U from `u_col_rows[c_k]`/`u_col_vals[c_k]`.
-                    let u_s = self.u_index.len();
-                    self.u_start[step] = u_s;
+                    self.u_start[step] = self.u_index.len();
                     self.u_index.extend_from_slice(&u_col_rows[c_k]);
                     self.u_value.extend_from_slice(&u_col_vals[c_k]);
                     self.u_lastp[step] = self.u_index.len();
                     u_col_rows[c_k].clear();
                     u_col_vals[c_k].clear();
 
-                    // 4. Remove c_k from column bucket and from row_cols of all its active rows.
                     let c_deg = col_deg[c_k] as usize;
                     if col_max[c_k] >= self.abs_pivot_tol {
                         col_buckets.remove(c_k_u32, c_deg);
@@ -1268,40 +1239,30 @@ impl LuFactor {
                     col_pivoted[c_k] = 1;
 
                     let l_col_start = self.l_index.len();
-                    let inv_piv = 1.0 / pivot_val;
-                    {
-                        let pcr = &col_rows[c_k];
-                        let pcv = &col_vals[c_k];
-                        for idx in 0..pcr.len() {
-                            clock.check()?;
-                            let i_u32 = pcr[idx];
-                            let i = i_u32 as usize;
-                            let val = pcv[idx];
-                            // Remove c_k from row_cols[i].
-                            if let Some(pos) = active_position(&row_cols[i], c_k_u32) {
-                                row_cols[i].swap_remove(pos);
-                                if i != r_k {
-                                    let old_d = row_deg[i] as usize;
-                                    row_buckets.remove(i_u32, old_d);
-                                    let new_d = old_d - 1;
-                                    row_deg[i] = new_d as u32;
-                                    row_buckets.insert(i_u32, new_d);
-                                    if let Some(index) = &mut eligible_rows {
-                                        index.move_row(i_u32, old_d, new_d);
-                                    }
-                                }
+                    for (&i_u32, &val) in col_rows[c_k].iter().zip(&col_vals[c_k]) {
+                        clock.check()?;
+                        let i = i_u32 as usize;
+                        if let Some(pos) = find_u32(&row_cols[i], c_k_u32) {
+                            row_cols[i].swap_remove(pos);
+                            if i != r_k {
+                                update_row_degree(
+                                    i_u32,
+                                    -1,
+                                    row_deg,
+                                    row_buckets,
+                                    &mut eligible_rows,
+                                );
                             }
-                            if !is_singular && i != r_k {
-                                let l_val = val * inv_piv;
-                                if l_val != 0.0 {
-                                    self.l_index.push(i_u32);
-                                    self.l_value.push(l_val);
-                                }
+                        }
+                        if !is_singular && i != r_k {
+                            let l_val = val * inv_piv;
+                            if l_val != 0.0 {
+                                self.l_index.push(i_u32);
+                                self.l_value.push(l_val);
                             }
                         }
                     }
                     let l_col_end = self.l_index.len();
-                    // Pack once for a wide pivot front; smaller fronts stay sparse.
                     let wide = l_col_end - l_col_start >= 32
                         && l_col_end - l_col_start + 1 == c_deg
                         && row_deg[r_k] >= 8;
@@ -1313,10 +1274,8 @@ impl LuFactor {
                     }
                     col_rows[c_k].clear();
                     col_vals[c_k].clear();
-
                     self.l_start[step + 1] = l_col_end;
 
-                    // 5. Remove r_k from row bucket and mark pivoted.
                     let r_deg = row_deg[r_k] as usize;
                     row_buckets.remove(r_k_u32, r_deg);
                     if let Some(index) = &mut eligible_rows {
@@ -1325,8 +1284,6 @@ impl LuFactor {
                     row_deg[r_k] = 0;
                     row_pivoted[r_k] = 1;
 
-                    // 6. Schur complement update on every remaining active column in row r_k.
-                    // Swap instead of take+drop so `row_cols[r_k]` and `piv_row` keep their capacities!
                     piv_row.clear();
                     std::mem::swap(&mut row_cols[r_k], piv_row);
                     let has_l = l_col_end > l_col_start;
@@ -1345,9 +1302,8 @@ impl LuFactor {
                             index.column::<false>(&col_rows[c], &col_vals[c], col_max[c], row_deg);
                         }
 
-                        // Extract and remove entry (r_k, u_val) from col_rows[c]/col_vals[c].
                         let mut u_val = 0.0;
-                        if let Some(pos) = active_position(&col_rows[c], r_k_u32) {
+                        if let Some(pos) = find_u32(&col_rows[c], r_k_u32) {
                             u_val = col_vals[c][pos];
                             col_rows[c].swap_remove(pos);
                             col_vals[c].swap_remove(pos);
@@ -1371,7 +1327,6 @@ impl LuFactor {
                                     for (idx, &r) in cr.iter().enumerate() {
                                         work_pos[r as usize] = idx as u32;
                                     }
-
                                     for l_k in l_col_start..l_col_end {
                                         let i_u32 = self.l_index[l_k];
                                         let i = i_u32 as usize;
@@ -1384,45 +1339,39 @@ impl LuFactor {
                                             cr.push(i_u32);
                                             cv.push(delta);
                                             row_cols[i].push(c_u32);
-                                            let old_rd = row_deg[i] as usize;
-                                            row_buckets.remove(i_u32, old_rd);
-                                            let new_rd = old_rd + 1;
-                                            row_deg[i] = new_rd as u32;
-                                            row_buckets.insert(i_u32, new_rd);
-                                            if let Some(index) = &mut eligible_rows {
-                                                index.move_row(i_u32, old_rd, new_rd);
-                                            }
+                                            update_row_degree(
+                                                i_u32,
+                                                1,
+                                                row_deg,
+                                                row_buckets,
+                                                &mut eligible_rows,
+                                            );
                                         }
                                     }
-
                                     for &r in cr.iter() {
                                         work_pos[r as usize] = NONE_U32;
                                     }
                                     col_max[c] = column_max(cv);
                                 }
 
-                                // Preserve swap-remove order on exact cancellations.
                                 if cv.contains(&0.0) {
                                     let mut idx = 0usize;
                                     while idx < cr.len() {
                                         clock.check()?;
                                         let r_u32 = cr[idx];
                                         let r = r_u32 as usize;
-                                        let v = cv[idx];
-                                        if v == 0.0 {
+                                        if cv[idx] == 0.0 {
                                             cr.swap_remove(idx);
                                             cv.swap_remove(idx);
-                                            if let Some(rpos) = active_position(&row_cols[r], c_u32)
-                                            {
+                                            if let Some(rpos) = find_u32(&row_cols[r], c_u32) {
                                                 row_cols[r].swap_remove(rpos);
-                                                let old_rd = row_deg[r] as usize;
-                                                row_buckets.remove(r_u32, old_rd);
-                                                let new_rd = old_rd - 1;
-                                                row_deg[r] = new_rd as u32;
-                                                row_buckets.insert(r_u32, new_rd);
-                                                if let Some(index) = &mut eligible_rows {
-                                                    index.move_row(r_u32, old_rd, new_rd);
-                                                }
+                                                update_row_degree(
+                                                    r_u32,
+                                                    -1,
+                                                    row_deg,
+                                                    row_buckets,
+                                                    &mut eligible_rows,
+                                                );
                                             }
                                         } else {
                                             idx += 1;
@@ -1449,15 +1398,6 @@ impl LuFactor {
                 }
             }
         }
-        self.u_pivot_count = m;
-
-        // 7. Build LR (row-wise transpose of L, indexed by pivot step k = l_pivot_lookup[row]).
-        self.build_lr();
-
-        // 8. Build UR (row-wise transpose of U, indexed by pivot step k = u_pivot_lookup[row])
-        // with small extra slack per row for fast in-place FT updates.
-        self.build_ur();
-
         Ok(singular_count)
     }
 
@@ -1485,10 +1425,10 @@ impl LuFactor {
             }
         }
 
-        self.ws_counts.resize(m, 0);
-        self.ws_counts[..m].fill(0);
+        self.ws.counts.resize(m, 0);
+        self.ws.counts[..m].fill(0);
         let l_lookup = self.l_pivot_lookup.as_slice();
-        let counts = self.ws_counts.as_mut_slice();
+        let counts = self.ws.counts.as_mut_slice();
         // SAFETY: All `l_index` entries and `l_lookup` values are `< m`.
         unsafe {
             for &row_i in &self.l_index {
@@ -1499,7 +1439,7 @@ impl LuFactor {
         self.lr_start.resize(m + 1, 0);
         self.lr_start[0] = 0;
         for k in 0..m {
-            let c = self.ws_counts[k];
+            let c = self.ws.counts[k];
             let s = self.lr_start[k];
             let e = s + c;
             self.lr_start[k + 1] = e;
@@ -1519,14 +1459,14 @@ impl LuFactor {
             self.lr_index.truncate(nnz);
             self.lr_value.truncate(nnz);
         }
-        self.ws_pos.resize(m, 0);
-        self.ws_pos[..m].copy_from_slice(&self.lr_start[..m]);
+        self.ws.pos.resize(m, 0);
+        self.ws.pos[..m].copy_from_slice(&self.lr_start[..m]);
 
         let l_index = self.l_index.as_slice();
         let l_value = self.l_value.as_slice();
         let lr_index = self.lr_index.as_mut_slice();
         let lr_value = self.lr_value.as_mut_slice();
-        let pos = self.ws_pos.as_mut_slice();
+        let pos = self.ws.pos.as_mut_slice();
         // SAFETY: `pos` sums to `nnz == lr_index.len() == lr_value.len()`, all indices `< m`.
         unsafe {
             for &span in &self.l_nonempty {
@@ -1555,13 +1495,13 @@ impl LuFactor {
                 self.u_col_nontrivial.push(k as u32);
             }
         }
-        self.ws_counts.resize(m, 0);
-        self.ws_counts[..m].fill(0);
+        self.ws.counts.resize(m, 0);
+        self.ws.counts[..m].fill(0);
         let u_lookup = self.u_pivot_lookup.as_slice();
         let u_start = self.u_start.as_slice();
         let u_lastp = self.u_lastp.as_slice();
         let u_index = self.u_index.as_slice();
-        let counts = self.ws_counts.as_mut_slice();
+        let counts = self.ws.counts.as_mut_slice();
         // SAFETY: All `u_index` entries and `u_lookup` values are `< m`.
         unsafe {
             for &step in &self.u_col_nontrivial {
@@ -1588,7 +1528,7 @@ impl LuFactor {
             let end = (base + 64).min(m);
             let mut word = 0u64;
             for k in base..end {
-                let cnt = self.ws_counts[k];
+                let cnt = self.ws.counts[k];
                 if cnt > 0 || self.u_pivot_value[k] != 1.0 {
                     word |= 1u64 << (k - base);
                 }
@@ -1648,162 +1588,143 @@ impl LuFactor {
         }
     }
 
+    #[inline]
+    pub(crate) fn has_col_perm(&self) -> bool {
+        self.has_col_perm
+    }
+
+    #[inline]
+    pub(crate) fn col_to_row(&self) -> &[u32] {
+        &self.col_to_row
+    }
+
+    /// Solve `B x = rhs` in-place for DSE weight update. When the U-solve uses
+    /// `SolveMode::Dense`, skips the full `O(m)` inverse column permutation and
+    /// index rebuild; returns `true` when callers must index via `col_to_row[r]`
+    /// and clear `rhs.array[..num_row]` directly.
+    pub fn ftran_dse(&mut self, rhs: &mut SparseVec, history_density: f64) -> bool {
+        self.ftran_core(rhs, None, history_density, true)
+    }
+
     /// Solve `B x = rhs` in-place.
     pub fn ftran(&mut self, rhs: &mut SparseVec, history_density: f64) {
-        if self.num_row == 0 || rhs.count == 0 {
-            return;
-        }
-        let mode_l = self.choose_mode_first(rhs.density(), history_density);
-        match mode_l {
-            SolveMode::HyperSparse => self.ftran_l_hyper(rhs),
-            SolveMode::Sparse => self.ftran_l_sparse(rhs),
-            SolveMode::Dense => self.ftran_l_dense(rhs),
-        }
-
-        let maintain_index_in_ft = mode_l != SolveMode::Dense;
-        self.ftran_ft(rhs, maintain_index_in_ft);
-
-        let mode_u = if mode_l == SolveMode::Dense {
-            SolveMode::Dense
-        } else {
-            self.choose_mode(rhs.density(), history_density)
-        };
-        match mode_u {
-            SolveMode::HyperSparse => {
-                self.ftran_u_hyper(rhs);
-                if self.has_col_perm {
-                    self.apply_perm_inv(rhs);
-                }
-            }
-            SolveMode::Sparse => {
-                self.ftran_u_sparse(rhs);
-                if self.has_col_perm {
-                    self.apply_perm_inv(rhs);
-                }
-            }
-            SolveMode::Dense => {
-                self.ftran_u_dense_values(rhs);
-                if self.has_col_perm {
-                    self.apply_perm_inv_and_reindex(rhs);
-                } else {
-                    reindex(rhs);
-                }
-            }
-        }
+        self.ftran_core(rhs, None, history_density, false);
     }
 
-    /// Solve `B^T y = rhs` in-place.
-    pub fn btran(&mut self, rhs: &mut SparseVec, history_density: f64) {
-        if self.num_row == 0 || rhs.count == 0 {
-            return;
-        }
-        if self.has_col_perm {
-            self.apply_perm_fwd(rhs);
-        }
-
-        let mode_u = self.choose_mode_first(rhs.density(), history_density);
-        match mode_u {
-            SolveMode::HyperSparse => self.btran_u_hyper(rhs),
-            SolveMode::Sparse => self.btran_u_sparse(rhs),
-            SolveMode::Dense => self.btran_u_dense(rhs),
-        }
-
-        let maintain_index_in_ft = mode_u != SolveMode::Dense;
-        self.btran_ft(rhs, maintain_index_in_ft);
-
-        let mode_l = if mode_u == SolveMode::Dense {
-            SolveMode::Dense
-        } else {
-            self.choose_mode(rhs.density(), history_density)
-        };
-        match mode_l {
-            SolveMode::HyperSparse => self.btran_l_hyper(rhs),
-            SolveMode::Sparse => self.btran_l_sparse(rhs),
-            SolveMode::Dense => self.btran_l_dense(rhs),
-        }
-    }
-
-    /// Solve `B x = rhs` in-place, also saving `mid = T_{s-1} ... T_0 L^-1 rhs`
-    /// so a subsequent Forrest-Tomlin update can reuse it without repeating `ftran_l + ftran_ft`.
+    /// Solve `B x = rhs` in-place, also saving `mid = T_{s-1} ... T_0 L^-1 rhs`.
     pub fn ftran_save_mid(
         &mut self,
         rhs: &mut SparseVec,
         mid: &mut SparseVec,
         history_density: f64,
     ) {
-        if self.num_row == 0 || rhs.count == 0 {
-            mid.clear();
-            return;
-        }
-        let mode_l = self.choose_mode_first(rhs.density(), history_density);
-        match mode_l {
+        self.ftran_core(rhs, Some(mid), history_density, false);
+    }
+
+    #[inline(always)]
+    fn ftran_l_dispatch(&mut self, rhs: &mut SparseVec, mode: SolveMode) {
+        match mode {
             SolveMode::HyperSparse => self.ftran_l_hyper(rhs),
             SolveMode::Sparse => self.ftran_l_sparse(rhs),
             SolveMode::Dense => self.ftran_l_dense(rhs),
         }
+    }
 
-        let maintain_index_in_ft = mode_l != SolveMode::Dense;
-        self.ftran_ft(rhs, maintain_index_in_ft);
-
-        save_intermediate(rhs, mid, mode_l);
-
+    fn ftran_core(
+        &mut self,
+        rhs: &mut SparseVec,
+        save_mid: Option<&mut SparseVec>,
+        history_density: f64,
+        dse_mode: bool,
+    ) -> bool {
+        if self.num_row == 0 || rhs.count == 0 {
+            if let Some(mid) = save_mid {
+                mid.clear();
+            }
+            return false;
+        }
+        let mode_l = self.choose_mode_first(rhs.density(), history_density);
+        self.ftran_l_dispatch(rhs, mode_l);
+        self.ftran_ft(rhs, mode_l != SolveMode::Dense);
+        if let Some(mid) = save_mid {
+            save_intermediate(rhs, mid, mode_l);
+        }
         let mode_u = if mode_l == SolveMode::Dense {
             SolveMode::Dense
         } else {
             self.choose_mode(rhs.density(), history_density)
         };
         match mode_u {
-            SolveMode::HyperSparse => {
-                self.ftran_u_hyper(rhs);
-                if self.has_col_perm {
-                    self.apply_perm_inv(rhs);
+            SolveMode::HyperSparse | SolveMode::Sparse => {
+                if mode_u == SolveMode::HyperSparse {
+                    self.ftran_u_hyper(rhs);
+                } else {
+                    self.ftran_u_sparse(rhs);
                 }
-            }
-            SolveMode::Sparse => {
-                self.ftran_u_sparse(rhs);
                 if self.has_col_perm {
-                    self.apply_perm_inv(rhs);
+                    self.apply_perm(rhs, false);
                 }
+                false
             }
             SolveMode::Dense => {
                 self.ftran_u_dense_values(rhs);
+                if dse_mode {
+                    rhs.count = rhs.array[..self.num_row]
+                        .iter()
+                        .filter(|&&v| v != 0.0)
+                        .count();
+                    return true;
+                }
                 if self.has_col_perm {
                     self.apply_perm_inv_and_reindex(rhs);
                 } else {
                     reindex(rhs);
                 }
+                false
             }
         }
     }
 
-    /// Solve `B^T y = rhs` in-place, also saving `u_out = U^-T Q rhs`
-    /// so a subsequent Forrest-Tomlin update can form the row-ETA directly without repeating `btran_u`.
+    /// Solve `B^T y = rhs` in-place.
+    pub fn btran(&mut self, rhs: &mut SparseVec, history_density: f64) {
+        self.btran_core(rhs, None, history_density);
+    }
+
+    /// Solve `B^T y = rhs` in-place, also saving `u_out = U^-T Q rhs`.
     pub fn btran_save_u(
         &mut self,
         rhs: &mut SparseVec,
         u_out: &mut SparseVec,
         history_density: f64,
     ) {
+        self.btran_core(rhs, Some(u_out), history_density);
+    }
+
+    fn btran_core(
+        &mut self,
+        rhs: &mut SparseVec,
+        save_u: Option<&mut SparseVec>,
+        history_density: f64,
+    ) {
         if self.num_row == 0 || rhs.count == 0 {
-            u_out.clear();
+            if let Some(u_out) = save_u {
+                u_out.clear();
+            }
             return;
         }
         if self.has_col_perm {
-            self.apply_perm_fwd(rhs);
+            self.apply_perm(rhs, true);
         }
-
         let mode_u = self.choose_mode_first(rhs.density(), history_density);
         match mode_u {
             SolveMode::HyperSparse => self.btran_u_hyper(rhs),
             SolveMode::Sparse => self.btran_u_sparse(rhs),
             SolveMode::Dense => self.btran_u_dense(rhs),
         }
-
-        save_intermediate(rhs, u_out, mode_u);
-
-        let maintain_index_in_ft = mode_u != SolveMode::Dense;
-        self.btran_ft(rhs, maintain_index_in_ft);
-
+        if let Some(u_out) = save_u {
+            save_intermediate(rhs, u_out, mode_u);
+        }
+        self.btran_ft(rhs, mode_u != SolveMode::Dense);
         let mode_l = if mode_u == SolveMode::Dense {
             SolveMode::Dense
         } else {
@@ -1872,14 +1793,9 @@ impl LuFactor {
         let p = p_u32 as usize;
         let p_logic = self.u_pivot_lookup[p] as usize;
 
-        // 1. Transform raw entering column `a_q` -> `a_bar = T_{s-1} ... T_0 L^-1 a_q`.
         if aq.count > 0 {
             let mode = self.choose_mode(aq.density(), 0.0);
-            match mode {
-                SolveMode::HyperSparse => self.ftran_l_hyper(aq),
-                SolveMode::Sparse => self.ftran_l_sparse(aq),
-                SolveMode::Dense => self.ftran_l_dense(aq),
-            }
+            self.ftran_l_dispatch(aq, mode);
             self.ftran_ft(aq, mode != SolveMode::Dense);
             if mode == SolveMode::Dense {
                 reindex(aq);
@@ -2030,20 +1946,19 @@ impl LuFactor {
     }
 
     fn remove_u_pivot(&mut self, p_u32: u32, p_logic: usize) {
-        // Delete row `p` entries from columns of U listed in UR[p_logic].
-        let ur_s = self.ur_start[p_logic];
-        let ur_e = self.ur_lastp[p_logic];
+        // Delete row `p` entries from U columns listed in UR[p_logic].
+        let (ur_s, ur_e) = (self.ur_start[p_logic], self.ur_lastp[p_logic]);
         for t in ur_s..ur_e {
-            let j = self.ur_index[t] as usize;
-            let k_j = self.u_pivot_lookup[j] as usize;
+            let k_j = self.u_pivot_lookup[self.ur_index[t] as usize] as usize;
             let us = self.u_start[k_j];
-            let ue = self.u_lastp[k_j];
-            if let Some(rel) = find_u32(&self.u_index[us..ue], p_u32) {
-                let pos = us + rel;
-                let last = ue - 1;
-                self.u_index[pos] = self.u_index[last];
-                self.u_value[pos] = self.u_value[last];
-                self.u_lastp[k_j] = last;
+            if delete_u_entry(
+                us,
+                &mut self.u_lastp[k_j],
+                &mut self.u_index,
+                &mut self.u_value,
+                p_u32,
+            ) {
+                let last = self.u_lastp[k_j];
                 self.u_meta[k_j].u_end = last as u32;
                 if last == us && self.u_pivot_value[k_j] == 1.0 {
                     self.u_col_stale += 1;
@@ -2051,20 +1966,19 @@ impl LuFactor {
             }
         }
 
-        // Delete column `p` entries from rows of UR listed in U[p_logic].
-        let u_s = self.u_start[p_logic];
-        let u_e = self.u_lastp[p_logic];
+        // Delete column `p` entries from UR rows listed in U[p_logic].
+        let (u_s, u_e) = (self.u_start[p_logic], self.u_lastp[p_logic]);
         for t in u_s..u_e {
-            let i = self.u_index[t] as usize;
-            let k_i = self.u_pivot_lookup[i] as usize;
+            let k_i = self.u_pivot_lookup[self.u_index[t] as usize] as usize;
             let rs = self.ur_start[k_i];
-            let re = self.ur_lastp[k_i];
-            if let Some(rel) = find_u32(&self.ur_index[rs..re], p_u32) {
-                let pos = rs + rel;
-                let last = re - 1;
-                self.ur_index[pos] = self.ur_index[last];
-                self.ur_value[pos] = self.ur_value[last];
-                self.ur_lastp[k_i] = last;
+            if delete_u_entry(
+                rs,
+                &mut self.ur_lastp[k_i],
+                &mut self.ur_index,
+                &mut self.ur_value,
+                p_u32,
+            ) {
+                let last = self.ur_lastp[k_i];
                 self.u_meta[k_i].ur_end = last as u32;
                 if last == rs && self.u_pivot_value[k_i] == 1.0 {
                     self.ur_nontrivial.remove(k_i);
@@ -2183,87 +2097,48 @@ impl LuFactor {
     // Column permutation helpers
     // -------------------------------------------------------------------------
 
-    /// Apply `v = Q * rhs` (`v[col_to_row[j]] = rhs[j]`).
-    fn apply_perm_fwd(&mut self, rhs: &mut SparseVec) {
+    /// Apply `Q * rhs` (`forward = true`) or `Q^T * rhs` (`forward = false`).
+    fn apply_perm(&mut self, rhs: &mut SparseVec, forward: bool) {
         let m = self.num_row;
+        let perm = if forward {
+            self.col_to_row.as_slice()
+        } else {
+            self.row_to_col.as_slice()
+        };
         assert!(rhs.array.len() >= m && rhs.index.len() >= m);
-        assert!(self.col_to_row.len() >= m && self.perm_idx.len() >= m && self.perm_val.len() >= m);
+        assert!(perm.len() >= m && self.perm_idx.len() >= m && self.perm_val.len() >= m);
         let arr = rhs.array.as_mut_slice();
         let idx = rhs.index.as_mut_slice();
-        let col_to_row = self.col_to_row.as_slice();
         let perm_idx = self.perm_idx.as_mut_slice();
         let perm_val = self.perm_val.as_mut_slice();
-        // SAFETY: All slices have length >= m, `col_to_row` is a permutation of `0..m`, and `idx[0..cnt] < m`.
+        // SAFETY: All slices have length >= m, `perm` is a permutation of `0..m`, and `idx[0..cnt] < m`.
         unsafe {
             if rhs.count * 4 < m {
                 let cnt = rhs.count;
                 for k in 0..cnt {
-                    let j = *idx.get_unchecked(k);
-                    debug_assert!(j < m);
-                    *perm_idx.get_unchecked_mut(k) = *col_to_row.get_unchecked(j);
-                    *perm_val.get_unchecked_mut(k) = *arr.get_unchecked(j);
-                    *arr.get_unchecked_mut(j) = 0.0;
+                    let src = *idx.get_unchecked(k);
+                    debug_assert!(src < m);
+                    *perm_idx.get_unchecked_mut(k) = *perm.get_unchecked(src);
+                    *perm_val.get_unchecked_mut(k) = *arr.get_unchecked(src);
+                    *arr.get_unchecked_mut(src) = 0.0;
                 }
                 for k in 0..cnt {
-                    let r = *perm_idx.get_unchecked(k) as usize;
-                    debug_assert!(r < m);
-                    *arr.get_unchecked_mut(r) = *perm_val.get_unchecked(k);
-                    *idx.get_unchecked_mut(k) = r;
+                    let dst = *perm_idx.get_unchecked(k) as usize;
+                    debug_assert!(dst < m);
+                    *arr.get_unchecked_mut(dst) = *perm_val.get_unchecked(k);
+                    *idx.get_unchecked_mut(k) = dst;
                 }
             } else {
                 perm_val[..m].copy_from_slice(&arr[..m]);
-                for j in 0..m {
-                    let r = *col_to_row.get_unchecked(j) as usize;
-                    debug_assert!(r < m);
-                    *arr.get_unchecked_mut(r) = *perm_val.get_unchecked(j);
+                for src in 0..m {
+                    let dst = *perm.get_unchecked(src) as usize;
+                    debug_assert!(dst < m);
+                    *arr.get_unchecked_mut(dst) = *perm_val.get_unchecked(src);
                 }
                 for k in 0..rhs.count {
-                    let j = *idx.get_unchecked(k);
-                    debug_assert!(j < m);
-                    *idx.get_unchecked_mut(k) = *col_to_row.get_unchecked(j) as usize;
-                }
-            }
-        }
-    }
-
-    /// Apply `x = Q^T * rhs` (`x[row_to_col[r]] = rhs[r]`).
-    fn apply_perm_inv(&mut self, rhs: &mut SparseVec) {
-        let m = self.num_row;
-        assert!(rhs.array.len() >= m && rhs.index.len() >= m);
-        assert!(self.row_to_col.len() >= m && self.perm_idx.len() >= m && self.perm_val.len() >= m);
-        let arr = rhs.array.as_mut_slice();
-        let idx = rhs.index.as_mut_slice();
-        let row_to_col = self.row_to_col.as_slice();
-        let perm_idx = self.perm_idx.as_mut_slice();
-        let perm_val = self.perm_val.as_mut_slice();
-        // SAFETY: All slices have length >= m, `row_to_col` is a permutation of `0..m`, and `idx[0..cnt] < m`.
-        unsafe {
-            if rhs.count * 4 < m {
-                let cnt = rhs.count;
-                for k in 0..cnt {
-                    let r = *idx.get_unchecked(k);
-                    debug_assert!(r < m);
-                    *perm_idx.get_unchecked_mut(k) = *row_to_col.get_unchecked(r);
-                    *perm_val.get_unchecked_mut(k) = *arr.get_unchecked(r);
-                    *arr.get_unchecked_mut(r) = 0.0;
-                }
-                for k in 0..cnt {
-                    let j = *perm_idx.get_unchecked(k) as usize;
-                    debug_assert!(j < m);
-                    *arr.get_unchecked_mut(j) = *perm_val.get_unchecked(k);
-                    *idx.get_unchecked_mut(k) = j;
-                }
-            } else {
-                perm_val[..m].copy_from_slice(&arr[..m]);
-                for r in 0..m {
-                    let j = *row_to_col.get_unchecked(r) as usize;
-                    debug_assert!(j < m);
-                    *arr.get_unchecked_mut(j) = *perm_val.get_unchecked(r);
-                }
-                for k in 0..rhs.count {
-                    let r = *idx.get_unchecked(k);
-                    debug_assert!(r < m);
-                    *idx.get_unchecked_mut(k) = *row_to_col.get_unchecked(r) as usize;
+                    let src = *idx.get_unchecked(k);
+                    debug_assert!(src < m);
+                    *idx.get_unchecked_mut(k) = *perm.get_unchecked(src) as usize;
                 }
             }
         }
@@ -2316,65 +2191,34 @@ impl LuFactor {
     }
 
     fn ftran_l_sparse(&self, rhs: &mut SparseVec) {
-        mark_support(rhs);
-        for &span in &self.l_nonempty {
-            let p = span.pivot as usize;
-            let x = rhs.array[p];
-            if x != 0.0 {
-                for t in span.start as usize..span.end as usize {
-                    scatter(rhs, self.l_index[t] as usize, x * self.l_value[t]);
-                }
-            }
-        }
-        compact_support(rhs);
+        sparse_tri_unit(
+            rhs,
+            self.l_nonempty.iter().copied(),
+            &self.l_index,
+            &self.l_value,
+        );
     }
 
     fn ftran_l_dense(&self, rhs: &mut SparseVec) {
         if self.l_nonempty.is_empty() {
             return;
         }
-        let m = self.num_row;
-        assert!(rhs.array.len() >= m);
+        assert!(rhs.array.len() >= self.num_row);
         assert_eq!(self.l_index.len(), self.l_value.len());
-
         let arr = rhs.array.as_mut_slice();
-        let l_index = self.l_index.as_slice();
-        let l_value = self.l_value.as_slice();
-
-        // SAFETY: Every `span` in `l_nonempty` satisfies `span.pivot < m`,
-        // `span.end <= l_index.len() == l_value.len()`, and `l_index[t] < m` with distinct rows per column.
+        // SAFETY: Every `span` satisfies `span.pivot < m`, `span.end <= l_index.len()`, distinct rows.
         unsafe {
             for &span in &self.l_nonempty {
-                let p = span.pivot as usize;
-                debug_assert!(p < m);
-                let val = *arr.get_unchecked(p);
+                let val = *arr.get_unchecked(span.pivot as usize);
                 if val != 0.0 {
-                    let mut t = span.start as usize;
-                    let end = span.end as usize;
-                    while t + 4 <= end {
-                        let r0 = *l_index.get_unchecked(t) as usize;
-                        let r1 = *l_index.get_unchecked(t + 1) as usize;
-                        let r2 = *l_index.get_unchecked(t + 2) as usize;
-                        let r3 = *l_index.get_unchecked(t + 3) as usize;
-                        debug_assert!(
-                            r0 != r1 && r0 != r2 && r0 != r3 && r1 != r2 && r1 != r3 && r2 != r3
-                        );
-                        let a0 = *arr.get_unchecked(r0) - val * *l_value.get_unchecked(t);
-                        let a1 = *arr.get_unchecked(r1) - val * *l_value.get_unchecked(t + 1);
-                        let a2 = *arr.get_unchecked(r2) - val * *l_value.get_unchecked(t + 2);
-                        let a3 = *arr.get_unchecked(r3) - val * *l_value.get_unchecked(t + 3);
-                        *arr.get_unchecked_mut(r0) = a0;
-                        *arr.get_unchecked_mut(r1) = a1;
-                        *arr.get_unchecked_mut(r2) = a2;
-                        *arr.get_unchecked_mut(r3) = a3;
-                        t += 4;
-                    }
-                    while t < end {
-                        let row = *l_index.get_unchecked(t) as usize;
-                        debug_assert!(row < m);
-                        *arr.get_unchecked_mut(row) -= val * *l_value.get_unchecked(t);
-                        t += 1;
-                    }
+                    scatter_sub_u4(
+                        arr,
+                        &self.l_index,
+                        &self.l_value,
+                        span.start as usize,
+                        span.end as usize,
+                        val,
+                    );
                 }
             }
         }
@@ -2415,93 +2259,40 @@ impl LuFactor {
             compact_support(rhs);
             return;
         }
-        let m = self.num_row;
-        assert!(rhs.array.len() >= m);
-        assert!(self.pf_start.len() > num_ft);
-        assert_eq!(self.pf_index.len(), self.pf_value.len());
-
-        let arr = rhs.array.as_mut_slice();
-        let pf_piv = self.pf_pivot_index.as_slice();
-        let pf_start = self.pf_start.as_slice();
-        let pf_index = self.pf_index.as_slice();
-        let pf_value = self.pf_value.as_slice();
-
-        if !maintain_index {
-            // SAFETY: `pf_piv[t] < m`, `pf_index[k] < m`, `pf_start[t+1] <= pf_index.len()`.
-            unsafe {
-                let mut start = *pf_start.get_unchecked(0);
-                for t in 0..num_ft {
-                    let end = *pf_start.get_unchecked(t + 1);
-                    let mut dot0 = 0.0;
-                    let mut dot1 = 0.0;
-                    let mut dot2 = 0.0;
-                    let mut dot3 = 0.0;
-                    let mut k = start;
-                    while k + 4 <= end {
-                        let r0 = *pf_index.get_unchecked(k) as usize;
-                        let r1 = *pf_index.get_unchecked(k + 1) as usize;
-                        let r2 = *pf_index.get_unchecked(k + 2) as usize;
-                        let r3 = *pf_index.get_unchecked(k + 3) as usize;
-                        dot0 += *pf_value.get_unchecked(k) * *arr.get_unchecked(r0);
-                        dot1 += *pf_value.get_unchecked(k + 1) * *arr.get_unchecked(r1);
-                        dot2 += *pf_value.get_unchecked(k + 2) * *arr.get_unchecked(r2);
-                        dot3 += *pf_value.get_unchecked(k + 3) * *arr.get_unchecked(r3);
-                        k += 4;
-                    }
-                    let mut dot = (dot0 + dot1) + (dot2 + dot3);
-                    while k < end {
-                        let row = *pf_index.get_unchecked(k) as usize;
-                        dot += *pf_value.get_unchecked(k) * *arr.get_unchecked(row);
-                        k += 1;
-                    }
-                    if dot != 0.0 {
-                        let p = *pf_piv.get_unchecked(t) as usize;
-                        *arr.get_unchecked_mut(p) -= dot;
-                    }
-                    start = end;
-                }
-            }
-            return;
+        if maintain_index {
+            self.ftran_ft_scan::<true>(rhs);
+        } else {
+            self.ftran_ft_scan::<false>(rhs);
         }
+    }
 
-        assert!(rhs.index.len() >= m && rhs.marks.len() >= m);
+    fn ftran_ft_scan<const MAINTAIN_INDEX: bool>(&self, rhs: &mut SparseVec) {
+        let num_ft = self.pf_pivot_index.len();
+        let m = self.num_row;
+        assert!(rhs.array.len() >= m && self.pf_start.len() > num_ft);
+        assert_eq!(self.pf_index.len(), self.pf_value.len());
+        if MAINTAIN_INDEX {
+            assert!(rhs.index.len() >= m && rhs.marks.len() >= m);
+        }
+        let arr = rhs.array.as_mut_slice();
         let marks = rhs.marks.as_mut_slice();
         let idx = rhs.index.as_mut_slice();
         let mut cnt = rhs.count;
-        // SAFETY: `idx[0..cnt] < m`, `marks.len() >= m`, each `p < m` added at most once (`cnt <= m`).
+        // SAFETY: `pf_piv[t] < m`, `pf_index[k] < m`, `pf_start[t+1] <= pf_index.len()`.
         unsafe {
-            for k in 0..cnt {
-                *marks.get_unchecked_mut(*idx.get_unchecked(k)) = 1;
+            if MAINTAIN_INDEX {
+                for k in 0..cnt {
+                    *marks.get_unchecked_mut(*idx.get_unchecked(k)) = 1;
+                }
             }
-            let mut start = *pf_start.get_unchecked(0);
+            let mut start = *self.pf_start.get_unchecked(0);
             for t in 0..num_ft {
-                let end = *pf_start.get_unchecked(t + 1);
-                let mut dot0 = 0.0;
-                let mut dot1 = 0.0;
-                let mut dot2 = 0.0;
-                let mut dot3 = 0.0;
-                let mut k = start;
-                while k + 4 <= end {
-                    let r0 = *pf_index.get_unchecked(k) as usize;
-                    let r1 = *pf_index.get_unchecked(k + 1) as usize;
-                    let r2 = *pf_index.get_unchecked(k + 2) as usize;
-                    let r3 = *pf_index.get_unchecked(k + 3) as usize;
-                    dot0 += *pf_value.get_unchecked(k) * *arr.get_unchecked(r0);
-                    dot1 += *pf_value.get_unchecked(k + 1) * *arr.get_unchecked(r1);
-                    dot2 += *pf_value.get_unchecked(k + 2) * *arr.get_unchecked(r2);
-                    dot3 += *pf_value.get_unchecked(k + 3) * *arr.get_unchecked(r3);
-                    k += 4;
-                }
-                let mut dot = (dot0 + dot1) + (dot2 + dot3);
-                while k < end {
-                    let row = *pf_index.get_unchecked(k) as usize;
-                    dot += *pf_value.get_unchecked(k) * *arr.get_unchecked(row);
-                    k += 1;
-                }
+                let end = *self.pf_start.get_unchecked(t + 1);
+                let dot = dot_gather_u4(arr, &self.pf_index, &self.pf_value, start, end);
                 if dot != 0.0 {
-                    let p = *pf_piv.get_unchecked(t) as usize;
+                    let p = *self.pf_pivot_index.get_unchecked(t) as usize;
                     *arr.get_unchecked_mut(p) -= dot;
-                    if *marks.get_unchecked(p) == 0 {
+                    if MAINTAIN_INDEX && *marks.get_unchecked(p) == 0 {
                         *marks.get_unchecked_mut(p) = 1;
                         *idx.get_unchecked_mut(cnt) = p;
                         cnt += 1;
@@ -2509,11 +2300,13 @@ impl LuFactor {
                 }
                 start = end;
             }
-            for k in 0..cnt {
-                *marks.get_unchecked_mut(*idx.get_unchecked(k)) = 0;
+            if MAINTAIN_INDEX {
+                for k in 0..cnt {
+                    *marks.get_unchecked_mut(*idx.get_unchecked(k)) = 0;
+                }
+                rhs.count = cnt;
             }
         }
-        rhs.count = cnt;
     }
 
     // -------------------------------------------------------------------------
@@ -2538,44 +2331,14 @@ impl LuFactor {
     }
 
     fn ftran_u_sparse(&self, rhs: &mut SparseVec) {
-        let m = self.num_row;
-        assert!(rhs.array.len() >= m && rhs.index.len() >= m && rhs.marks.len() >= m);
-        assert_eq!(self.u_index.len(), self.u_value.len());
-        mark_support(rhs);
-        let arr = rhs.array.as_mut_slice();
-        let idx = rhs.index.as_mut_slice();
-        let marks = rhs.marks.as_mut_slice();
-        let mut cnt = rhs.count;
-        let u_meta = self.u_meta.as_slice();
-        let u_index = self.u_index.as_slice();
-        let u_value = self.u_value.as_slice();
-        for &step in self.u_col_nontrivial.iter().rev() {
-            let meta = u_meta[step as usize];
-            if meta.pivot < 0 {
-                continue;
-            }
-            let p = meta.pivot as usize;
-            let val = arr[p];
-            if val != 0.0 {
-                let x = val * meta.inv;
-                arr[p] = x;
-                if x != 0.0 {
-                    let start = meta.u_start as usize;
-                    let end = meta.u_end as usize;
-                    for (&row_u32, &u_val) in u_index[start..end].iter().zip(&u_value[start..end]) {
-                        let row = row_u32 as usize;
-                        arr[row] -= x * u_val;
-                        if marks[row] == 0 {
-                            marks[row] = 1;
-                            idx[cnt] = row;
-                            cnt += 1;
-                        }
-                    }
-                }
-            }
-        }
-        rhs.count = cnt;
-        compact_support(rhs);
+        sparse_tri_u::<false>(
+            self.num_row,
+            rhs,
+            self.u_col_nontrivial.iter().rev().map(|&s| s as usize),
+            &self.u_meta,
+            &self.u_index,
+            &self.u_value,
+        );
     }
 
     fn ftran_u_dense(&self, rhs: &mut SparseVec) {
@@ -2584,22 +2347,13 @@ impl LuFactor {
     }
 
     fn ftran_u_dense_values(&self, rhs: &mut SparseVec) {
-        let m = self.num_row;
-        let upc = self.u_pivot_count;
-        assert!(rhs.array.len() >= m);
-        assert!(self.u_meta.len() >= upc);
+        assert!(rhs.array.len() >= self.num_row && self.u_meta.len() >= self.u_pivot_count);
         assert_eq!(self.u_index.len(), self.u_value.len());
-
         let arr = rhs.array.as_mut_slice();
-        let u_meta = self.u_meta.as_slice();
-        let u_index = self.u_index.as_slice();
-        let u_value = self.u_value.as_slice();
-
-        // SAFETY: Every `k` in `u_col_nontrivial` satisfies `k < upc`, non-negative `u_meta[k].pivot < m`,
-        // `u_index[t] < m` with distinct row indices per column, `u_meta[k].u_end <= u_index.len()`.
+        // SAFETY: Valid `u_meta` indices and distinct row indices per column.
         unsafe {
             for &k_u32 in self.u_col_nontrivial.iter().rev() {
-                let meta = *u_meta.get_unchecked(k_u32 as usize);
+                let meta = *self.u_meta.get_unchecked(k_u32 as usize);
                 if meta.pivot < 0 {
                     continue;
                 }
@@ -2608,31 +2362,14 @@ impl LuFactor {
                 if val != 0.0 {
                     let x = val * meta.inv;
                     *arr.get_unchecked_mut(p) = x;
-                    let mut t = meta.u_start as usize;
-                    let end = meta.u_end as usize;
-                    while t + 4 <= end {
-                        let r0 = *u_index.get_unchecked(t) as usize;
-                        let r1 = *u_index.get_unchecked(t + 1) as usize;
-                        let r2 = *u_index.get_unchecked(t + 2) as usize;
-                        let r3 = *u_index.get_unchecked(t + 3) as usize;
-                        debug_assert!(
-                            r0 != r1 && r0 != r2 && r0 != r3 && r1 != r2 && r1 != r3 && r2 != r3
-                        );
-                        let a0 = *arr.get_unchecked(r0) - x * *u_value.get_unchecked(t);
-                        let a1 = *arr.get_unchecked(r1) - x * *u_value.get_unchecked(t + 1);
-                        let a2 = *arr.get_unchecked(r2) - x * *u_value.get_unchecked(t + 2);
-                        let a3 = *arr.get_unchecked(r3) - x * *u_value.get_unchecked(t + 3);
-                        *arr.get_unchecked_mut(r0) = a0;
-                        *arr.get_unchecked_mut(r1) = a1;
-                        *arr.get_unchecked_mut(r2) = a2;
-                        *arr.get_unchecked_mut(r3) = a3;
-                        t += 4;
-                    }
-                    while t < end {
-                        let row = *u_index.get_unchecked(t) as usize;
-                        *arr.get_unchecked_mut(row) -= x * *u_value.get_unchecked(t);
-                        t += 1;
-                    }
+                    scatter_sub_u4(
+                        arr,
+                        &self.u_index,
+                        &self.u_value,
+                        meta.u_start as usize,
+                        meta.u_end as usize,
+                        x,
+                    );
                 }
             }
         }
@@ -2661,63 +2398,23 @@ impl LuFactor {
     }
 
     fn btran_u_sparse(&self, rhs: &mut SparseVec) {
-        let m = self.num_row;
-        assert!(rhs.array.len() >= m && rhs.index.len() >= m && rhs.marks.len() >= m);
-        assert_eq!(self.ur_index.len(), self.ur_value.len());
-        mark_support(rhs);
-        let arr = rhs.array.as_mut_slice();
-        let idx = rhs.index.as_mut_slice();
-        let marks = rhs.marks.as_mut_slice();
-        let mut cnt = rhs.count;
-        let u_meta = self.u_meta.as_slice();
-        let ur_index = self.ur_index.as_slice();
-        let ur_value = self.ur_value.as_slice();
-        for k in self.ur_nontrivial.iter() {
-            let meta = u_meta[k];
-            if meta.pivot < 0 {
-                continue;
-            }
-            let p = meta.pivot as usize;
-            let val = arr[p];
-            if val != 0.0 {
-                let x = val * meta.inv;
-                arr[p] = x;
-                if x != 0.0 {
-                    let start = meta.ur_start as usize;
-                    let end = meta.ur_end as usize;
-                    for (&row_u32, &u_val) in ur_index[start..end].iter().zip(&ur_value[start..end])
-                    {
-                        let row = row_u32 as usize;
-                        arr[row] -= x * u_val;
-                        if marks[row] == 0 {
-                            marks[row] = 1;
-                            idx[cnt] = row;
-                            cnt += 1;
-                        }
-                    }
-                }
-            }
-        }
-        rhs.count = cnt;
-        compact_support(rhs);
+        sparse_tri_u::<true>(
+            self.num_row,
+            rhs,
+            self.ur_nontrivial.iter(),
+            &self.u_meta,
+            &self.ur_index,
+            &self.ur_value,
+        );
     }
 
     fn btran_u_dense(&self, rhs: &mut SparseVec) {
-        let m = self.num_row;
-        let upc = self.u_pivot_count;
-        assert!(rhs.array.len() >= m);
-        assert!(self.u_meta.len() >= upc);
+        assert!(rhs.array.len() >= self.num_row && self.u_meta.len() >= self.u_pivot_count);
         assert_eq!(self.ur_index.len(), self.ur_value.len());
-
         let arr = rhs.array.as_mut_slice();
-        let u_meta = self.u_meta.as_slice();
-        let ur_index = self.ur_index.as_slice();
-        let ur_value = self.ur_value.as_slice();
-
         let words = self.ur_nontrivial.words.as_slice();
         let summary = self.ur_nontrivial.summary.as_slice();
-        // SAFETY: Non-negative `u_meta[k].pivot < m`, `ur_index[t] < m` with distinct col indices per row,
-        // `u_meta[k].ur_end <= ur_index.len()`, every set bit in `summary`/`words` maps to a valid `k < upc`.
+        // SAFETY: Every set bit in `summary`/`words` maps to a valid `k < u_pivot_count` with distinct col indices.
         unsafe {
             for (sblock, &sword_init) in summary.iter().enumerate() {
                 let mut sword = sword_init;
@@ -2730,7 +2427,7 @@ impl LuFactor {
                     while word != 0 {
                         let bit = word.trailing_zeros() as usize;
                         word &= word - 1;
-                        let meta = *u_meta.get_unchecked(base + bit);
+                        let meta = *self.u_meta.get_unchecked(base + bit);
                         if meta.pivot < 0 {
                             continue;
                         }
@@ -2739,39 +2436,14 @@ impl LuFactor {
                         if val != 0.0 {
                             let x = val * meta.inv;
                             *arr.get_unchecked_mut(p) = x;
-                            let mut t = meta.ur_start as usize;
-                            let end = meta.ur_end as usize;
-                            while t + 4 <= end {
-                                let c0 = *ur_index.get_unchecked(t) as usize;
-                                let c1 = *ur_index.get_unchecked(t + 1) as usize;
-                                let c2 = *ur_index.get_unchecked(t + 2) as usize;
-                                let c3 = *ur_index.get_unchecked(t + 3) as usize;
-                                debug_assert!(
-                                    c0 != c1
-                                        && c0 != c2
-                                        && c0 != c3
-                                        && c1 != c2
-                                        && c1 != c3
-                                        && c2 != c3
-                                );
-                                let a0 = *arr.get_unchecked(c0) - x * *ur_value.get_unchecked(t);
-                                let a1 =
-                                    *arr.get_unchecked(c1) - x * *ur_value.get_unchecked(t + 1);
-                                let a2 =
-                                    *arr.get_unchecked(c2) - x * *ur_value.get_unchecked(t + 2);
-                                let a3 =
-                                    *arr.get_unchecked(c3) - x * *ur_value.get_unchecked(t + 3);
-                                *arr.get_unchecked_mut(c0) = a0;
-                                *arr.get_unchecked_mut(c1) = a1;
-                                *arr.get_unchecked_mut(c2) = a2;
-                                *arr.get_unchecked_mut(c3) = a3;
-                                t += 4;
-                            }
-                            while t < end {
-                                let col = *ur_index.get_unchecked(t) as usize;
-                                *arr.get_unchecked_mut(col) -= x * *ur_value.get_unchecked(t);
-                                t += 1;
-                            }
+                            scatter_sub_u4(
+                                arr,
+                                &self.ur_index,
+                                &self.ur_value,
+                                meta.ur_start as usize,
+                                meta.ur_end as usize,
+                                x,
+                            );
                         }
                     }
                 }
@@ -2814,79 +2486,39 @@ impl LuFactor {
             return;
         }
         let m = self.num_row;
-        assert!(rhs.array.len() >= m);
-        assert!(self.pf_start.len() > num_ft);
+        assert!(rhs.array.len() >= m && self.pf_start.len() > num_ft);
         assert_eq!(self.pf_index.len(), self.pf_value.len());
-
         let arr = rhs.array.as_mut_slice();
-        let pf_piv = self.pf_pivot_index.as_slice();
-        let pf_start = self.pf_start.as_slice();
-        let pf_index = self.pf_index.as_slice();
-        let pf_value = self.pf_value.as_slice();
-
         if !maintain_index {
-            // SAFETY: `pf_piv[t] < m`, `pf_index[k] < m` with distinct entries per ETA, `pf_start[t+1] <= pf_index.len()`.
+            // SAFETY: `pf_piv[t] < m`, `pf_index[k] < m` with distinct entries per ETA.
             unsafe {
-                let mut end = *pf_start.get_unchecked(num_ft);
+                let mut end = *self.pf_start.get_unchecked(num_ft);
                 for t in (0..num_ft).rev() {
-                    let start = *pf_start.get_unchecked(t);
-                    let p = *pf_piv.get_unchecked(t) as usize;
-                    let val = *arr.get_unchecked(p);
+                    let start = *self.pf_start.get_unchecked(t);
+                    let val = *arr.get_unchecked(*self.pf_pivot_index.get_unchecked(t) as usize);
                     if val != 0.0 {
-                        let mut k = start;
-                        while k + 4 <= end {
-                            let j0 = *pf_index.get_unchecked(k) as usize;
-                            let j1 = *pf_index.get_unchecked(k + 1) as usize;
-                            let j2 = *pf_index.get_unchecked(k + 2) as usize;
-                            let j3 = *pf_index.get_unchecked(k + 3) as usize;
-                            debug_assert!(
-                                j0 != j1
-                                    && j0 != j2
-                                    && j0 != j3
-                                    && j1 != j2
-                                    && j1 != j3
-                                    && j2 != j3
-                            );
-                            let a0 = *arr.get_unchecked(j0) - val * *pf_value.get_unchecked(k);
-                            let a1 = *arr.get_unchecked(j1) - val * *pf_value.get_unchecked(k + 1);
-                            let a2 = *arr.get_unchecked(j2) - val * *pf_value.get_unchecked(k + 2);
-                            let a3 = *arr.get_unchecked(j3) - val * *pf_value.get_unchecked(k + 3);
-                            *arr.get_unchecked_mut(j0) = a0;
-                            *arr.get_unchecked_mut(j1) = a1;
-                            *arr.get_unchecked_mut(j2) = a2;
-                            *arr.get_unchecked_mut(j3) = a3;
-                            k += 4;
-                        }
-                        while k < end {
-                            let j = *pf_index.get_unchecked(k) as usize;
-                            *arr.get_unchecked_mut(j) -= val * *pf_value.get_unchecked(k);
-                            k += 1;
-                        }
+                        scatter_sub_u4(arr, &self.pf_index, &self.pf_value, start, end, val);
                     }
                     end = start;
                 }
             }
             return;
         }
-
         assert!(rhs.index.len() >= m && rhs.marks.len() >= m);
         let marks = rhs.marks.as_mut_slice();
         let idx = rhs.index.as_mut_slice();
         let mut cnt = rhs.count;
-        // SAFETY: `idx[0..cnt] < m`, `marks.len() >= m`, each `j < m` added at most once (`cnt <= m`).
+        // SAFETY: `idx[0..cnt] < m`, `marks.len() >= m`, each `j < m` added at most once.
         unsafe {
             for k in 0..cnt {
                 *marks.get_unchecked_mut(*idx.get_unchecked(k)) = 1;
             }
             for t in (0..num_ft).rev() {
-                let p = *pf_piv.get_unchecked(t) as usize;
-                let val = *arr.get_unchecked(p);
+                let val = *arr.get_unchecked(*self.pf_pivot_index.get_unchecked(t) as usize);
                 if val != 0.0 {
-                    let start = *pf_start.get_unchecked(t);
-                    let end = *pf_start.get_unchecked(t + 1);
-                    for k in start..end {
-                        let j = *pf_index.get_unchecked(k) as usize;
-                        *arr.get_unchecked_mut(j) -= val * *pf_value.get_unchecked(k);
+                    for k in *self.pf_start.get_unchecked(t)..*self.pf_start.get_unchecked(t + 1) {
+                        let j = *self.pf_index.get_unchecked(k) as usize;
+                        *arr.get_unchecked_mut(j) -= val * *self.pf_value.get_unchecked(k);
                         if *marks.get_unchecked(j) == 0 {
                             *marks.get_unchecked_mut(j) = 1;
                             *idx.get_unchecked_mut(cnt) = j;
@@ -2921,64 +2553,206 @@ impl LuFactor {
     }
 
     fn btran_l_sparse(&self, rhs: &mut SparseVec) {
-        mark_support(rhs);
-        for &span in self.lr_nonempty.iter().rev() {
-            let p = span.pivot as usize;
-            let x = rhs.array[p];
-            if x != 0.0 {
-                for t in span.start as usize..span.end as usize {
-                    scatter(rhs, self.lr_index[t] as usize, x * self.lr_value[t]);
-                }
-            }
-        }
-        compact_support(rhs);
+        sparse_tri_unit(
+            rhs,
+            self.lr_nonempty.iter().rev().copied(),
+            &self.lr_index,
+            &self.lr_value,
+        );
     }
 
     fn btran_l_dense(&self, rhs: &mut SparseVec) {
-        let m = self.num_row;
-        assert!(rhs.array.len() >= m && rhs.index.len() >= m);
+        assert!(rhs.array.len() >= self.num_row && rhs.index.len() >= self.num_row);
         assert_eq!(self.lr_index.len(), self.lr_value.len());
-
         let arr = rhs.array.as_mut_slice();
-        let lr_index = self.lr_index.as_slice();
-        let lr_value = self.lr_value.as_slice();
-
-        // SAFETY: Every `span` in `lr_nonempty` satisfies `span.pivot < m`,
-        // `span.end <= lr_index.len() == lr_value.len()`, and `lr_index[t] < m` with distinct cols per row.
+        // SAFETY: Every `span` satisfies `span.pivot < m`, `span.end <= lr_index.len()`, distinct cols.
         unsafe {
             for &span in self.lr_nonempty.iter().rev() {
-                let p = span.pivot as usize;
-                let val = *arr.get_unchecked(p);
+                let val = *arr.get_unchecked(span.pivot as usize);
                 if val != 0.0 {
-                    let mut t = span.start as usize;
-                    let end = span.end as usize;
-                    while t + 4 <= end {
-                        let c0 = *lr_index.get_unchecked(t) as usize;
-                        let c1 = *lr_index.get_unchecked(t + 1) as usize;
-                        let c2 = *lr_index.get_unchecked(t + 2) as usize;
-                        let c3 = *lr_index.get_unchecked(t + 3) as usize;
-                        debug_assert!(
-                            c0 != c1 && c0 != c2 && c0 != c3 && c1 != c2 && c1 != c3 && c2 != c3
-                        );
-                        let a0 = *arr.get_unchecked(c0) - val * *lr_value.get_unchecked(t);
-                        let a1 = *arr.get_unchecked(c1) - val * *lr_value.get_unchecked(t + 1);
-                        let a2 = *arr.get_unchecked(c2) - val * *lr_value.get_unchecked(t + 2);
-                        let a3 = *arr.get_unchecked(c3) - val * *lr_value.get_unchecked(t + 3);
-                        *arr.get_unchecked_mut(c0) = a0;
-                        *arr.get_unchecked_mut(c1) = a1;
-                        *arr.get_unchecked_mut(c2) = a2;
-                        *arr.get_unchecked_mut(c3) = a3;
-                        t += 4;
-                    }
-                    while t < end {
-                        let col = *lr_index.get_unchecked(t) as usize;
-                        *arr.get_unchecked_mut(col) -= val * *lr_value.get_unchecked(t);
-                        t += 1;
-                    }
+                    scatter_sub_u4(
+                        arr,
+                        &self.lr_index,
+                        &self.lr_value,
+                        span.start as usize,
+                        span.end as usize,
+                        val,
+                    );
                 }
             }
         }
         reindex(rhs);
+    }
+}
+
+#[inline(always)]
+unsafe fn scatter_sub_u4(
+    arr: &mut [f64],
+    indices: &[u32],
+    values: &[f64],
+    start: usize,
+    end: usize,
+    scale: f64,
+) {
+    let mut t = start;
+    unsafe {
+        while t + 4 <= end {
+            let r0 = *indices.get_unchecked(t) as usize;
+            let r1 = *indices.get_unchecked(t + 1) as usize;
+            let r2 = *indices.get_unchecked(t + 2) as usize;
+            let r3 = *indices.get_unchecked(t + 3) as usize;
+            debug_assert!(r0 != r1 && r0 != r2 && r0 != r3 && r1 != r2 && r1 != r3 && r2 != r3);
+            let a0 = *arr.get_unchecked(r0) - scale * *values.get_unchecked(t);
+            let a1 = *arr.get_unchecked(r1) - scale * *values.get_unchecked(t + 1);
+            let a2 = *arr.get_unchecked(r2) - scale * *values.get_unchecked(t + 2);
+            let a3 = *arr.get_unchecked(r3) - scale * *values.get_unchecked(t + 3);
+            *arr.get_unchecked_mut(r0) = a0;
+            *arr.get_unchecked_mut(r1) = a1;
+            *arr.get_unchecked_mut(r2) = a2;
+            *arr.get_unchecked_mut(r3) = a3;
+            t += 4;
+        }
+        while t < end {
+            let r = *indices.get_unchecked(t) as usize;
+            *arr.get_unchecked_mut(r) -= scale * *values.get_unchecked(t);
+            t += 1;
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn dot_gather_u4(
+    arr: &[f64],
+    indices: &[u32],
+    values: &[f64],
+    start: usize,
+    end: usize,
+) -> f64 {
+    let (mut d0, mut d1, mut d2, mut d3) = (0.0, 0.0, 0.0, 0.0);
+    let mut k = start;
+    unsafe {
+        while k + 4 <= end {
+            let r0 = *indices.get_unchecked(k) as usize;
+            let r1 = *indices.get_unchecked(k + 1) as usize;
+            let r2 = *indices.get_unchecked(k + 2) as usize;
+            let r3 = *indices.get_unchecked(k + 3) as usize;
+            d0 += *values.get_unchecked(k) * *arr.get_unchecked(r0);
+            d1 += *values.get_unchecked(k + 1) * *arr.get_unchecked(r1);
+            d2 += *values.get_unchecked(k + 2) * *arr.get_unchecked(r2);
+            d3 += *values.get_unchecked(k + 3) * *arr.get_unchecked(r3);
+            k += 4;
+        }
+        let mut dot = (d0 + d1) + (d2 + d3);
+        while k < end {
+            dot +=
+                *values.get_unchecked(k) * *arr.get_unchecked(*indices.get_unchecked(k) as usize);
+            k += 1;
+        }
+        dot
+    }
+}
+
+fn sparse_tri_unit(
+    rhs: &mut SparseVec,
+    spans: impl Iterator<Item = TriangularSpan>,
+    index: &[u32],
+    value: &[f64],
+) {
+    mark_support(rhs);
+    for span in spans {
+        let x = rhs.array[span.pivot as usize];
+        if x != 0.0 {
+            for t in span.start as usize..span.end as usize {
+                scatter(rhs, index[t] as usize, x * value[t]);
+            }
+        }
+    }
+    compact_support(rhs);
+}
+
+fn sparse_tri_u<const IS_UR: bool>(
+    m: usize,
+    rhs: &mut SparseVec,
+    steps: impl Iterator<Item = usize>,
+    u_meta: &[UPivMeta],
+    index: &[u32],
+    value: &[f64],
+) {
+    assert!(rhs.array.len() >= m && rhs.index.len() >= m && rhs.marks.len() >= m);
+    assert_eq!(index.len(), value.len());
+    mark_support(rhs);
+    let arr = rhs.array.as_mut_slice();
+    let idx = rhs.index.as_mut_slice();
+    let marks = rhs.marks.as_mut_slice();
+    let mut cnt = rhs.count;
+    for step in steps {
+        let meta = u_meta[step];
+        if meta.pivot < 0 {
+            continue;
+        }
+        let p = meta.pivot as usize;
+        let val = arr[p];
+        if val != 0.0 {
+            let x = val * meta.inv;
+            arr[p] = x;
+            if x != 0.0 {
+                let (start, end) = if IS_UR {
+                    (meta.ur_start as usize, meta.ur_end as usize)
+                } else {
+                    (meta.u_start as usize, meta.u_end as usize)
+                };
+                for (&row_u32, &u_val) in index[start..end].iter().zip(&value[start..end]) {
+                    let row = row_u32 as usize;
+                    arr[row] -= x * u_val;
+                    if marks[row] == 0 {
+                        marks[row] = 1;
+                        idx[cnt] = row;
+                        cnt += 1;
+                    }
+                }
+            }
+        }
+    }
+    rhs.count = cnt;
+    compact_support(rhs);
+}
+
+#[inline]
+fn delete_u_entry(
+    start: usize,
+    lastp: &mut usize,
+    index: &mut [u32],
+    value: &mut [f64],
+    target: u32,
+) -> bool {
+    let end = *lastp;
+    let Some(rel) = find_u32(&index[start..end], target) else {
+        return false;
+    };
+    let pos = start + rel;
+    let last = end - 1;
+    index[pos] = index[last];
+    value[pos] = value[last];
+    *lastp = last;
+    true
+}
+
+#[inline]
+fn update_row_degree(
+    r_u32: u32,
+    delta: isize,
+    row_deg: &mut [u32],
+    row_buckets: &mut DegreeBuckets,
+    eligible_rows: &mut Option<EligibleRows>,
+) {
+    let r = r_u32 as usize;
+    let old_d = row_deg[r] as usize;
+    let new_d = (old_d as isize + delta) as usize;
+    row_buckets.remove(r_u32, old_d);
+    row_deg[r] = new_d as u32;
+    row_buckets.insert(r_u32, new_d);
+    if let Some(index) = eligible_rows {
+        index.move_row(r_u32, old_d, new_d);
     }
 }
 
@@ -3008,23 +2782,15 @@ pub fn copy_solve_rhs(dst: &mut SparseVec, src: &[f64]) {
 
 #[inline]
 fn find_u32(entries: &[u32], needle: u32) -> Option<usize> {
-    let (chunks, tail) = entries.as_chunks::<8>();
+    let (chunks, tail) = entries.as_chunks::<16>();
     for (k, chunk) in chunks.iter().enumerate() {
         if chunk.contains(&needle) {
-            for (j, &v) in chunk.iter().enumerate() {
-                if v == needle {
-                    return Some(8 * k + j);
-                }
-            }
+            return chunk.iter().position(|&v| v == needle).map(|j| 16 * k + j);
         }
     }
-    let base = 8 * chunks.len();
-    for (j, &v) in tail.iter().enumerate() {
-        if v == needle {
-            return Some(base + j);
-        }
-    }
-    None
+    tail.iter()
+        .position(|&v| v == needle)
+        .map(|j| 16 * chunks.len() + j)
 }
 
 #[inline]
@@ -3044,7 +2810,7 @@ fn reindex(rhs: &mut SparseVec) {
     rhs.count = count;
 }
 
-// Marks describe membership, even when several updates cancel a value to zero.
+/// Marks describe membership, even when several updates cancel a value to zero.
 fn mark_support(rhs: &mut SparseVec) {
     for &row in &rhs.index[..rhs.count] {
         rhs.marks[row] = 1;
@@ -3096,8 +2862,8 @@ fn save_intermediate(rhs: &SparseVec, dst: &mut SparseVec, mode: SolveMode) {
 // Markowitz pivot selection & intrusive degree buckets
 // -----------------------------------------------------------------------------
 
-// The common degrees fit in one machine word. Index only occupied higher
-// degrees so a dense remainder never walks an empty prefix on each pivot.
+/// The common degrees fit in one machine word. Index only occupied higher
+/// degrees so a dense remainder never walks an empty prefix on each pivot.
 #[derive(Clone, Debug, Default)]
 struct DegreeBuckets {
     head: Vec<u32>,
@@ -3165,8 +2931,8 @@ impl DegreeBuckets {
     }
 }
 
-// Preserve the intrusive lists' newest-first tie order even when an unchanged
-// row becomes eligible again because another entry in its column was removed.
+/// Preserve the intrusive lists' newest-first tie order even when an unchanged
+/// row becomes eligible again because another entry in its column was removed.
 struct EligibleRows {
     counts: Vec<u32>,
     order: Vec<u64>,
@@ -3278,23 +3044,8 @@ fn candidate_rows<'a>(
     }))
 }
 
-// Schur updates use swap_remove, so active lists are unordered. Test
-// contiguous blocks before locating the first match in a long list.
-#[inline]
-fn active_position(entries: &[u32], target: u32) -> Option<usize> {
-    let (blocks, tail) = entries.as_chunks::<16>();
-    for (i, block) in blocks.iter().enumerate() {
-        if block.contains(&target) {
-            return block.iter().position(|&v| v == target).map(|j| 16 * i + j);
-        }
-    }
-    tail.iter()
-        .position(|&v| v == target)
-        .map(|j| 16 * blocks.len() + j)
-}
-
-// A dense front usually shares both support and row order across columns.
-// Keep a single pivot column in the same swap-remove order as its targets.
+/// A dense front usually shares both support and row order across columns.
+/// Keep a single pivot column in the same swap-remove order as its targets.
 #[derive(Default)]
 struct DensePivot {
     rows: Vec<u32>,
@@ -3308,7 +3059,7 @@ impl DensePivot {
         self.rows.extend_from_slice(rows);
         self.multipliers.clear();
         self.multipliers.extend(values.iter().map(|v| v * inv));
-        let pos = active_position(rows, pivot).expect("pivot in active column");
+        let pos = find_u32(rows, pivot).expect("pivot in active column");
         self.rows.swap_remove(pos);
         self.multipliers.swap_remove(pos);
     }
@@ -3398,7 +3149,7 @@ fn select_pivot(
             let cr = &col_rows[c];
             let cv = &col_vals[c];
             let col_max = maxima[c];
-            let pos = active_position(cr, r_u32).expect("active row in column");
+            let pos = find_u32(cr, r_u32).expect("active row in column");
             let target_val = cv[pos];
             if target_val.abs() >= abs_pivot_tol && target_val.abs() >= relative_pivot_tol * col_max
             {
@@ -3492,7 +3243,7 @@ fn select_pivot(
                 let cr = &col_rows[c];
                 let cv = &col_vals[c];
                 let col_max = maxima[c];
-                let pos = active_position(cr, r_u32).expect("active row in column");
+                let pos = find_u32(cr, r_u32).expect("active row in column");
                 let target_val = cv[pos];
                 let av = target_val.abs();
                 if av >= abs_pivot_tol && av >= relative_pivot_tol * col_max {
@@ -3527,8 +3278,8 @@ fn select_pivot(
 mod tests {
     use super::*;
 
-    // Build the exact supplied U without allowing Markowitz to permute away
-    // the cancellation that the triangular kernels must preserve.
+    /// Build the exact supplied U without allowing Markowitz to permute away
+    /// the cancellation that the triangular kernels must preserve.
     fn audit_upper_factor(diagonal: f64, off_diagonal: f64) -> LuFactor {
         let mut f = LuFactor::new(2);
         f.l_pivot_index = vec![0, 1];
@@ -3816,8 +3567,8 @@ mod tests {
                     .eq((4..n as u32).rev())
             );
             if rebuild == 0 {
-                assert!(f.ws_col_rows[4..].iter().all(|v| v.capacity() == 0));
-                assert!(f.ws_row_cols[4..].iter().all(|v| v.capacity() == 0));
+                assert!(f.ws.col_rows[4..].iter().all(|v| v.capacity() == 0));
+                assert!(f.ws.row_cols[4..].iter().all(|v| v.capacity() == 0));
             }
             for transpose in [false, true] {
                 for seed in [0, 2, 3, n - 1] {
@@ -4035,7 +3786,7 @@ mod tests {
         let mut f = LuFactor::new(n);
         f.build(&matrix, &mut (0..n).collect::<Vec<_>>(), &mut [], &mut [])
             .unwrap();
-        assert!(f.ws_col_rows.is_empty() && f.ws_row_cols.is_empty());
+        assert!(f.ws.col_rows.is_empty() && f.ws.row_cols.is_empty());
         for transpose in [false, true] {
             let mut rhs = SparseVec::new(n);
             rhs.set_unit(if transpose { 0 } else { n - 1 });

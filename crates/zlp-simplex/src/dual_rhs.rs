@@ -91,7 +91,7 @@ pub struct DualRhs {
     pub merit_thresh: f64,
     pub pos_final: Vec<usize>,
     pub best_index: Option<usize>,
-    // 2-level lazy block-max exact DSE structure for large LPs (num_row >= 1000).
+    /// 2-level lazy block-max exact DSE structure for large LPs (num_row >= 1000).
     use_blocks: bool,
     block_max: Vec<f64>,
     block_best: Vec<u32>,
@@ -207,13 +207,7 @@ impl DualRhs {
 
     #[inline]
     fn next_rand(&mut self) -> usize {
-        // Fast xorshift64*
-        let mut x = self.rng_state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.rng_state = x;
-        (x.wrapping_mul(0x2545F4914F6CDD1D) >> 32) as usize
+        (crate::simplex::xorshift64(&mut self.rng_state) >> 32) as usize
     }
 
     /// Recompute primal infeasibility squared for all rows.

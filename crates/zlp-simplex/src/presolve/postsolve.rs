@@ -62,7 +62,7 @@ pub(super) enum PostsolveOp {
     },
 }
 
-// A retained column whose bound error can grow when a substitution is undone.
+/// A retained column whose bound error can grow when a substitution is undone.
 #[derive(Clone, Debug)]
 pub(super) struct LiftedBound {
     pub(super) col: u32,
@@ -84,9 +84,12 @@ pub struct PostsolveData {
     pub(super) ops: Vec<PostsolveOp>,
 }
 
-// Project roundoff on missing row sides before lifting prices. A late
-// correction would change the stationarity of already-recovered columns.
-pub(super) fn supported_row_prices<'a>(model: &LpModel, supplied: &'a [f64]) -> std::borrow::Cow<'a, [f64]> {
+/// Project roundoff on missing row sides before lifting prices. A late
+/// correction would change the stationarity of already-recovered columns.
+pub(super) fn supported_row_prices<'a>(
+    model: &LpModel,
+    supplied: &'a [f64],
+) -> std::borrow::Cow<'a, [f64]> {
     let mut prices = std::borrow::Cow::Borrowed(supplied);
     for (r, &price) in supplied.iter().enumerate() {
         let unsupported =
