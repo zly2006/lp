@@ -1771,9 +1771,12 @@ version = "0.1.0"
 dependencies = [
  "crossbeam-queue",
  "faer",
+ "pulp",
  "rayon",
+ "rustc-hash",
  "serde",
  "zlp-simplex",
+ "zlp-telemetry",
 ]
 
 [[package]]

@@ -28,14 +28,20 @@ use super::api::{
     KktOptions, NewtonSystem, Reg, Tolerances,
 };
 use super::kkt::{CsrMatrix, PARALLEL_SPMV_NNZ, spmv_row_tasks};
+use pulp::{Arch, Simd, WithSimd};
 use rayon::prelude::*;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+/// Cached runtime SIMD architecture descriptor for `pulp` vector dispatch.
+static SIMD_ARCH: LazyLock<Arch> = LazyLock::new(Arch::new);
+
+/// Returns whether barrier phase profiling is enabled via `ZLP_IPM_PROFILE`.
 fn barrier_profile_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("ZLP_IPM_PROFILE").is_some())
+    static ENABLED: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("ZLP_IPM_PROFILE").is_some());
+    *ENABLED
 }
 
 const MAX_FACTOR_RETRIES: usize = 6;
@@ -54,23 +60,46 @@ fn vec_chunk(len: usize, workers: usize) -> usize {
     (len / (workers * 4)).clamp(1024, 16_384)
 }
 
-#[derive(Clone, Copy)]
-struct SendMutF64 {
-    ptr: *mut f64,
-    len: usize,
-}
-// SAFETY: Callers using `SendMutF64` partition `[0..len)` into strictly disjoint
-// ranges across Rayon tasks (e.g. `csr.row_chunks`).
-unsafe impl Send for SendMutF64 {}
-unsafe impl Sync for SendMutF64 {}
-
-impl SendMutF64 {
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    unsafe fn slice_mut(&self, start: usize, end: usize) -> &mut [f64] {
-        debug_assert!(start <= end && end <= self.len);
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(start), end - start) }
+/// Partition `slice` into strictly contiguous disjoint mutable row slices matching `row_chunks`.
+#[inline]
+fn split_row_chunks_mut<'a>(
+    mut slice: &'a mut [f64],
+    row_chunks: &[(usize, usize)],
+) -> Vec<(usize, &'a mut [f64])> {
+    let mut out = Vec::with_capacity(row_chunks.len());
+    let mut cursor = 0usize;
+    for &(r0, r1) in row_chunks {
+        debug_assert_eq!(r0, cursor);
+        let (head, tail) = slice.split_at_mut(r1 - r0);
+        out.push((r0, head));
+        slice = tail;
+        cursor = r1;
     }
+    debug_assert!(slice.is_empty());
+    out
+}
+
+/// Partition two equal-length slices into contiguous disjoint mutable row-chunk pairs.
+#[inline]
+fn split_row_chunks_mut2<'a>(
+    mut a: &'a mut [f64],
+    mut b: &'a mut [f64],
+    row_chunks: &[(usize, usize)],
+) -> Vec<(usize, &'a mut [f64], &'a mut [f64])> {
+    let mut out = Vec::with_capacity(row_chunks.len());
+    let mut cursor = 0usize;
+    for &(r0, r1) in row_chunks {
+        debug_assert_eq!(r0, cursor);
+        let len = r1 - r0;
+        let (a_head, a_tail) = a.split_at_mut(len);
+        let (b_head, b_tail) = b.split_at_mut(len);
+        out.push((r0, a_head, b_head));
+        a = a_tail;
+        b = b_tail;
+        cursor = r1;
+    }
+    debug_assert!(a.is_empty() && b.is_empty());
+    out
 }
 
 struct Bounds {
@@ -147,23 +176,19 @@ fn multiply_par_buf(
     if threads > 1
         && let Some(csr) = csr
     {
-        let out_send = SendMutF64 {
-            ptr: result.as_mut_ptr(),
-            len: m,
-        };
-        csr.row_chunks.par_iter().for_each(|&(r0, r1)| {
-            // SAFETY: `csr.row_chunks` partitions `0..m` into disjoint ranges.
-            let out = unsafe { out_send.slice_mut(r0, r1) };
-            for (off, dst) in out.iter_mut().enumerate() {
-                let i = r0 + off;
-                let (s, e) = (csr.row_ptr[i], csr.row_ptr[i + 1]);
-                let mut acc = 0.0;
-                for (&j, &v) in csr.col_idx[s..e].iter().zip(&csr.value[s..e]) {
-                    acc = v.mul_add(x[j as usize], acc);
+        split_row_chunks_mut(result, &csr.row_chunks)
+            .into_par_iter()
+            .for_each(|(r0, out)| {
+                for (off, dst) in out.iter_mut().enumerate() {
+                    let i = r0 + off;
+                    let (s, e) = (csr.row_ptr[i], csr.row_ptr[i + 1]);
+                    let mut acc = 0.0;
+                    for (&j, &v) in csr.col_idx[s..e].iter().zip(&csr.value[s..e]) {
+                        acc = v.mul_add(x[j as usize], acc);
+                    }
+                    *dst = acc;
                 }
-                *dst = acc;
-            }
-        });
+            });
     } else {
         result.fill(0.0);
         let tasks = spmv_row_tasks(m, a.cols, a.row.len(), threads);
@@ -329,8 +354,123 @@ fn componentwise_zero(residual: &[f64], scales: &[f64], tol: f64, threads: usize
     }
 }
 
+/// Runtime-dispatched 4-accumulator SIMD infinity norm (`max_i |v_i|`).
+struct SimdNorm<'a>(&'a [f64]);
+
+impl WithSimd for SimdNorm<'_> {
+    type Output = f64;
+
+    #[inline(always)]
+    fn with_simd<S: Simd>(self, simd: S) -> f64 {
+        let (head, tail) = S::as_simd_f64s(self.0);
+        let zero = simd.splat_f64s(0.0);
+        let (mut a0, mut a1, mut a2, mut a3) = (zero, zero, zero, zero);
+        let mut chunks = head.chunks_exact(4);
+        for c in chunks.by_ref() {
+            a0 = simd.max_f64s(a0, simd.abs_f64s(c[0]));
+            a1 = simd.max_f64s(a1, simd.abs_f64s(c[1]));
+            a2 = simd.max_f64s(a2, simd.abs_f64s(c[2]));
+            a3 = simd.max_f64s(a3, simd.abs_f64s(c[3]));
+        }
+        for &v in chunks.remainder() {
+            a0 = simd.max_f64s(a0, simd.abs_f64s(v));
+        }
+        let merged = simd.max_f64s(simd.max_f64s(a0, a1), simd.max_f64s(a2, a3));
+        let mut acc = simd.reduce_max_f64s(merged);
+        for &v in tail {
+            acc = acc.max(v.abs());
+        }
+        acc
+    }
+}
+
+/// Runtime-dispatched 4-accumulator SIMD minimum against zero (`min(0, min_i v_i)`).
+struct SimdMinZero<'a>(&'a [f64]);
+
+impl WithSimd for SimdMinZero<'_> {
+    type Output = f64;
+
+    #[inline(always)]
+    fn with_simd<S: Simd>(self, simd: S) -> f64 {
+        let (head, tail) = S::as_simd_f64s(self.0);
+        let zero = simd.splat_f64s(0.0);
+        let (mut a0, mut a1, mut a2, mut a3) = (zero, zero, zero, zero);
+        let mut chunks = head.chunks_exact(4);
+        for c in chunks.by_ref() {
+            a0 = simd.min_f64s(a0, c[0]);
+            a1 = simd.min_f64s(a1, c[1]);
+            a2 = simd.min_f64s(a2, c[2]);
+            a3 = simd.min_f64s(a3, c[3]);
+        }
+        for &v in chunks.remainder() {
+            a0 = simd.min_f64s(a0, v);
+        }
+        let merged = simd.min_f64s(simd.min_f64s(a0, a1), simd.min_f64s(a2, a3));
+        let mut acc = simd.reduce_min_f64s(merged);
+        for &v in tail {
+            acc = acc.min(v);
+        }
+        acc
+    }
+}
+
+/// Runtime-dispatched 4-accumulator SIMD absolute dot product (`sum_i |a_i * b_i|`).
+struct SimdAbsDot<'a>(&'a [f64], &'a [f64]);
+
+impl WithSimd for SimdAbsDot<'_> {
+    type Output = f64;
+
+    #[inline(always)]
+    fn with_simd<S: Simd>(self, simd: S) -> f64 {
+        let n = self.0.len().min(self.1.len());
+        let (ah, at) = S::as_simd_f64s(&self.0[..n]);
+        let (bh, bt) = S::as_simd_f64s(&self.1[..n]);
+        let zero = simd.splat_f64s(0.0);
+        let (mut a0, mut a1, mut a2, mut a3) = (zero, zero, zero, zero);
+        let mut ach = ah.chunks_exact(4);
+        let mut bch = bh.chunks_exact(4);
+        for (ac, bc) in ach.by_ref().zip(bch.by_ref()) {
+            a0 = simd.add_f64s(a0, simd.abs_f64s(simd.mul_f64s(ac[0], bc[0])));
+            a1 = simd.add_f64s(a1, simd.abs_f64s(simd.mul_f64s(ac[1], bc[1])));
+            a2 = simd.add_f64s(a2, simd.abs_f64s(simd.mul_f64s(ac[2], bc[2])));
+            a3 = simd.add_f64s(a3, simd.abs_f64s(simd.mul_f64s(ac[3], bc[3])));
+        }
+        for (&av, &bv) in ach.remainder().iter().zip(bch.remainder()) {
+            a0 = simd.add_f64s(a0, simd.abs_f64s(simd.mul_f64s(av, bv)));
+        }
+        let merged = simd.add_f64s(simd.add_f64s(a0, a1), simd.add_f64s(a2, a3));
+        let mut acc = simd.reduce_sum_f64s(merged);
+        for (&av, &bv) in at.iter().zip(bt) {
+            acc += (av * bv).abs();
+        }
+        acc
+    }
+}
+
+/// Runtime-dispatched bit-exact SIMD AXPY update (`a[i] += weight * b[i]`).
+struct SimdAdd<'a>(&'a mut [f64], &'a [f64], f64);
+
+impl WithSimd for SimdAdd<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: Simd>(self, simd: S) {
+        let n = self.0.len().min(self.1.len());
+        let (ah, at) = S::as_mut_simd_f64s(&mut self.0[..n]);
+        let (bh, bt) = S::as_simd_f64s(&self.1[..n]);
+        let w = simd.splat_f64s(self.2);
+        for (av, &bv) in ah.iter_mut().zip(bh) {
+            *av = simd.add_f64s(*av, simd.mul_f64s(w, bv));
+        }
+        for (av, &bv) in at.iter_mut().zip(bt) {
+            *av += self.2 * bv;
+        }
+    }
+}
+
+/// Compute the infinity norm `max_i |v_i|` using runtime-dispatched SIMD.
 fn norm(v: &[f64]) -> f64 {
-    v.iter().fold(0.0_f64, |a, b| a.max(b.abs()))
+    SIMD_ARCH.dispatch(SimdNorm(v))
 }
 
 fn norm_par(v: &[f64], threads: usize) -> f64 {
@@ -501,7 +641,7 @@ fn retry_regularization(
         reg.dual
     } else if !used_augmented && !factor_failed && reg.dual > reg.primal * 4.0 && reg.dual >= 2e-10
     {
-        reg.dual.max(next_primal).min(1e-4)
+        reg.dual.clamp(next_primal, 1e-4)
     } else {
         (growth * reg.dual).min(1e-4)
     };
@@ -679,10 +819,10 @@ fn starting_point(
         if let Some(w) = par_workers(v.len(), threads) {
             let chunk = vec_chunk(v.len(), w);
             v.par_chunks(chunk)
-                .map(|c| c.iter().copied().fold(0.0_f64, f64::min))
+                .map(|c| SIMD_ARCH.dispatch(SimdMinZero(c)))
                 .reduce(|| 0.0_f64, f64::min)
         } else {
-            v.iter().copied().fold(0.0_f64, f64::min)
+            SIMD_ARCH.dispatch(SimdMinZero(v))
         }
     };
     let sum_slice = |v: &[f64]| -> f64 {
@@ -1491,20 +1631,11 @@ impl NewtonRhs {
         {
             let w = threads.min(rayon::current_num_threads()).max(1);
             let col_chunk = (a.cols / (w * 4)).clamp(64, 4096);
-            let rb_send = SendMutF64 {
-                ptr: self.rb.as_mut_ptr(),
-                len: m,
-            };
-            let ar_send = SendMutF64 {
-                ptr: abs_rows.as_mut_ptr(),
-                len: m,
-            };
+            let row_chunks = split_row_chunks_mut2(&mut self.rb, abs_rows, &csr.row_chunks);
+            let rc_slice = &mut self.rc[..a.cols];
             rayon::join(
                 || {
-                    csr.row_chunks.par_iter().for_each(|&(r0, r1)| {
-                        // SAFETY: `csr.row_chunks` partitions `0..m` into disjoint ranges.
-                        let rb_ch = unsafe { rb_send.slice_mut(r0, r1) };
-                        let ar_ch = unsafe { ar_send.slice_mut(r0, r1) };
+                    row_chunks.into_par_iter().for_each(|(r0, rb_ch, ar_ch)| {
                         for (off, (rb_i, ar_i)) in
                             rb_ch.iter_mut().zip(ar_ch.iter_mut()).enumerate()
                         {
@@ -1521,7 +1652,7 @@ impl NewtonRhs {
                     });
                 },
                 || {
-                    self.rc[..a.cols]
+                    rc_slice
                         .par_chunks_mut(col_chunk)
                         .zip(abs_cols[..a.cols].par_chunks_mut(col_chunk))
                         .enumerate()
@@ -1957,10 +2088,9 @@ fn trial_mu_par(p: &Interior, d: &Interior, ap: f64, ad: f64, threads: usize) ->
     (side_sum(&p.sl, &p.zl, &d.sl, &d.zl) + side_sum(&p.su, &p.zu, &d.su, &d.zu)) / count as f64
 }
 
+/// Update `a[i] += weight * b[i]` using runtime-dispatched bit-exact SIMD.
 fn add(a: &mut [f64], b: &[f64], weight: f64) {
-    for (a, b) in a.iter_mut().zip(b) {
-        *a += weight * b;
-    }
+    SIMD_ARCH.dispatch(SimdAdd(a, b, weight));
 }
 
 fn add_par(a: &mut [f64], b: &[f64], weight: f64, threads: usize) {
@@ -2396,10 +2526,10 @@ fn primal_certificate_with_aty(
         let chunk = vec_chunk(f.b.len(), w);
         f.b.par_chunks(chunk)
             .zip(y.par_chunks(chunk))
-            .map(|(bc, yc)| bc.iter().zip(yc).map(|(b, y)| (b * y).abs()).sum::<f64>())
+            .map(|(bc, yc)| SIMD_ARCH.dispatch(SimdAbsDot(bc, yc)))
             .sum()
     } else {
-        f.b.iter().zip(y).map(|(b, y)| (b * y).abs()).sum()
+        SIMD_ARCH.dispatch(SimdAbsDot(f.b, y))
     };
     if let Some(w) = par_workers(st.len(), threads) {
         let chunk = vec_chunk(st.len(), w);
@@ -4660,5 +4790,42 @@ mod tests {
             res_seq.primal_obj,
             res_par.primal_obj
         );
+    }
+
+    /// Verify runtime-dispatched SIMD kernels match scalar IEEE-754 results across
+    /// empty, sub-vector, aligned, and odd-tail slice lengths.
+    #[test]
+    fn simd_kernels_match_scalar_across_lengths() {
+        for len in [0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 63, 64, 65, 131] {
+            let a: Vec<f64> = (0..len)
+                .map(|i| ((i as f64) * 1.37 - 41.5) * if i % 3 == 0 { -1.0 } else { 1.0 })
+                .collect();
+            let b: Vec<f64> = (0..len).map(|i| ((i as f64) * 0.73 + 3.25) * 0.5).collect();
+
+            let scalar_norm = a.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+            assert_eq!(norm(&a).to_bits(), scalar_norm.to_bits());
+
+            let scalar_min_zero = a.iter().copied().fold(0.0_f64, f64::min);
+            assert_eq!(
+                SIMD_ARCH.dispatch(SimdMinZero(&a)).to_bits(),
+                scalar_min_zero.to_bits()
+            );
+
+            let scalar_abs_dot: f64 = a.iter().zip(&b).map(|(x, y)| (x * y).abs()).sum();
+            let simd_abs_dot = SIMD_ARCH.dispatch(SimdAbsDot(&a, &b));
+            assert!(
+                (simd_abs_dot - scalar_abs_dot).abs() <= 1e-12 * (1.0 + scalar_abs_dot),
+                "abs_dot len={len}: simd={simd_abs_dot} scalar={scalar_abs_dot}"
+            );
+
+            let weight = -0.375;
+            let mut got = a.clone();
+            let mut expected = a.clone();
+            add(&mut got, &b, weight);
+            for (e, &bv) in expected.iter_mut().zip(&b) {
+                *e += weight * bv;
+            }
+            assert_eq!(got, expected);
+        }
     }
 }

@@ -26,11 +26,13 @@
 //! objective and optimality checks.
 
 use std::collections::VecDeque;
+use std::hash::Hasher;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use super::api::{BasicSolution, Control, CrossoverSeed, Tolerances};
 use rayon::prelude::*;
+use rustc_hash::FxHasher;
 use zlp_simplex::dual_row::{INF, NONBASIC_MOVE_FREE};
 use zlp_simplex::factor::{LuFactor, copy_solve_rhs};
 use zlp_simplex::incremental::BasisSnapshot;
@@ -41,7 +43,8 @@ use zlp_simplex::scaling::Scaling;
 use zlp_simplex::simplex::{
     DualSimplexOptions, LpStatus, SimplexMethod, consistent_pivot, solve_dual_from_basis,
 };
-use zlp_simplex::vector::SparseVec;
+use zlp_simplex::vector::{Bounds, SparseVec};
+use zlp_telemetry::{LocalitySampler, SliceSpan, record_locality};
 
 const PIVOT_ZERO_TOL: f64 = 1e-5;
 const RETRY_PIVOT_TOL: f64 = 1e-8;
@@ -177,6 +180,7 @@ fn dual_violation_for(lower: f64, upper: f64, x: f64, price: f64) -> f64 {
     }
 }
 
+/// Compute a fast deterministic `FxHasher` signature and active-row count for column `j`.
 fn col_active_sig_hash(
     a_start: &[usize],
     a_index: &[u32],
@@ -184,19 +188,17 @@ fn col_active_sig_hash(
     row_active: &[bool],
     j: usize,
 ) -> (u64, u32) {
-    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    let mut hasher = FxHasher::default();
     let mut count = 0u32;
     for a in a_start[j]..a_start[j + 1] {
         let r = a_index[a];
         if row_active[r as usize] {
-            h ^= u64::from(r);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            h ^= a_value[a].to_bits();
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            hasher.write_u32(r);
+            hasher.write_u64(a_value[a].to_bits());
             count += 1;
         }
     }
-    (h, count)
+    (hasher.finish(), count)
 }
 
 fn col_active_sig_eq(
@@ -287,8 +289,8 @@ struct Crossover {
     base: Vec<usize>,
     nonbase: Vec<usize>,
     inverse: Vec<i32>,
-    lower: Vec<f64>,
-    upper: Vec<f64>,
+    /// Cache-aligned 16-byte `[lb, ub]` bound pairs for all structural and logical variables.
+    bounds: Vec<Bounds>,
     cost: Vec<f64>,
     x: Vec<f64>,
     y: Vec<f64>,
@@ -340,12 +342,25 @@ impl Crossover {
                 "Crossover workspace needs at least {required} bytes"
             ));
         }
-        let mut lower: Vec<_> = lp.col_lb.iter().map(|&v| lower_bound(v)).collect();
-        let mut upper: Vec<_> = lp.col_ub.iter().map(|&v| upper_bound(v)).collect();
-        lower.extend(lp.row_ub.iter().map(|&v| -upper_bound(v)));
-        upper.extend(lp.row_lb.iter().map(|&v| -lower_bound(v)));
-        if lower.iter().zip(&upper).any(|(&lo, &hi)| {
-            lo.is_nan() || hi.is_nan() || lo > hi || lo == f64::INFINITY || hi == f64::NEG_INFINITY
+        let mut bounds: Vec<Bounds> = Vec::with_capacity(total);
+        bounds.extend(
+            lp.col_lb
+                .iter()
+                .zip(&lp.col_ub)
+                .map(|(&lo, &hi)| Bounds::new(lower_bound(lo), upper_bound(hi))),
+        );
+        bounds.extend(
+            lp.row_ub
+                .iter()
+                .zip(&lp.row_lb)
+                .map(|(&hi, &lo)| Bounds::new(-upper_bound(hi), -lower_bound(lo))),
+        );
+        if bounds.iter().any(|b| {
+            b.lb.is_nan()
+                || b.ub.is_nan()
+                || b.lb > b.ub
+                || b.lb == f64::INFINITY
+                || b.ub == f64::NEG_INFINITY
         }) {
             return Err("Invalid crossover variable bounds".into());
         }
@@ -356,7 +371,10 @@ impl Crossover {
                 .primal
                 .iter()
                 .enumerate()
-                .map(|(j, &v)| (lower[j] - v).max(v - upper[j]).max(0.0))
+                .map(|(j, &v)| {
+                    let b = bounds[j];
+                    (b.lb - v).max(v - b.ub).max(0.0)
+                })
                 .fold(0.0_f64, f64::max),
             x_max: seed.primal.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs())),
             dual_max: seed
@@ -383,8 +401,7 @@ impl Crossover {
             inverse: (0..total)
                 .map(|j| if j < n { j as i32 } else { -1 })
                 .collect(),
-            lower,
-            upper,
+            bounds,
             cost,
             x: seed.primal.clone(),
             y: seed.row_dual.clone(),
@@ -425,21 +442,22 @@ impl Crossover {
     }
 
     fn is_free(&self, j: usize) -> bool {
-        !self.lower[j].is_finite() && !self.upper[j].is_finite()
+        let b = self.bounds[j];
+        !b.lb.is_finite() && !b.ub.is_finite()
     }
 
     fn at_bound(&self, j: usize) -> bool {
-        self.x[j] == self.lower[j]
-            || self.x[j] == self.upper[j]
-            || (self.is_free(j) && self.x[j] == 0.0)
+        let b = self.bounds[j];
+        let x = self.x[j];
+        x == b.lb || x == b.ub || (!b.lb.is_finite() && !b.ub.is_finite() && x == 0.0)
     }
 
     fn nearest_bound(&self, j: usize) -> f64 {
-        let (lo, hi) = (self.lower[j], self.upper[j]);
-        if lo.is_finite() && (!hi.is_finite() || self.x[j] - lo <= hi - self.x[j]) {
-            lo
-        } else if hi.is_finite() {
-            hi
+        let b = self.bounds[j];
+        if b.lb.is_finite() && (!b.ub.is_finite() || self.x[j] - b.lb <= b.ub - self.x[j]) {
+            b.lb
+        } else if b.ub.is_finite() {
+            b.ub
         } else {
             0.0
         }
@@ -449,12 +467,14 @@ impl Crossover {
         // The seed exposes signed multipliers, rather than the two barrier
         // multipliers. Their positive/negative parts supply the active side.
         for j in 0..self.x.len() {
-            let (lo, hi) = (self.lower[j], self.upper[j]);
-            self.x[j] = self.x[j].clamp(lo, hi);
-            if lo == hi || (lo.is_finite() && self.z[j] > 0.0 && self.z[j] >= self.x[j] - lo) {
-                self.x[j] = lo;
-            } else if hi.is_finite() && self.z[j] < 0.0 && -self.z[j] >= hi - self.x[j] {
-                self.x[j] = hi;
+            let b = self.bounds[j];
+            self.x[j] = self.x[j].clamp(b.lb, b.ub);
+            if b.lb == b.ub
+                || (b.lb.is_finite() && self.z[j] > 0.0 && self.z[j] >= self.x[j] - b.lb)
+            {
+                self.x[j] = b.lb;
+            } else if b.ub.is_finite() && self.z[j] < 0.0 && -self.z[j] >= b.ub - self.x[j] {
+                self.x[j] = b.ub;
             } else {
                 self.z[j] = 0.0;
             }
@@ -462,11 +482,12 @@ impl Crossover {
     }
 
     fn movement(&self, j: usize) -> i8 {
-        if self.lower[j] == self.upper[j] {
+        let b = self.bounds[j];
+        if b.lb == b.ub {
             0
-        } else if self.x[j] == self.lower[j] {
+        } else if self.x[j] == b.lb {
             1
-        } else if self.x[j] == self.upper[j] {
+        } else if self.x[j] == b.ub {
             -1
         } else {
             NONBASIC_MOVE_FREE
@@ -688,7 +709,7 @@ impl Crossover {
     #[inline]
     fn logical_row_tier(&self, row: usize, keep_logical: &[bool]) -> u8 {
         let lid = self.matrix.num_col + row;
-        if self.lower[lid] == self.upper[lid] {
+        if self.bounds[lid].is_fixed() {
             0
         } else if self.z[lid] != 0.0 {
             1
@@ -710,7 +731,7 @@ impl Crossover {
             return true;
         }
         let lid = self.matrix.num_col + row;
-        if self.z[j] != 0.0 && self.lower[lid] != self.upper[lid] && self.z[lid] == 0.0 {
+        if self.z[j] != 0.0 && !self.bounds[lid].is_fixed() && self.z[lid] == 0.0 {
             return false;
         }
         self.weight[j] > self.weight[lid]
@@ -882,8 +903,9 @@ impl Crossover {
     /// the priced and fixed rows. The only other variables that move are
     /// unpriced logicals. Their original bounds give the step interval.
     fn push_pair(&mut self, j: usize, k: usize) -> usize {
-        let forward = (self.upper[j] - self.x[j]).min(self.x[k] - self.lower[k]);
-        let backward = (self.x[j] - self.lower[j]).min(self.upper[k] - self.x[k]);
+        let (bj, bk) = (self.bounds[j], self.bounds[k]);
+        let forward = (bj.ub - self.x[j]).min(self.x[k] - bk.lb);
+        let backward = (self.x[j] - bj.lb).min(bk.ub - self.x[k]);
         let (mut pos, mut neg) = (forward, backward);
         self.matrix.collect_col(k, &mut self.raw);
         for a in self.matrix.a_start[j]..self.matrix.a_start[j + 1] {
@@ -905,10 +927,8 @@ impl Crossover {
                 return 0;
             }
             let id = self.matrix.num_col + r;
-            let (lo, hi) = (
-                (self.lower[id] - self.x[id]) / rate,
-                (self.upper[id] - self.x[id]) / rate,
-            );
+            let b = self.bounds[id];
+            let (lo, hi) = ((b.lb - self.x[id]) / rate, (b.ub - self.x[id]) / rate);
             (pos, neg) = (pos.min(lo.max(hi)), neg.min(-lo.min(hi)));
             if pos <= 0.0 && neg <= 0.0 {
                 return 0;
@@ -937,19 +957,16 @@ impl Crossover {
         }
         for &r in support {
             let id = self.matrix.num_col + r;
-            self.x[id] =
-                (self.x[id] + step * self.raw.array[r]).clamp(self.lower[id], self.upper[id]);
+            let b = self.bounds[id];
+            self.x[id] = (self.x[id] + step * self.raw.array[r]).clamp(b.lb, b.ub);
         }
         for (id, delta) in [(j, step), (k, -step)] {
-            let bound = if delta > 0. {
-                self.upper[id]
-            } else {
-                self.lower[id]
-            };
+            let b = self.bounds[id];
+            let bound = if delta > 0. { b.ub } else { b.lb };
             self.x[id] = if delta == bound - self.x[id] {
                 bound
             } else {
-                (self.x[id] + delta).clamp(self.lower[id], self.upper[id])
+                (self.x[id] + delta).clamp(b.lb, b.ub)
             };
         }
         usize::from(self.at_bound(j)) + usize::from(self.at_bound(k))
@@ -971,7 +988,7 @@ impl Crossover {
         let row_active: Vec<bool> = (0..m)
             .map(|r| {
                 let id = n + r;
-                self.z[id] != 0. || self.lower[id] == self.upper[id]
+                self.z[id] != 0. || self.bounds[id].is_fixed()
             })
             .collect();
         let mut keyed: Vec<(u64, u32, usize)> = if self.threads > 1 && n >= PARALLEL_SCAN_MIN {
@@ -980,13 +997,13 @@ impl Crossover {
                 &self.matrix.a_index,
                 &self.matrix.a_value,
             );
-            let (x, lower, upper) = (&self.x, &self.lower, &self.upper);
+            let (x, bounds) = (&self.x, &self.bounds);
             (0..n)
                 .into_par_iter()
                 .filter_map(|j| {
-                    let (lo, hi) = (lower[j], upper[j]);
-                    let free = !lo.is_finite() && !hi.is_finite();
-                    if free || x[j] == lo || x[j] == hi {
+                    let b = bounds[j];
+                    let free = !b.lb.is_finite() && !b.ub.is_finite();
+                    if free || x[j] == b.lb || x[j] == b.ub {
                         return None;
                     }
                     let (h, cnt) = col_active_sig_hash(a_start, a_index, a_value, &row_active, j);
@@ -1233,9 +1250,10 @@ impl Crossover {
         // Postsolve may split duplicate columns or reconstruct a bound with
         // roundoff. Validate first so a failed face solve leaves the seed intact.
         for (j, &v) in point.iter().enumerate() {
+            let b = self.bounds[j];
             if !v.is_finite()
-                || self.lower[j] - v > tol.primal_tol
-                || v - self.upper[j] > tol.primal_tol
+                || b.lb - v > tol.primal_tol
+                || v - b.ub > tol.primal_tol
                 || (self.z[j] != 0. && (self.x[j] - v).abs() > tol.primal_tol)
             {
                 return false;
@@ -1257,16 +1275,16 @@ impl Crossover {
         let n = self.matrix.num_col;
         let mut candidates: Vec<_> = if self.threads > 1 && n >= PARALLEL_SCAN_MIN {
             let (a_start, a_index) = (&self.matrix.a_start, &self.matrix.a_index);
-            let (lower, upper, x, weight) = (&self.lower, &self.upper, &self.x, &self.weight);
+            let (bounds, x, weight) = (&self.bounds, &self.x, &self.weight);
             (0..n)
                 .into_par_iter()
                 .filter(|&j| {
-                    let (lo, hi) = (lower[j], upper[j]);
-                    if lo == hi {
+                    let b = bounds[j];
+                    if b.is_fixed() {
                         return false;
                     }
-                    let free = !lo.is_finite() && !hi.is_finite();
-                    let at_bnd = x[j] == lo || x[j] == hi || (free && x[j] == 0.0);
+                    let free = !b.lb.is_finite() && !b.ub.is_finite();
+                    let at_bnd = x[j] == b.lb || x[j] == b.ub || (free && x[j] == 0.0);
                     let wj = weight[j];
                     a_index[a_start[j]..a_start[j + 1]]
                         .iter()
@@ -1276,7 +1294,7 @@ impl Crossover {
         } else {
             (0..n)
                 .filter(|&j| {
-                    self.lower[j] != self.upper[j]
+                    !self.bounds[j].is_fixed()
                         && self.matrix.a_index[self.matrix.a_start[j]..self.matrix.a_start[j + 1]]
                             .iter()
                             .any(|&r| self.crash_eligible_in_row(j, r as usize))
@@ -1321,15 +1339,15 @@ impl Crossover {
             .map(|(r, &largest)| {
                 let j = n + r;
                 self.base.len().max(candidates.len()) >= LARGE_BASIS_ROWS
-                    && self.lower[j] != self.upper[j]
+                    && !self.bounds[j].is_fixed()
                     && !self.at_bound(j)
                     && self.weight[j] > 0.
                     && self.weight[j] >= 0.5 * largest
             })
             .collect();
         let cmp_candidate = |&a: &usize, &b: &usize| {
-            let free_a = !self.lower[a].is_finite() && !self.upper[a].is_finite();
-            let free_b = !self.lower[b].is_finite() && !self.upper[b].is_finite();
+            let free_a = self.is_free(a);
+            let free_b = self.is_free(b);
             let priced_a = self.z[a] != 0.0;
             let priced_b = self.z[b] != 0.0;
             free_b
@@ -1594,23 +1612,21 @@ impl Crossover {
                             .x
                             .iter()
                             .enumerate()
-                            .map(|(j, &v)| (self.lower[j] - v).max(v - self.upper[j]).max(0.0))
+                            .map(|(j, &v)| {
+                                let b = self.bounds[j];
+                                (b.lb - v).max(v - b.ub).max(0.0)
+                            })
                             .fold(0.0_f64, f64::max);
                         let pre_d = if self.threads > 1 && self.x.len() >= PARALLEL_SCAN_MIN {
-                            let (matrix, lower, upper, x, cost, y) = (
-                                &self.matrix,
-                                &self.lower,
-                                &self.upper,
-                                &self.x,
-                                &self.cost,
-                                &self.y,
-                            );
+                            let (matrix, bounds, x, cost, y) =
+                                (&self.matrix, &self.bounds, &self.x, &self.cost, &self.y);
                             (0..x.len())
                                 .into_par_iter()
                                 .map(|j| {
+                                    let b = bounds[j];
                                     dual_violation_for(
-                                        lower[j],
-                                        upper[j],
+                                        b.lb,
+                                        b.ub,
                                         x[j],
                                         shifted_price_from(matrix, j, cost[j], y),
                                     )
@@ -1804,7 +1820,8 @@ impl Crossover {
     }
 
     fn dual_violation_at(&self, j: usize, price: f64) -> f64 {
-        dual_violation_for(self.lower[j], self.upper[j], self.x[j], price)
+        let b = self.bounds[j];
+        dual_violation_for(b.lb, b.ub, self.x[j], price)
     }
 
     fn solve_basic_primal(&mut self) {
@@ -1836,8 +1853,8 @@ impl Crossover {
             if !v.is_finite() {
                 return (f64::INFINITY, f64::INFINITY, f64::INFINITY);
             }
-            post_primal_max =
-                post_primal_max.max((self.lower[j] - v).max(v - self.upper[j]).max(0.0));
+            let b = self.bounds[j];
+            post_primal_max = post_primal_max.max((b.lb - v).max(v - b.ub).max(0.0));
         }
         self.solve_basic_dual();
         let mut post_y_max = 0.0_f64;
@@ -1848,10 +1865,9 @@ impl Crossover {
             post_y_max = post_y_max.max(v.abs());
         }
         let post_dual_max = if self.threads > 1 && self.nonbase.len() >= PARALLEL_SCAN_MIN {
-            let (matrix, lower, upper, x, cost, dy) = (
+            let (matrix, bounds, x, cost, dy) = (
                 &self.matrix,
-                &self.lower,
-                &self.upper,
+                &self.bounds,
                 &self.x,
                 &self.cost,
                 &self.direction.array,
@@ -1859,9 +1875,10 @@ impl Crossover {
             self.nonbase
                 .par_iter()
                 .map(|&j| {
+                    let b = bounds[j];
                     let viol = dual_violation_for(
-                        lower[j],
-                        upper[j],
+                        b.lb,
+                        b.ub,
                         x[j],
                         shifted_price_from(matrix, j, cost[j], dy),
                     );
@@ -1941,17 +1958,17 @@ impl Crossover {
         // tiny coefficient on a free column cannot be filtered from this test.
         // Verify feasibility before mutating or allocating large dense buffers
         // so rejected BFS probes short-circuit without O(n) heap churn.
-        let (matrix, x, lower, upper, z, dy) = (
+        let (matrix, x, bounds, z, dy) = (
             &self.matrix,
             &self.x,
-            &self.lower,
-            &self.upper,
+            &self.bounds,
             &self.z,
             &self.direction.array,
         );
         let eval_price = |j: usize| -> Option<f64> {
             let price = shifted_price_from(matrix, j, z[j], dy);
-            let off_face = (price < 0. && x[j] != upper[j]) || (price > 0. && x[j] != lower[j]);
+            let b = bounds[j];
+            let off_face = (price < 0. && x[j] != b.ub) || (price > 0. && x[j] != b.lb);
             if !price.is_finite() || (off_face && price.abs() > tol) {
                 None
             } else {
@@ -2110,7 +2127,7 @@ impl Crossover {
             check_control(ctl)?;
             probes += 1;
             if !try_batch(self, &pending[start..end], tol) && end - start >= 2 * UPDATE_WINDOW {
-                let mid = start + (end - start) / 2;
+                let mid = start.midpoint(end);
                 queue.push_back((start, mid));
                 queue.push_back((mid, end));
             }
@@ -2243,7 +2260,7 @@ impl Crossover {
             for &(_, j) in &pending {
                 if j < n {
                     n_struct += 1;
-                } else if self.lower[j] == self.upper[j] {
+                } else if self.bounds[j].is_fixed() {
                     n_log_eq += 1;
                 } else {
                     n_log_ineq += 1;
@@ -2308,10 +2325,11 @@ impl Crossover {
         // Bit 2: !upper.is_finite(),  Bit 3: !lower.is_finite().
         let signs: Vec<u8> = (0..self.x.len())
             .map(|j| {
-                u8::from(self.x[j] != self.upper[j])
-                    | (u8::from(self.x[j] != self.lower[j]) << 1)
-                    | (u8::from(!self.upper[j].is_finite()) << 2)
-                    | (u8::from(!self.lower[j].is_finite()) << 3)
+                let b = self.bounds[j];
+                u8::from(self.x[j] != b.ub)
+                    | (u8::from(self.x[j] != b.lb) << 1)
+                    | (u8::from(!b.ub.is_finite()) << 2)
+                    | (u8::from(!b.lb.is_finite()) << 3)
             })
             .collect();
         // Keep slot-indexed nonbasic prices and sign flags contiguous to avoid
@@ -2319,6 +2337,7 @@ impl Crossover {
         // wide dense ratio-test scans and price updates.
         let mut z_nb: Vec<f64> = self.nonbase.iter().map(|&k| self.z[k]).collect();
         let mut signs_nb: Vec<u8> = self.nonbase.iter().map(|&k| signs[k]).collect();
+        let mut locality = LocalitySampler::new();
         let sync_z_nb_to_z = |nonbase: &[usize], z_nb: &[f64], z: &mut [f64]| {
             for (&k, &v) in nonbase.iter().zip(z_nb.iter()) {
                 z[k] = v;
@@ -2336,6 +2355,7 @@ impl Crossover {
                 (PUSH_PIVOT_LEVELS[pivot_level], pending.len(), Vec::new());
             for (step_idx, (p, j)) in pending.into_iter().enumerate() {
                 if (step_idx & 63) == 0 && (ctl.is_stopped() || push_ctl.is_stopped()) {
+                    record_locality(locality.snapshot());
                     sync_z_nb_to_z(&self.nonbase, &z_nb, &mut self.z);
                     if prof {
                         eprintln!(
@@ -2385,6 +2405,16 @@ impl Crossover {
                     &self.row.index[..self.row.count],
                     &self.row.array,
                     &self.nonbase,
+                );
+                locality.maybe_sample(
+                    n_steps as u64,
+                    &[
+                        SliceSpan::of(&z_nb),
+                        SliceSpan::of(&signs_nb),
+                        SliceSpan::of(row_arr),
+                        SliceSpan::of(nonbase),
+                    ],
+                    row_idx,
                 );
                 let (desired, direction) = (self.z[j], self.z[j].signum());
                 let (mut limit, mut blocked, mut row_max) = (desired.abs(), false, 0.0_f64);
@@ -2583,6 +2613,7 @@ impl Crossover {
             }
             pending = deferred;
         }
+        record_locality(locality.snapshot());
         sync_z_nb_to_z(&self.nonbase, &z_nb, &mut self.z);
         if prof {
             eprintln!(
@@ -2600,11 +2631,8 @@ impl Crossover {
         if rate == 0.0 {
             return None;
         }
-        let target = if rate > 0.0 {
-            self.upper[j]
-        } else {
-            self.lower[j]
-        };
+        let b = self.bounds[j];
+        let target = if rate > 0.0 { b.ub } else { b.lb };
         target
             .is_finite()
             .then(|| (target, (target - self.x[j]) / rate, rate.abs()))
@@ -2615,7 +2643,7 @@ impl Crossover {
             .iter()
             .filter_map(|&p| self.primal_ratio_step(p, direction))
             .fold(max_step, |limit, (_, step, rate)| {
-                limit.min((step + tol / rate).max(0.0))
+                (step + tol / rate).clamp(0.0, limit)
             })
     }
 
@@ -2831,8 +2859,8 @@ impl Crossover {
                 .flatten();
             if let Some(p) = priced {
                 let leaving = self.base[p];
-                let leaving_at_bound = self.x[leaving] == self.lower[leaving]
-                    || self.x[leaving] == self.upper[leaving];
+                let lb_ub = self.bounds[leaving];
+                let leaving_at_bound = self.x[leaving] == lb_ub.lb || self.x[leaving] == lb_ub.ub;
                 if self.direction.array[p].abs() > pivot_tol
                     && leaving_at_bound
                     && self.try_commit_primal_pivot(j, p, self.x[leaving], direction, ctl)?
@@ -2858,11 +2886,8 @@ impl Crossover {
             // basis instead of being snapped.
             if pivot_tol < PIVOT_ZERO_TOL {
                 let opp_dir = -direction;
-                let opp_target = if opp_dir > 0.0 {
-                    self.upper[j]
-                } else {
-                    self.lower[j]
-                };
+                let b = self.bounds[j];
+                let opp_target = if opp_dir > 0.0 { b.ub } else { b.lb };
                 let opp_max = if opp_target.is_finite() {
                     (opp_target - self.x[j]).abs()
                 } else {
@@ -2937,9 +2962,10 @@ impl Crossover {
         for &p in support {
             let j = self.base[p];
             let x = self.x[j] + self.direction.array[p];
+            let b = self.bounds[j];
             if !x.is_finite()
-                || self.lower[j] - x > tol
-                || x - self.upper[j] > tol
+                || b.lb - x > tol
+                || x - b.ub > tol
                 || (self.z[j] != 0. && x != self.x[j])
             {
                 return false;
@@ -3037,6 +3063,7 @@ impl Crossover {
             mut total_passes,
         ) = (0usize, 0usize, 0usize, 0usize, 0usize);
         let (mut sum_pf, mut sum_dir) = (0usize, 0usize);
+        let mut locality = LocalitySampler::new();
         loop {
             total_passes += 1;
             let (pivot_tol, updates_before, lu_before, count) = (
@@ -3049,8 +3076,12 @@ impl Crossover {
             let (mut deferred, mut locked_deferred) = (Vec::new(), Vec::new());
             for (step_idx, j) in pending.into_iter().enumerate() {
                 if (step_idx & 63) == 0 {
+                    if ctl.is_stopped() {
+                        record_locality(locality.snapshot());
+                    }
                     check_control(ctl)?;
                     if push_ctl.is_stopped() {
+                        record_locality(locality.snapshot());
                         if xo_profile() {
                             eprintln!(
                                 "crossover primal_push: budget exhausted; snapping remaining nonbasics"
@@ -3073,6 +3104,28 @@ impl Crossover {
                     }
                 }
                 sum_dir += self.direction.count;
+                if locality.should_sample(total_calls as u64) {
+                    const SAMPLE_CAP: usize = 64;
+                    let support = &self.direction.index[..self.direction.count];
+                    let mut idx_buf = [0usize; SAMPLE_CAP];
+                    let n_pick = support.len().min(SAMPLE_CAP);
+                    for (i, slot) in idx_buf[..n_pick].iter_mut().enumerate() {
+                        let pos = if support.len() <= SAMPLE_CAP {
+                            i
+                        } else {
+                            (i * support.len()) / SAMPLE_CAP
+                        };
+                        *slot = self.base[support[pos]];
+                    }
+                    locality.sample_indices(
+                        &[
+                            SliceSpan::of(&self.bounds),
+                            SliceSpan::of(&self.x),
+                            SliceSpan::of(&self.z),
+                        ],
+                        &idx_buf[..n_pick],
+                    );
+                }
             }
             if let Some(t0) = t_pass {
                 eprintln!(
@@ -3112,6 +3165,7 @@ impl Crossover {
                 sum_dir as f64 / total_calls.max(1) as f64,
             );
         }
+        record_locality(locality.snapshot());
         // Keep the basis. Warm simplex reconstructs the basic values from
         // these nonbasic sides before repairing any primal infeasibility.
         check_control(ctl)?;
@@ -3171,7 +3225,8 @@ impl Crossover {
             if xj != 0.0 {
                 self.matrix.axpy_col(j, xj, &mut equality);
             }
-            let primal = (self.lower[j] - xj).max(xj - self.upper[j]);
+            let b = self.bounds[j];
+            let primal = (b.lb - xj).max(xj - b.ub);
             let basic = self.inverse[j] < 0;
             let dual = if basic {
                 self.z[j].abs()
@@ -3265,7 +3320,8 @@ impl Crossover {
     fn cleanup_leaving(&self, tol: &Tolerances, largest_first: bool) -> Option<usize> {
         let iter = (0..self.base.len()).filter_map(|p| {
             let j = self.base[p];
-            let viol = (self.lower[j] - self.x[j]).max(self.x[j] - self.upper[j]);
+            let b = self.bounds[j];
+            let viol = (b.lb - self.x[j]).max(self.x[j] - b.ub);
             (viol > tol.primal_tol).then_some((p, j, viol))
         });
         if largest_first {
@@ -3278,9 +3334,10 @@ impl Crossover {
 
     fn cleanup_entering(&self, pricing_tol: f64, largest_first: bool) -> Option<usize> {
         let iter = self.nonbase.iter().copied().filter_map(|j| {
-            let viol = if self.x[j] < self.upper[j] && self.z[j] < -pricing_tol {
+            let b = self.bounds[j];
+            let viol = if self.x[j] < b.ub && self.z[j] < -pricing_tol {
                 -self.z[j]
-            } else if self.x[j] > self.lower[j] && self.z[j] > pricing_tol {
+            } else if self.x[j] > b.lb && self.z[j] > pricing_tol {
                 self.z[j]
             } else {
                 0.0
@@ -3330,10 +3387,11 @@ impl Crossover {
         ctl: &Control<'_>,
     ) -> Result<CleanupStep, String> {
         let leaving = self.base[p];
-        let (bound, sign) = if self.x[leaving] < self.lower[leaving] {
-            (self.lower[leaving], 1.0)
+        let b = self.bounds[leaving];
+        let (bound, sign) = if self.x[leaving] < b.lb {
+            (b.lb, 1.0)
         } else {
-            (self.upper[leaving], -1.0)
+            (b.ub, -1.0)
         };
         self.tableau_row(p);
         let candidates = self.row.index[..self.row.count].iter().filter_map(|&slot| {
@@ -3392,11 +3450,8 @@ impl Crossover {
         ctl: &Control<'_>,
     ) -> Result<CleanupStep, String> {
         let direction = -self.z[j].signum();
-        let target = if direction > 0.0 {
-            self.upper[j]
-        } else {
-            self.lower[j]
-        };
+        let b = self.bounds[j];
+        let target = if direction > 0.0 { b.ub } else { b.lb };
         self.column(j);
         let blocker = match self.primal_blocker(
             direction,
@@ -3614,7 +3669,7 @@ impl Crossover {
                 || self
                     .nonbase
                     .iter()
-                    .any(|&j| self.lower[j] != self.upper[j] && self.z[j].abs() <= tol.dual_tol)
+                    .any(|&j| !self.bounds[j].is_fixed() && self.z[j].abs() <= tol.dual_tol)
         };
         if primal_first {
             CleanupMethod::Primal
@@ -3689,8 +3744,9 @@ impl Crossover {
                 && entering.is_none()
                 && pricing_tol > SUPPORT_PRICING_TOL
                 && self.nonbase.iter().any(|&j| {
-                    (!self.upper[j].is_finite() && self.z[j] < -SUPPORT_PRICING_TOL)
-                        || (!self.lower[j].is_finite() && self.z[j] > SUPPORT_PRICING_TOL)
+                    let b = self.bounds[j];
+                    (!b.ub.is_finite() && self.z[j] < -SUPPORT_PRICING_TOL)
+                        || (!b.lb.is_finite() && self.z[j] > SUPPORT_PRICING_TOL)
                 })
             {
                 pricing_tol = SUPPORT_PRICING_TOL;
@@ -3829,26 +3885,25 @@ impl Crossover {
             vec![0.; self.z.len()],
         );
         if self.threads > 1 && self.nonbase.len() >= PARALLEL_SCAN_MIN {
-            let (matrix, cost, lower, upper, sx) =
-                (&self.matrix, &self.cost, &self.lower, &self.upper, &self.x);
+            let (matrix, cost, bounds, sx) = (&self.matrix, &self.cost, &self.bounds, &self.x);
             let evaluated: Option<Vec<(usize, f64, f64)>> = self
                 .nonbase
                 .par_iter()
                 .map(|&j| {
                     let price = shifted_price_from(matrix, j, cost[j], &y);
+                    let b = bounds[j];
                     let xj = if price > tol.dual_tol {
-                        lower[j]
+                        b.lb
                     } else if price < -tol.dual_tol {
-                        upper[j]
+                        b.ub
+                    } else if b.lb.is_finite()
+                        && (!b.ub.is_finite() || sx[j] - b.lb <= b.ub - sx[j])
+                    {
+                        b.lb
+                    } else if b.ub.is_finite() {
+                        b.ub
                     } else {
-                        let (lo, hi) = (lower[j], upper[j]);
-                        if lo.is_finite() && (!hi.is_finite() || sx[j] - lo <= hi - sx[j]) {
-                            lo
-                        } else if hi.is_finite() {
-                            hi
-                        } else {
-                            0.0
-                        }
+                        0.0
                     };
                     (price.is_finite() && xj.is_finite()).then_some((j, price, xj))
                 })
@@ -3866,11 +3921,12 @@ impl Crossover {
         } else {
             for &j in &self.nonbase {
                 let price = self.shifted_price(j, self.cost[j], &y);
+                let b = self.bounds[j];
                 z[j] = price;
                 x[j] = if price > tol.dual_tol {
-                    self.lower[j]
+                    b.lb
                 } else if price < -tol.dual_tol {
-                    self.upper[j]
+                    b.ub
                 } else {
                     self.nearest_bound(j)
                 };
@@ -3886,10 +3942,8 @@ impl Crossover {
         self.factor.ftran(&mut self.direction, self.ftran_density);
         for (p, &j) in self.base.iter().enumerate() {
             x[j] = self.direction.array[p];
-            if !x[j].is_finite()
-                || self.lower[j] - x[j] > tol.primal_tol
-                || x[j] - self.upper[j] > tol.primal_tol
-            {
+            let b = self.bounds[j];
+            if !x[j].is_finite() || b.lb - x[j] > tol.primal_tol || x[j] - b.ub > tol.primal_tol {
                 return false;
             }
         }
@@ -4133,7 +4187,7 @@ fn validate_crossover_input(lp: &LpModel, seed: &CrossoverSeed) -> Result<usize,
         || lp.a_start.first() != Some(&0)
         || lp.a_start.last() != Some(&lp.a_value.len())
         || lp.a_index.len() != lp.a_value.len()
-        || lp.a_start.windows(2).any(|w| w[0] > w[1])
+        || !lp.a_start.is_sorted()
         || lp.a_index.iter().any(|&r| r >= m)
     {
         return Err("Invalid crossover dimensions or CSC matrix".into());
@@ -7986,5 +8040,33 @@ mod tests {
             .count();
         assert_eq!(priced_basics, 0);
         assert_eq!(interior_nonbasics, 0);
+    }
+
+    /// Verify `Bounds` cache-line packing layout and zero-cost `LocalitySampler` wiring.
+    #[test]
+    fn bounds_packing_and_telemetry_hook_invariants() {
+        assert_eq!(std::mem::size_of::<Bounds>(), 16);
+        assert_eq!(std::mem::align_of::<Bounds>(), 8);
+        #[cfg(not(feature = "mem-telemetry"))]
+        assert_eq!(std::mem::size_of::<LocalitySampler>(), 0);
+
+        let mut sampler = LocalitySampler::with_sample_mask(0);
+        let bounds = vec![Bounds::new(0.0, 1.0); 32];
+        let x = vec![0.5_f64; 32];
+        let z = vec![0.0_f64; 32];
+        sampler.maybe_sample(
+            0,
+            &[SliceSpan::of(&bounds), SliceSpan::of(&x), SliceSpan::of(&z)],
+            &[0, 5, 17, 31],
+        );
+        #[cfg(feature = "mem-telemetry")]
+        {
+            let snap = sampler.snapshot();
+            assert_eq!(snap.samples, 4);
+            assert!(snap.ws_pages >= 1);
+            assert!(snap.pages_per_lookup > 0.0);
+        }
+        #[cfg(not(feature = "mem-telemetry"))]
+        assert!(sampler.snapshot().is_empty());
     }
 }

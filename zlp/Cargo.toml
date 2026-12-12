@@ -9,7 +9,11 @@ repository.workspace = true
 [features]
 default = []
 flamegraph = ["dep:pprof"]
-mem-telemetry = ["zlp-telemetry/mem-telemetry", "zlp-simplex/mem-telemetry"]
+mem-telemetry = [
+    "zlp-telemetry/mem-telemetry",
+    "zlp-simplex/mem-telemetry",
+    "zlp-ipm/mem-telemetry",
+]
 
 [[bin]]
 name = "zlp"
