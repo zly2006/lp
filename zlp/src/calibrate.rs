@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zlp_io::mps::LpModel;
 use zlp_simplex::simplex::{DualSimplexOptions, SimplexMethod, solve_lp};
@@ -64,8 +64,8 @@ pub struct CpuInfo {
 impl CpuInfo {
     /// Detect host CPU vendor, brand string, and SIMD capabilities via CPUID / OS probes.
     pub fn detect() -> &'static Self {
-        static DETECTED: OnceLock<CpuInfo> = OnceLock::new();
-        DETECTED.get_or_init(Self::detect_uncached)
+        static DETECTED: LazyLock<CpuInfo> = LazyLock::new(CpuInfo::detect_uncached);
+        &DETECTED
     }
 
     fn detect_uncached() -> Self {
@@ -114,39 +114,19 @@ impl CpuInfo {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[allow(unused_unsafe)]
 fn detect_x86_cpuid_strings() -> (CpuVendor, String) {
-    use std::arch::x86_64::__cpuid;
-    let leaf0 = unsafe { __cpuid(0) };
-    let mut vendor_bytes = [0u8; 12];
-    vendor_bytes[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
-    vendor_bytes[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
-    vendor_bytes[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
-    let vendor_str = std::str::from_utf8(&vendor_bytes).unwrap_or("");
+    let cpuid = raw_cpuid::CpuId::new();
+    let vendor_info = cpuid.get_vendor_info();
+    let vendor_str = vendor_info.as_ref().map(|v| v.as_str()).unwrap_or("");
     let vendor = match vendor_str {
         "GenuineIntel" => CpuVendor::Intel,
         "AuthenticAMD" => CpuVendor::Amd,
         _ => CpuVendor::Other,
     };
-    let ext_max = unsafe { __cpuid(0x8000_0000) }.eax;
-    let brand = if ext_max >= 0x8000_0004 {
-        let mut buf = [0u8; 48];
-        for (k, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004]
-            .into_iter()
-            .enumerate()
-        {
-            let r = unsafe { __cpuid(leaf) };
-            let off = k * 16;
-            buf[off..off + 4].copy_from_slice(&r.eax.to_le_bytes());
-            buf[off + 4..off + 8].copy_from_slice(&r.ebx.to_le_bytes());
-            buf[off + 8..off + 12].copy_from_slice(&r.ecx.to_le_bytes());
-            buf[off + 12..off + 16].copy_from_slice(&r.edx.to_le_bytes());
-        }
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        String::from_utf8_lossy(&buf[..end]).trim().to_string()
-    } else {
-        vendor_str.to_string()
-    };
+    let brand = cpuid
+        .get_processor_brand_string()
+        .map(|b| b.as_str().to_string())
+        .unwrap_or_else(|| vendor_str.to_string());
     (vendor, brand)
 }
 

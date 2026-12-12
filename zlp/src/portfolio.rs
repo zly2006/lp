@@ -6,7 +6,7 @@
 //! can share one hardened, deterministic, NaN-safe scheduler.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// Configuration for [`AdaptivePortfolio`].
 #[derive(Clone, Copy, Debug)]
@@ -215,10 +215,12 @@ impl LpArm {
 /// Global adaptive LP portfolio state that learns across repeated LP solves
 /// within a process (e.g. root + node LP streams inside MIP/LNS), with
 /// zero-cost fallback on single-shot CLI invocations.
-static GLOBAL_LP_PORTFOLIO: OnceLock<Mutex<AdaptivePortfolio<{ LpArm::COUNT }>>> = OnceLock::new();
+static GLOBAL_LP_PORTFOLIO: LazyLock<Mutex<AdaptivePortfolio<{ LpArm::COUNT }>>> =
+    LazyLock::new(|| Mutex::new(AdaptivePortfolio::default()));
 
+/// Return the process-wide adaptive LP portfolio lock.
 pub fn global_lp_portfolio() -> &'static Mutex<AdaptivePortfolio<{ LpArm::COUNT }>> {
-    GLOBAL_LP_PORTFOLIO.get_or_init(|| Mutex::new(AdaptivePortfolio::default()))
+    &GLOBAL_LP_PORTFOLIO
 }
 
 /// Execute `f` inside a cached Rayon thread pool of size `threads` (avoids
@@ -227,10 +229,10 @@ pub fn run_in_cached_pool<R: Send>(threads: usize, f: impl FnOnce() -> R + Send)
     if threads <= 1 {
         return f();
     }
-    static POOLS: OnceLock<Mutex<BTreeMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
-    let map = POOLS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    static POOLS: LazyLock<Mutex<BTreeMap<usize, Arc<rayon::ThreadPool>>>> =
+        LazyLock::new(|| Mutex::new(BTreeMap::new()));
     let pool = {
-        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = POOLS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.get(&threads) {
             Some(Arc::clone(existing))
         } else {

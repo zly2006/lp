@@ -5,6 +5,10 @@ edition = "2024"
 description = "LP model representation and MPS I/O (.mps, .mps.gz)"
 
 [dependencies]
+fast-float2 = "0.2"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+memchr = "2"
+rustc-hash = "2"
 
 [lints]
 workspace = true

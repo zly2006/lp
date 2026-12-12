@@ -1,73 +1,21 @@
 //! Standard MPS file reader (ROWS, COLUMNS, RHS, RANGES, BOUNDS, ENDATA).
 
 use crate::INF;
+use flate2::bufread::GzDecoder;
 #[cfg(test)]
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
+use rustc_hash::FxHasher;
 use std::fs::File;
-#[cfg(test)]
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::Hasher;
 use std::io::{BufRead, BufReader, ErrorKind};
 use std::path::Path;
-use std::process::{Command, Stdio};
 
-#[cfg(test)]
-#[derive(Default)]
-struct FxHasher(u64);
-
-#[cfg(test)]
-impl Hasher for FxHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        let mut h = self.0;
-        h ^= h >> 33;
-        h = h.wrapping_mul(0xff51afd7ed558ccd);
-        h ^= h >> 33;
-        h = h.wrapping_mul(0xc4ceb9fe1a85ec53);
-        h ^ (h >> 33)
-    }
-    #[inline]
-    fn write(&mut self, mut bytes: &[u8]) {
-        const K: u64 = 0x517cc1b727220a95;
-        let mut h = self.0;
-        while bytes.len() >= 8 {
-            h = (h.rotate_left(5) ^ u64::from_ne_bytes(bytes[..8].try_into().unwrap()))
-                .wrapping_mul(K);
-            bytes = &bytes[8..];
-        }
-        if bytes.len() >= 4 {
-            h = (h.rotate_left(5) ^ u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64)
-                .wrapping_mul(K);
-            bytes = &bytes[4..];
-        }
-        for &b in bytes {
-            h = (h.rotate_left(5) ^ b as u64).wrapping_mul(K);
-        }
-        self.0 = h;
-    }
-}
-
-#[cfg(test)]
-type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
-
+/// Hash raw MPS identifier bytes with `rustc_hash::FxHasher`.
 #[inline]
-fn hash_name_bytes(mut bytes: &[u8]) -> u64 {
-    const K: u64 = 0x517cc1b727220a95;
-    let mut h = bytes.len() as u64;
-    while bytes.len() >= 8 {
-        h = (h.rotate_left(5) ^ u64::from_ne_bytes(bytes[..8].try_into().unwrap())).wrapping_mul(K);
-        bytes = &bytes[8..];
-    }
-    if bytes.len() >= 4 {
-        h = (h.rotate_left(5) ^ u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64)
-            .wrapping_mul(K);
-        bytes = &bytes[4..];
-    }
-    for &b in bytes {
-        h = (h.rotate_left(5) ^ b as u64).wrapping_mul(K);
-    }
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xff51afd7ed558ccd);
-    h ^ (h >> 33)
+fn hash_name_bytes(bytes: &[u8]) -> u64 {
+    let mut hasher = FxHasher::default();
+    hasher.write(bytes);
+    hasher.finish()
 }
 
 /// Contiguous byte-arena hash table mapping MPS names (`&[u8]`) to `usize` IDs
@@ -193,128 +141,26 @@ impl NameTable {
     }
 }
 
-/// Bit-exact fast-path parser for ASCII integers, decimals, and scientific notation
-/// with `<= 15` significant digits and effective decimal exponent in `-22..=22`
-/// (Clinger's exact IEEE-754 binary64 fast path: both `acc < 10^15 < 2^53` and
-/// `10^|k|` for `|k| <= 22` are exact in `f64`, so a single multiply/divide yields
-/// exact IEEE-754 rounding). Delegates everything else to `str::parse::<f64>()`.
+/// Exact IEEE-754 binary64 parser for ASCII MPS numeric tokens via `fast-float2`,
+/// with fallback handling for legacy Fortran `D`/`d` exponent notation.
 #[inline]
 fn parse_mps_f64_bytes(b: &[u8]) -> Result<f64, ()> {
-    const POW10: [f64; 23] = [
-        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
-        1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
-    ];
-    if !b.is_empty() && b.len() <= 32 {
-        let mut i = 0usize;
-        let neg = match b[0] {
-            b'-' => {
-                i = 1;
-                true
-            }
-            b'+' => {
-                i = 1;
-                false
-            }
-            _ => false,
-        };
-        let mut acc = 0u64;
-        let mut sig_digits = 0u8;
-        let mut any_digit = false;
-        let mut saw_dot = false;
-        let mut frac_exp = 0i32;
-        let mut fast_ok = true;
-        let mut has_exp = false;
-        while i < b.len() {
-            let ch = b[i];
-            if ch.is_ascii_digit() {
-                any_digit = true;
-                let d = (ch - b'0') as u64;
-                if acc == 0 {
-                    if d != 0 {
-                        acc = d;
-                        sig_digits = 1;
-                    }
-                    if saw_dot {
-                        frac_exp -= 1;
-                    }
-                } else if sig_digits < 15 {
-                    acc = acc * 10 + d;
-                    sig_digits += 1;
-                    if saw_dot {
-                        frac_exp -= 1;
-                    }
-                } else if d == 0 {
-                    if !saw_dot {
-                        frac_exp += 1;
-                    }
-                } else {
-                    fast_ok = false;
-                    break;
-                }
-            } else if ch == b'.' && !saw_dot {
-                saw_dot = true;
-            } else if ch == b'e' || ch == b'E' {
-                has_exp = true;
-                i += 1;
-                break;
-            } else {
-                fast_ok = false;
-                break;
-            }
-            i += 1;
-        }
-        if fast_ok && any_digit {
-            let mut exp_val = 0i32;
-            if has_exp {
-                let mut exp_neg = false;
-                if i < b.len() {
-                    if b[i] == b'-' {
-                        exp_neg = true;
-                        i += 1;
-                    } else if b[i] == b'+' {
-                        i += 1;
-                    }
-                }
-                let mut exp_digits = 0u8;
-                while i < b.len() {
-                    let ch = b[i];
-                    if ch.is_ascii_digit() && exp_digits < 3 {
-                        exp_val = exp_val * 10 + (ch - b'0') as i32;
-                        exp_digits += 1;
-                        i += 1;
-                    } else {
-                        fast_ok = false;
-                        break;
-                    }
-                }
-                if exp_digits == 0 {
-                    fast_ok = false;
-                } else if exp_neg {
-                    exp_val = -exp_val;
-                }
-            }
-            if fast_ok {
-                if acc == 0 {
-                    return Ok(if neg { -0.0 } else { 0.0 });
-                }
-                let total_exp = frac_exp + exp_val;
-                if (-22..=22).contains(&total_exp) {
-                    let v = if total_exp == 0 {
-                        acc as f64
-                    } else if total_exp > 0 {
-                        (acc as f64) * POW10[total_exp as usize]
-                    } else {
-                        (acc as f64) / POW10[(-total_exp) as usize]
-                    };
-                    return Ok(if neg { -v } else { v });
-                }
-            }
-        }
+    let b = b.trim_ascii();
+    if let Ok(v) = fast_float2::parse::<f64, _>(b) {
+        return Ok(v);
     }
-    std::str::from_utf8(b)
-        .ok()
-        .and_then(|s| s.parse::<f64>().ok())
-        .ok_or(())
+    if b.len() <= 64 && b.iter().any(|&c| c == b'D' || c == b'd') {
+        let mut buf = [0u8; 64];
+        for (dst, &src) in buf[..b.len()].iter_mut().zip(b) {
+            *dst = if src == b'D' || src == b'd' {
+                b'e'
+            } else {
+                src
+            };
+        }
+        return fast_float2::parse::<f64, _>(&buf[..b.len()]).map_err(|_| ());
+    }
+    Err(())
 }
 
 /// Tokenize an ASCII MPS data line on whitespace, stopping at `$` inline comments.
@@ -411,31 +257,14 @@ impl LpModel {
 
     pub fn from_mps_file_with_sense<P: AsRef<Path>>(path: P) -> Result<(Self, f64), String> {
         let p = path.as_ref();
+        let file = File::open(p).map_err(|e| format!("Failed to open {p:?}: {e}"))?;
         if p.extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("gz"))
         {
-            let mut child = Command::new("gzip")
-                .args(["-dc"])
-                .arg(p)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| format!("Failed to spawn gzip for {p:?}: {e}"))?;
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| format!("Failed to capture gzip stdout for {p:?}"))?;
-            let res = Self::from_mps_reader_with_sense(BufReader::with_capacity(1 << 20, stdout));
-            let st = child
-                .wait()
-                .map_err(|e| format!("Failed to wait for gzip: {e}"))?;
-            if !st.success() {
-                return Err(format!("gzip failed for {p:?}: {st}"));
-            }
-            res
+            let decoder = GzDecoder::new(BufReader::with_capacity(1 << 16, file));
+            Self::from_mps_reader_with_sense(BufReader::with_capacity(1 << 20, decoder))
         } else {
-            let file = File::open(p).map_err(|e| format!("Failed to open {p:?}: {e}"))?;
             Self::from_mps_reader_with_sense(BufReader::with_capacity(1 << 20, file))
         }
     }
@@ -804,13 +633,13 @@ impl LpModel {
             }
             let buf_len = buf.len();
             if done {
-                // Keep draining to EOF so truncated gzip streams still fail on wait().
+                // Keep draining to EOF so truncated gzip streams still fail CRC/trailer checks.
                 reader.consume(buf_len);
                 continue;
             }
             let mut pos = 0usize;
             if !carry.is_empty() {
-                if let Some(rel) = buf.iter().position(|&b| b == b'\n') {
+                if let Some(rel) = memchr::memchr(b'\n', buf) {
                     carry.extend_from_slice(&buf[..rel]);
                     done = process_line(&carry)?;
                     carry.clear();
@@ -822,7 +651,7 @@ impl LpModel {
                 }
             }
             while !done && pos < buf_len {
-                if let Some(rel) = buf[pos..].iter().position(|&b| b == b'\n') {
+                if let Some(rel) = memchr::memchr(b'\n', &buf[pos..]) {
                     done = process_line(&buf[pos..pos + rel])?;
                     pos += rel + 1;
                 } else {
@@ -915,7 +744,7 @@ pub fn canonicalize_csc(
         || indices.len() != values.len()
         || starts.first() != Some(&0)
         || starts.last() != Some(&indices.len())
-        || starts.windows(2).any(|w| w[0] > w[1])
+        || !starts.is_sorted()
     {
         return Err("Invalid CSC structure or nonfinite coefficient".into());
     }
@@ -950,7 +779,7 @@ pub fn canonicalize_csc(
         let s = starts[c];
         let e = starts[c + 1];
         let is_col_clean =
-            indices[s..e].windows(2).all(|w| w[0] < w[1]) && values[s..e].iter().all(|&v| v != 0.0);
+            indices[s..e].is_sorted_by(|a, b| a < b) && values[s..e].iter().all(|&v| v != 0.0);
         if is_col_clean {
             ni.extend_from_slice(&indices[s..e]);
             nv.extend_from_slice(&values[s..e]);
@@ -1047,14 +876,17 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let compressed = dir.join("input.mps.gz");
         assert!(LpModel::from_mps_file(&compressed).is_err());
-        let plain = dir.join("input.mps");
-        std::fs::write(&plain, format!("OBJSENSE MAX\n{BOX_MODEL}")).unwrap();
-        let output = Command::new("gzip").arg("-c").arg(&plain).output().unwrap();
-        assert!(output.status.success());
-        std::fs::write(&compressed, &output.stdout).unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(
+            &mut encoder,
+            format!("OBJSENSE MAX\n{BOX_MODEL}").as_bytes(),
+        )
+        .unwrap();
+        let gz_bytes = encoder.finish().unwrap();
+        std::fs::write(&compressed, &gz_bytes).unwrap();
         let (model, sign) = LpModel::from_mps_file_with_sense(&compressed).unwrap();
         assert_eq!((sign, model.obj_offset), (-1.0, -3.0));
-        std::fs::write(&compressed, &output.stdout[..output.stdout.len() - 4]).unwrap();
+        std::fs::write(&compressed, &gz_bytes[..gz_bytes.len() - 4]).unwrap();
         assert!(LpModel::from_mps_file(&compressed).is_err());
         std::fs::write(&compressed, b"not a gzip stream").unwrap();
         assert!(LpModel::from_mps_file(&compressed).is_err());
@@ -1101,7 +933,7 @@ mod tests {
     #[test]
     fn fast_map_sequential_8byte_row_names_no_clustering() {
         let t0 = std::time::Instant::now();
-        let mut map: FastMap<String, usize> = FastMap::default();
+        let mut map: FxHashMap<String, usize> = FxHashMap::default();
         for i in 0..50_000usize {
             map.insert(format!("R{:07}", 1_000_000 + i), i);
         }
@@ -1189,8 +1021,11 @@ mod tests {
                 }
             }
         }
+        assert_eq!(parse_mps_f64_bytes(b"1.5D-3").unwrap(), 1.5e-3);
+        assert_eq!(parse_mps_f64_bytes(b"-2.5d+2").unwrap(), -250.0);
+        assert_eq!(parse_mps_f64_bytes(b"  42.5  ").unwrap(), 42.5);
         for bad in [
-            "", ".", "-.", "+", "-", "1e", "1e+", "1e-", "1.2.3", "abc", "1e2x",
+            "", ".", "-.", "+", "-", "1e", "1e+", "1e-", "1.2.3", "abc", "1e2x", "1D", "bad",
         ] {
             assert!(
                 parse_mps_f64_bytes(bad.as_bytes()).is_err(),

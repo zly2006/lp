@@ -7,6 +7,7 @@
 //! a successful factorization alone never certifies a Newton direction.
 
 use super::api::*;
+use crossbeam_queue::SegQueue;
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::linalg::cholesky::ldlt::factor as dense_ldlt;
 use faer::linalg::cholesky::llt::factor as dense_llt;
@@ -18,13 +19,14 @@ use faer::sparse::linalg::{amd, qr};
 use faer::sparse::{SparseColMatRef, SymbolicSparseColMat, SymbolicSparseColMatRef};
 use faer::{Accum, Conj, Mat, MatMut, MatRef, Par};
 use rayon::prelude::*;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 fn ipm_profile_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("ZLP_IPM_PROFILE").is_some())
+    static ENABLED: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("ZLP_IPM_PROFILE").is_some());
+    *ENABLED
 }
 
 #[derive(Default)]
@@ -131,7 +133,7 @@ fn validate(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<(), KktE
         || a.start.first() != Some(&0)
         || a.start.last() != Some(&a.row.len())
         || a.row.len() != a.value.len()
-        || a.start.windows(2).any(|w| w[0] > w[1])
+        || !a.start.is_sorted()
         || f.logical_row.iter().any(|&r| r as usize >= a.rows)
         || !opt.refinement_tol.is_finite()
         || opt.refinement_tol <= 0.0
@@ -143,7 +145,7 @@ fn validate(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<(), KktE
             check_stop(ctl)?;
         }
         let rows = &a.row[a.start[j]..a.start[j + 1]];
-        if rows.iter().any(|&r| r as usize >= a.rows) || rows.windows(2).any(|w| w[0] >= w[1]) {
+        if rows.iter().any(|&r| r as usize >= a.rows) || !rows.is_sorted_by(|a, b| a < b) {
             return Err(failed(
                 "CSC columns must have sorted, unique, in-range rows",
             ));
@@ -772,17 +774,13 @@ struct StripeScratch {
 }
 
 struct PooledStripeScratch<'a> {
-    pool: &'a Mutex<Vec<StripeScratch>>,
+    pool: &'a SegQueue<StripeScratch>,
     buf: Option<StripeScratch>,
 }
 
 impl<'a> PooledStripeScratch<'a> {
-    fn take(pool: &'a Mutex<Vec<StripeScratch>>) -> Self {
-        let buf = pool
-            .lock()
-            .ok()
-            .and_then(|mut p| p.pop())
-            .unwrap_or_default();
+    fn take(pool: &'a SegQueue<StripeScratch>) -> Self {
+        let buf = pool.pop().unwrap_or_default();
         Self {
             pool,
             buf: Some(buf),
@@ -792,10 +790,8 @@ impl<'a> PooledStripeScratch<'a> {
 
 impl Drop for PooledStripeScratch<'_> {
     fn drop(&mut self) {
-        if let Some(buf) = self.buf.take()
-            && let Ok(mut pool) = self.pool.lock()
-        {
-            pool.push(buf);
+        if let Some(buf) = self.buf.take() {
+            self.pool.push(buf);
         }
     }
 }
@@ -812,9 +808,9 @@ struct SupernodalEtree {
     max_front: usize,
     has_parallel_solve: bool,
     chol_req: StackReq,
-    scratch_pool: Mutex<Vec<EtreeScratch>>,
-    solve_pool: Mutex<Vec<SolveScratch>>,
-    stripe_pool: Mutex<Vec<StripeScratch>>,
+    scratch_pool: SegQueue<EtreeScratch>,
+    solve_pool: SegQueue<SolveScratch>,
+    stripe_pool: SegQueue<StripeScratch>,
 }
 
 impl SupernodalEtree {
@@ -984,40 +980,30 @@ impl SupernodalEtree {
             max_front,
             has_parallel_solve,
             chol_req,
-            scratch_pool: Mutex::new(Vec::new()),
-            solve_pool: Mutex::new(Vec::new()),
-            stripe_pool: Mutex::new(Vec::new()),
+            scratch_pool: SegQueue::new(),
+            solve_pool: SegQueue::new(),
+            stripe_pool: SegQueue::new(),
         })
     }
 
     fn take_scratch(&self, n: usize) -> EtreeScratch {
-        if let Ok(mut pool) = self.scratch_pool.lock()
-            && let Some(buf) = pool.pop()
-        {
-            return buf;
-        }
-        EtreeScratch::new(n, self.chol_req)
+        self.scratch_pool
+            .pop()
+            .unwrap_or_else(|| EtreeScratch::new(n, self.chol_req))
     }
 
     fn put_scratch(&self, buf: EtreeScratch) {
-        if let Ok(mut pool) = self.scratch_pool.lock() {
-            pool.push(buf);
-        }
+        self.scratch_pool.push(buf);
     }
 
     fn take_solve_scratch(&self, n: usize) -> SolveScratch {
-        if let Ok(mut pool) = self.solve_pool.lock()
-            && let Some(buf) = pool.pop()
-        {
-            return buf;
-        }
-        SolveScratch::new(n, self.max_front)
+        self.solve_pool
+            .pop()
+            .unwrap_or_else(|| SolveScratch::new(n, self.max_front))
     }
 
     fn put_solve_scratch(&self, buf: SolveScratch) {
-        if let Ok(mut pool) = self.solve_pool.lock() {
-            pool.push(buf);
-        }
+        self.solve_pool.push(buf);
     }
 
     #[inline]
@@ -1675,7 +1661,7 @@ impl<'a> EtreeFactorCtx<'a> {
                     self.factor_subtree::<LDLT>(c_idx, ct, tls)?;
                 }
             } else {
-                // Execute tiny leaf subtrees inline on `tls` to avoid Mutex/Rayon
+                // Execute tiny leaf subtrees inline on `tls` to avoid pool/Rayon
                 // overhead, and dispatch only non-trivial subtrees in parallel.
                 let mut heavy_children = Vec::with_capacity(par_count);
                 for &c in children {
@@ -1931,7 +1917,7 @@ impl<'a> EtreeSolveCtx<'a> {
                 }
             } else {
                 // Run lightweight children inline on `tls` so we never allocate
-                // scratch buffers or lock `solve_pool` for tiny leaves.
+                // scratch buffers or touch `solve_pool` for tiny leaves.
                 let mut heavy_children = Vec::with_capacity(heavy);
                 let mut heavy_total = 0usize;
                 for &c in children {
