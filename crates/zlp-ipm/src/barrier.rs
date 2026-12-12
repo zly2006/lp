@@ -454,7 +454,12 @@ fn regularization(
     }
 }
 
-fn retry_regularization(reg: &mut Reg, error: &KktError, attempt: usize) -> bool {
+fn retry_regularization(
+    reg: &mut Reg,
+    error: &KktError,
+    attempt: usize,
+    used_augmented: bool,
+) -> bool {
     if !matches!(
         error,
         KktError::FactorFailed(_) | KktError::InaccurateSolve { .. }
@@ -464,10 +469,27 @@ fn retry_regularization(reg: &mut Reg, error: &KktError, attempt: usize) -> bool
     // Two conservative retries usually suffice. From the late-barrier floor
     // of 1e-14, six decade steps would stop at 1e-8, never reaching the
     // admissible 1e-4 shift even after persistent inertia or solve failures.
+    let factor_failed = matches!(error, KktError::FactorFailed(_));
     let growth = if attempt < 2 { 10.0 } else { 100.0 };
+    let next_primal = (growth * reg.primal).min(1e-4);
+    // In NormalEquations `A (H + r_p I)^{-1} A^T + r_d I`, late-barrier
+    // InaccurateSolve typically stems from `z/s -> 0` making `(H + r_p)^{-1}`
+    // blow up; escalating `reg.primal` first (before raising `reg.dual` above
+    // `2e-10`) avoids systematic `r_d * dy` primal error that stalls `r_b^T y`
+    // (the duality gap) on large full-rank LPs. In Augmented KKT, `H` is not
+    // inverted into normal equations and near-dependent rows genuinely need
+    // balanced `reg.dual`, so escalate both sides symmetrically.
+    let next_dual = if !used_augmented && !factor_failed && attempt < 2 && reg.dual >= 2e-10 {
+        reg.dual
+    } else if !used_augmented && !factor_failed && reg.dual > reg.primal * 4.0 && reg.dual >= 2e-10
+    {
+        reg.dual.max(next_primal).min(1e-4)
+    } else {
+        (growth * reg.dual).min(1e-4)
+    };
     let next = Reg {
-        primal: (growth * reg.primal).min(1e-4),
-        dual: (growth * reg.dual).min(1e-4),
+        primal: next_primal,
+        dual: next_dual,
     };
     if next == *reg {
         return false;
@@ -486,15 +508,18 @@ fn solve_regularized<T>(
     ctl: &Control<'_>,
     mut solve: impl FnMut(&mut dyn NewtonSystem, Reg, FactorStats) -> Result<T, KktError>,
 ) -> Result<(T, usize), KktError> {
+    let mut last_used_augmented = false;
     for attempt in 0..=MAX_FACTOR_RETRIES {
         if ctl.is_stopped() {
             return Err(KktError::Interrupted);
         }
-        match kkt
-            .refactor(h, *reg, ctl)
-            .and_then(|stats| solve(kkt, *reg, stats))
-        {
-            Err(e) if attempt < MAX_FACTOR_RETRIES && retry_regularization(reg, &e, attempt) => {}
+        match kkt.refactor(h, *reg, ctl).and_then(|stats| {
+            last_used_augmented = stats.used_augmented;
+            solve(kkt, *reg, stats)
+        }) {
+            Err(e)
+                if attempt < MAX_FACTOR_RETRIES
+                    && retry_regularization(reg, &e, attempt, last_used_augmented) => {}
             Ok(v) => return Ok((v, attempt)),
             Err(e) => return Err(e),
         }
@@ -1714,6 +1739,72 @@ impl Refinement {
                 residual: best_omega,
             });
         }
+        // Proximal iterative refinement (Friedlander-Orban): on main direction
+        // solves (`max_steps > 1`) when escalated regularization is active
+        // (`reg >= 1e-8`), refine against the unregularized 6-block system
+        // using the existing regularized factor. Accept updates strictly while
+        // the unregularized backward error drops by at least 2x (safe and fast
+        // on singular / rank-deficient LPs where unregularized error stalls).
+        if max_steps > 1 && (equations.reg.primal >= 1e-8 || equations.reg.dual >= 1e-8) {
+            let unreg_tol = equations.options.refinement_tol.min(ref_tol);
+            let unreg_eq = NewtonEquations {
+                reg: Reg {
+                    primal: 0.0,
+                    dual: 0.0,
+                },
+                ..*equations
+            };
+            let mut best_u = self.defect.residual(
+                &unreg_eq,
+                d,
+                rhs,
+                &mut self.abs_rows,
+                &mut self.rx,
+                &self.row_norms,
+                &self.col_norms,
+                self.csr.as_ref(),
+                &mut self.par_rb,
+                &mut self.par_ar,
+                ctl.threads,
+            );
+            let prox_passes = max_steps.min(3);
+            let mut prev_u = best_u;
+            for _ in 0..prox_passes {
+                if !best_u.is_finite() || best_u <= unreg_tol || ctl.is_stopped() {
+                    break;
+                }
+                if self
+                    .defect
+                    .solve(bounds, p, &mut self.rx, &mut self.candidate, kkt, ctl)
+                    .is_err()
+                {
+                    break;
+                }
+                add_interior_par(&mut self.candidate, d, 1.0, 1.0, ctl.threads);
+                let omega_u = self.defect.residual(
+                    &unreg_eq,
+                    &self.candidate,
+                    rhs,
+                    &mut self.abs_rows,
+                    &mut self.rx,
+                    &self.row_norms,
+                    &self.col_norms,
+                    self.csr.as_ref(),
+                    &mut self.par_rb,
+                    &mut self.par_ar,
+                    ctl.threads,
+                );
+                if !omega_u.is_finite() || omega_u >= best_u {
+                    break;
+                }
+                std::mem::swap(d, &mut self.candidate);
+                best_u = omega_u;
+                if best_u > 0.75 * prev_u {
+                    break;
+                }
+                prev_u = best_u;
+            }
+        }
         Ok(elapsed)
     }
 }
@@ -2013,7 +2104,10 @@ fn correctors(
         // finiteness and magnitude-ratio guards is 2-3x faster per corrector.
         // Keep the backward-error check for tight-tolerance solves or under
         // emergency regularization (`>= 1e-6`).
-        let fast_mcc = tol_min >= 1e-8 && equations.reg.primal < 1e-6 && equations.reg.dual < 1e-6;
+        let fast_mcc = tol_min >= 1e-8
+            && equations.reg.primal < 1e-6
+            && equations.reg.dual < 1e-7
+            && !(res_scale < 1e-6 && equations.reg.primal >= 1e-8);
         if fast_mcc {
             match rhs.solve(
                 equations.bounds,
@@ -2675,8 +2769,6 @@ impl StepWork {
         }
         let (bp, bd) = blockers_par(p, d, threads);
         // Zero mu is possible when every product underflows in a degenerate tail.
-        // Allow stronger centering (up to 0.85) when the affine step is heavily
-        // blocked, and tighter reduction (down to 1e-5) for fast tail convergence.
         let sigma = if r.mu > 0.0 {
             (trial_mu_par(p, d, bp.alpha, bd.alpha, threads) / r.mu)
                 .powi(3)
@@ -2826,6 +2918,7 @@ pub fn run_barrier(
     let dt_start = t_sp.elapsed().as_secs_f64();
     let (mut dt_eval, mut dt_cert, mut dt_step, mut dt_upd) = (0.0, 0.0, 0.0, 0.0);
     let (mut best_score, mut progress_score, mut last_progress) = (f64::INFINITY, f64::INFINITY, 0);
+    let (mut progress_infeas, mut progress_mu) = (f64::INFINITY, f64::INFINITY);
     let mut crossover_window = CrossoverWindow::default();
     let (mut previous_reg, mut reg_hold, mut reg_cooldown, mut initial_mu) = (
         Reg {
@@ -2894,8 +2987,18 @@ pub fn run_barrier(
         if ctl.is_stopped() {
             break stop_status(ctl);
         }
-        if score < 0.99 * progress_score {
-            (progress_score, last_progress) = (score, iteration);
+        // In the infeasible phase, `pobj` can momentarily cross `dobj` and make
+        // `gap` dip artificially before rebounding while `primal + dual` and `mu`
+        // are still decreasing steadily; count >=5% drops in infeasibility or `mu`
+        // as real progress so `RECENTER_AFTER` does not roll back forward motion.
+        let infeas = r.primal + r.dual;
+        if score < 0.99 * progress_score
+            || (infeas > 1e-4 && (infeas < 0.95 * progress_infeas || r.mu < 0.95 * progress_mu))
+        {
+            progress_score = progress_score.min(score);
+            progress_infeas = progress_infeas.min(infeas);
+            progress_mu = progress_mu.min(r.mu);
+            last_progress = iteration;
         }
         if r.primal <= tol.primal_tol && r.dual <= tol.dual_tol && r.gap <= tol.gap_tol {
             break BarrierStatus::OptimalInterior;
@@ -2987,7 +3090,8 @@ pub fn run_barrier(
         // shift is huge > 1e-6, which must still decay promptly so residuals
         // can reach 1e-8). This eliminates the every-other-iteration retry
         // sawtooth on ill-conditioned late-barrier systems.
-        let keep_floor = reg_hold > 0 && previous_reg.primal <= 1e-6 && previous_reg.dual <= 1e-6;
+        let keep_floor =
+            reg_hold > 0 && previous_reg.primal <= 1.01e-6 && previous_reg.dual <= 1.01e-6;
         let mut reg = regularization(&r, initial_mu, previous_reg, keep_floor, &p.y);
         let decayed_after_hold =
             !keep_floor && (reg.primal < previous_reg.primal || reg.dual < previous_reg.dual);
@@ -3855,10 +3959,30 @@ mod tests {
         };
         let error = KktError::InaccurateSolve { residual: 1e-7 };
         for attempt in 0..MAX_FACTOR_RETRIES {
-            assert!(retry_regularization(&mut reg, &error, attempt));
+            assert!(retry_regularization(&mut reg, &error, attempt, false));
             assert!(reg.primal <= 1e-4 && reg.dual <= 1e-4);
         }
         assert!(reg.primal >= 0.999 * 1e-4 && reg.dual >= 0.999 * 1e-4);
+    }
+
+    #[test]
+    fn normal_equations_retry_escalates_primal_before_dual() {
+        let mut ne_reg = Reg {
+            primal: 1e-8,
+            dual: 4.8e-9,
+        };
+        let err = KktError::InaccurateSolve { residual: 1e-6 };
+        assert!(retry_regularization(&mut ne_reg, &err, 0, false));
+        assert!((ne_reg.primal - 1e-7).abs() < 1e-18);
+        assert!((ne_reg.dual - 4.8e-9).abs() < 1e-18);
+
+        let mut aug_reg = Reg {
+            primal: 1e-8,
+            dual: 4.8e-9,
+        };
+        assert!(retry_regularization(&mut aug_reg, &err, 0, true));
+        assert!((aug_reg.primal - 1e-7).abs() < 1e-18);
+        assert!((aug_reg.dual - 4.8e-8).abs() < 1e-18);
     }
 
     #[test]
