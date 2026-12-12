@@ -5126,38 +5126,12 @@ impl Crossover {
             return Ok(orig_cond);
         }
         if orig_cond == VertexCondition::Healthy {
-            if v.primal_max <= tol.primal_tol && v.dual_max <= tol.dual_tol {
-                return Ok(VertexCondition::Healthy);
-            }
-            // On zero-objective (`c = 0`) LPs, residual-only checks can report
-            // `Healthy` even when `||B^-1|| >= 1e5`. Check with `inverse_search`
-            // and apply targeted single-column repair if needed.
-            let needs_repair = match self.inverse_search() {
-                Some((_, _, pivot)) => pivot.abs() >= BASIS_REPAIR_THRESHOLD,
-                None => true,
-            };
-            if !needs_repair {
-                return Ok(VertexCondition::Healthy);
-            }
-            let orig_base = self.base.clone();
-            let orig_nonbase = self.nonbase.clone();
-            let orig_x = self.x.clone();
-            let orig_y = self.y.clone();
-            let orig_z = self.z.clone();
-            if matches!(
-                self.repair_basis_inverse(ctl)?,
-                BasisRepairOutcome::Clean { repairs } if repairs > 0
-            ) {
-                self.refresh_vertex();
-                let repaired_v = self.vertex_residuals(tol);
-                if self.vertex_condition(tol, &repaired_v) == VertexCondition::Healthy {
-                    *v = repaired_v;
-                    return Ok(VertexCondition::Healthy);
-                }
-            }
-            self.restore_partition(&orig_base, &orig_nonbase);
-            (self.x, self.y, self.z) = (orig_x, orig_y, orig_z);
-            self.refactor(ctl)?;
+            // Never swap basic columns out of an already-Healthy post-push vertex
+            // without re-running dual/primal push: even a single slack swap on an
+            // optimal basis with moderate ||B^-1|| >= 1e5 injects massive reduced-cost
+            // and primal infeasibility (e.g., rail01, atlanta-ip, irish-electricity).
+            // Ill-conditioned zero-objective crash bases are already caught before
+            // pushes by `repair_basis_inverse` in `crash_basis`.
             return Ok(VertexCondition::Healthy);
         }
         if xo_profile() {
