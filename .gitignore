@@ -1,8 +1,12 @@
 /target*
 /.local/
 /.tmp/
+.tmp/
 /benchmarks/
 /.worktrees/
+/.idea/
+__pycache__/
+*.log
 **/*.rs.bk
 *.pdb
 *.mps
