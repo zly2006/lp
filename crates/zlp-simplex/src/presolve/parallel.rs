@@ -22,31 +22,10 @@ use super::{
     Bounds, Entry, INF, INF_THRESH, LoopOutcome, PostsolveOp, Presolver, PriceRounding,
     exact_product, exact_sum, expired, has_lb, has_ub, splitmix64,
 };
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
+use nohash_hasher::{BuildNoHashHasher, IntMap};
 
-/// Identity hasher for keys that are already `splitmix64`-mixed `u64` digests.
-#[derive(Default)]
-struct IdentityU64Hasher(u64);
-
-impl Hasher for IdentityU64Hasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = self.0.rotate_left(8) ^ b as u64;
-        }
-    }
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = i;
-    }
-}
-
-type DigestMap<V> = HashMap<u64, V, BuildHasherDefault<IdentityU64Hasher>>;
+/// Identity-hashed map for keys that are already `splitmix64`-mixed `u64` digests.
+type DigestMap<V> = IntMap<u64, V>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ParallelMatch {
@@ -470,7 +449,7 @@ impl Presolver {
         let work_budget = active_nnz.saturating_mul(8).max(2_000_000);
         let mut work = 0usize;
         let mut supports: DigestMap<(usize, f64)> =
-            DigestMap::with_capacity_and_hasher(active_count, BuildHasherDefault::default());
+            DigestMap::with_capacity_and_hasher(active_count, BuildNoHashHasher::default());
         let mut normalized: DigestMap<(usize, f64)> = DigestMap::default();
         let mut dominance_pairs = Vec::new();
         let mut scratch = Vec::new();

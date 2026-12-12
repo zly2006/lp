@@ -21,6 +21,7 @@
 //! Dual steepest-edge and Devex RHS pricing and candidate management.
 
 use crate::vector::{Bounds, SparseVec};
+use fixedbitset::FixedBitSet;
 
 const COMPLETE_LIST_MAX: usize = 1024;
 const BLOCK_SHIFT: usize = 8; // 256 rows per block
@@ -28,14 +29,16 @@ const BLOCK_SIZE: usize = 1 << BLOCK_SHIFT;
 
 /// Basic columns at the start of a Devex framework, indexed by variable ID.
 pub(crate) struct DualDevex {
-    in_ref_set: Vec<bool>,
+    /// Bitset marking variables in the current Devex reference framework.
+    in_ref_set: FixedBitSet,
+    /// Accepted pivots since the last reference-framework reset.
     pivots: usize,
 }
 
 impl DualDevex {
     pub(crate) fn new(basis: &[usize], rhs: &mut DualRhs) -> Self {
         let mut framework = Self {
-            in_ref_set: vec![false; rhs.num_col + rhs.num_row],
+            in_ref_set: FixedBitSet::with_capacity(rhs.num_col + rhs.num_row),
             pivots: 0,
         };
         framework.reset(basis, rhs);
@@ -43,9 +46,9 @@ impl DualDevex {
     }
 
     pub(crate) fn reset(&mut self, basis: &[usize], rhs: &mut DualRhs) {
-        self.in_ref_set.fill(false);
+        self.in_ref_set.clear();
         for &col in basis {
-            self.in_ref_set[col] = true;
+            self.in_ref_set.insert(col);
         }
         self.pivots = 0;
         rhs.reset_weights();
@@ -55,9 +58,9 @@ impl DualDevex {
     /// The basic part is e_p. The priced nonbasic row already contains
     /// rho[r] for logical columns and rho^T A_j for structural columns.
     pub(crate) fn pivot_weight(&self, leaving: usize, nonbasic: &[usize], row: &SparseVec) -> f64 {
-        let mut weight = f64::from(self.in_ref_set[leaving]);
+        let mut weight = f64::from(self.in_ref_set.contains(leaving));
         for &slot in &row.index[..row.count] {
-            if self.in_ref_set[nonbasic[slot]] {
+            if self.in_ref_set.contains(nonbasic[slot]) {
                 weight += row.array[slot].powi(2);
             }
         }
@@ -760,7 +763,12 @@ mod tests {
             let mut aq = SparseVec::new(2);
             aq.set_unit(0);
             framework.update(&mut rhs, &[1, 3], &aq, 0, exact);
-            assert_eq!(framework.in_ref_set, [false, true, false, true]);
+            assert_eq!(
+                (0..4)
+                    .map(|i| framework.in_ref_set.contains(i))
+                    .collect::<Vec<_>>(),
+                [false, true, false, true]
+            );
             assert_eq!(framework.pivots, 0);
             assert_eq!(rhs.work_weight, [1.0; 2]);
         }

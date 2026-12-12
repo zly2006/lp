@@ -305,9 +305,9 @@ fn primal_attempt(
 
     // Harris Devex state.
     let mut devex_w = vec![1.0f64; num_col];
-    let mut in_ref_set = vec![0u8; tot_num];
+    let mut in_ref_set = fixedbitset::FixedBitSet::with_capacity(tot_num);
     for &c in &nonbase_index {
-        in_ref_set[c] = 1;
+        in_ref_set.insert(c);
     }
     let mut ref_pivots = 0usize;
     let mut pricing = PrimalPricing::new(num_col, num_row);
@@ -337,9 +337,9 @@ fn primal_attempt(
     macro_rules! reset_devex {
         () => {{
             pricing.invalidate_all();
-            in_ref_set.fill(0);
+            in_ref_set.clear();
             for &c in &nonbase_index {
-                in_ref_set[c] = 1;
+                in_ref_set.insert(c);
             }
             devex_w.fill(1.0);
             ref_pivots = 0;
@@ -1259,10 +1259,10 @@ fn primal_attempt(
                 let c_out_p1 = if phase == 1 { p1_cost[row_out] } else { 0.0 };
 
                 // 6a. Exact Devex entering norm squared before basis swap.
-                let mut exact_norm_sq = f64::from(in_ref_set[entering_col]);
+                let mut exact_norm_sq = f64::from(in_ref_set.contains(entering_col));
                 for k in 0..aq_vec.count {
                     let r = aq_vec.index[k];
-                    if in_ref_set[base_index[r]] != 0 {
+                    if in_ref_set.contains(base_index[r]) {
                         let v = aq_vec.array[r];
                         exact_norm_sq += v * v;
                     }

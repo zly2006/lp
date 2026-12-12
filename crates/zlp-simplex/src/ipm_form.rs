@@ -419,7 +419,7 @@ fn validate_model(lp: &LpModel) -> Result<(), String> {
             return Err("invalid CSC offsets".into());
         }
         let rows = &lp.a_index[lo..hi];
-        if rows.iter().any(|&r| r >= m) || rows.windows(2).any(|w| w[0] >= w[1]) {
+        if rows.iter().any(|&r| r >= m) || !rows.is_sorted_by(|a, b| a < b) {
             return Err("CSC row IDs must be canonical and in range".into());
         }
     }
@@ -532,11 +532,14 @@ fn power_two(x: f64) -> f64 {
 /// Sum of binary64 products for original-model verification. FMA splits each
 /// product into two terms. Growing a nonoverlapping expansion with FastTwoSum
 /// retains *all* addition residuals, including cancellation across more than
-/// two scales. Rows that sum exactly in one word allocate no tail.
+/// two scales. Up to two nonzero partials stay inline via `SmallVec<[f64; 2]>`,
+/// avoiding per-row heap allocations for almost all LP rows.
 #[derive(Clone, Default)]
 pub struct ProductSum {
+    /// Leading (largest-magnitude) term of the non-overlapping expansion.
     high: f64,
-    tail: Vec<f64>, // nonzero partials, smallest magnitude first
+    /// Nonzero residual partials, smallest magnitude first.
+    tail: smallvec::SmallVec<[f64; 2]>,
 }
 
 impl ProductSum {

@@ -86,7 +86,7 @@ pub struct LuFactor {
     pub l_start: Vec<usize>,
     pub l_index: Vec<u32>,
     pub l_value: Vec<f64>,
-    /// LR row-wise (transpose of L, indexed by pivot step k = l_pivot_lookup[row])
+    /// LR row-wise (transpose of L, indexed by pivot step `k = l_pivot_lookup[row]`)
     pub lr_start: Vec<usize>,
     pub lr_index: Vec<u32>,
     pub lr_value: Vec<f64>,
@@ -164,7 +164,6 @@ struct BuildWorkspace {
     dense_mat: Vec<f64>,
     dense_rows: Vec<u32>,
     dense_cols: Vec<u32>,
-    dense_nz: Vec<(usize, f64)>,
 }
 
 struct DeadlineClock {
@@ -605,7 +604,7 @@ impl EtaReach {
             while self.pending[w] != 0 {
                 let mask = self.pending[w];
                 let bit = if TRANSPOSE {
-                    63 - mask.leading_zeros()
+                    mask.ilog2()
                 } else {
                     mask.trailing_zeros()
                 };
@@ -1190,7 +1189,6 @@ impl LuFactor {
                             &mut ws.dense_mat,
                             &mut ws.dense_rows,
                             &mut ws.dense_cols,
-                            &mut ws.dense_nz,
                             &mut ws.singular_replacements,
                             clock,
                         )?;
@@ -3141,9 +3139,19 @@ fn candidate_rows<'a>(
     })
 }
 
+/// Maximum panel width for right-looking blocked dense Schur LU (`A22 -= L21 * U12`).
+const DENSE_SCHUR_MAX_PANEL_WIDTH: usize = 64;
+/// Smaller panel width for medium dense Schur blocks (`96 <= rem < 384`).
+const DENSE_SCHUR_SMALL_PANEL_WIDTH: usize = 32;
+/// Active Schur dimension above which the wider 64-column GEMM panel is used.
+const DENSE_SCHUR_WIDE_PANEL_THRESHOLD: usize = 384;
+/// Minimum active Schur dimension to dispatch trailing updates to Level-3 `gemm`.
+const DENSE_SCHUR_GEMM_THRESHOLD: usize = 96;
+
 /// Finish Phase C elimination on a dense `rem x rem` active Schur complement
-/// using contiguous column-major Gaussian elimination with partial pivoting
-/// and 4-column unrolled FMA trailing updates.
+/// using right-looking blocked column-major LU with partial pivoting, deferred
+/// column-wise row swaps (`dlaswp`), triangular panel solve (`L11 * U12 = A12`),
+/// and serial Level-3 BLAS-3 trailing updates (`A22 -= L21 * U12`) via `gemm::gemm`.
 #[allow(clippy::too_many_arguments)]
 fn factor_dense_schur(
     lu: &mut LuFactor,
@@ -3163,7 +3171,6 @@ fn factor_dense_schur(
     dense_mat: &mut Vec<f64>,
     dense_rows: &mut Vec<u32>,
     dense_cols: &mut Vec<u32>,
-    dense_nz: &mut Vec<(usize, f64)>,
     singular_replacements: &mut Vec<(usize, usize)>,
     clock: &mut DeadlineClock,
 ) -> Result<usize, String> {
@@ -3207,88 +3214,214 @@ fn factor_dense_schur(
 
     let abs_tol = lu.abs_pivot_tol;
     let mut active_cols = rem;
-    let mut k = 0usize;
-    while k < active_cols {
-        clock.check()?;
-        let col_k_base = k * rem;
-        let mut piv_r = k;
-        let mut max_abs = 0.0_f64;
-        for i in k..rem {
-            let a = mat[col_k_base + i].abs();
-            if a > max_abs {
-                max_abs = a;
-                piv_r = i;
-            }
-        }
-        if !max_abs.is_finite() || max_abs < abs_tol {
-            active_cols -= 1;
-            if k < active_cols {
-                dense_cols.swap(k, active_cols);
-                let dst_base = active_cols * rem;
-                for i in 0..rem {
-                    mat.swap(col_k_base + i, dst_base + i);
+    let panel_width = if rem >= DENSE_SCHUR_WIDE_PANEL_THRESHOLD {
+        DENSE_SCHUR_MAX_PANEL_WIDTH
+    } else if rem >= DENSE_SCHUR_GEMM_THRESHOLD {
+        DENSE_SCHUR_SMALL_PANEL_WIDTH
+    } else {
+        rem
+    };
+    let mut panel_swaps = [0usize; DENSE_SCHUR_MAX_PANEL_WIDTH];
+    let mut p0 = 0usize;
+
+    while p0 < active_cols {
+        let mut p1 = (p0 + panel_width).min(active_cols);
+        let use_deferred_swaps = p1 < active_cols;
+        let mut n_swaps = 0usize;
+        let mut k = p0;
+
+        while k < p1 {
+            clock.check()?;
+            let col_k_base = k * rem;
+            let mut piv_r = k;
+            let mut max_abs = 0.0_f64;
+            for i in k..rem {
+                let a = mat[col_k_base + i].abs();
+                if a > max_abs {
+                    max_abs = a;
+                    piv_r = i;
                 }
             }
-            continue;
-        }
-        if piv_r != k {
-            dense_rows.swap(k, piv_r);
-            for j in 0..active_cols {
-                let base = j * rem;
-                mat.swap(base + k, base + piv_r);
-            }
-        }
-        let inv_piv = 1.0 / mat[col_k_base + k];
-        let tail_start = k + 1;
-        if tail_start < rem {
-            for i in tail_start..rem {
-                mat[col_k_base + i] *= inv_piv;
-            }
-            dense_nz.clear();
-            for j in tail_start..active_cols {
-                let u = mat[j * rem + k];
-                if u != 0.0 {
-                    dense_nz.push((j, u));
-                }
-            }
-            let len = rem - tail_start;
-            let l_ptr = mat.as_ptr();
-            let m_ptr = mat.as_mut_ptr();
-            let mut idx = 0usize;
-            // SAFETY: `col_k_base` is strictly less than every `j * rem` (`j >= k + 1`),
-            // and all `j` entries in `dense_nz` are strictly increasing and `< active_cols <= rem`,
-            // so the 4 target column slices and the source L slice are completely disjoint.
-            unsafe {
-                let l_col = std::slice::from_raw_parts(l_ptr.add(col_k_base + tail_start), len);
-                while idx + 4 <= dense_nz.len() {
-                    let (j0, u0) = *dense_nz.get_unchecked(idx);
-                    let (j1, u1) = *dense_nz.get_unchecked(idx + 1);
-                    let (j2, u2) = *dense_nz.get_unchecked(idx + 2);
-                    let (j3, u3) = *dense_nz.get_unchecked(idx + 3);
-                    let c0 = std::slice::from_raw_parts_mut(m_ptr.add(j0 * rem + tail_start), len);
-                    let c1 = std::slice::from_raw_parts_mut(m_ptr.add(j1 * rem + tail_start), len);
-                    let c2 = std::slice::from_raw_parts_mut(m_ptr.add(j2 * rem + tail_start), len);
-                    let c3 = std::slice::from_raw_parts_mut(m_ptr.add(j3 * rem + tail_start), len);
-                    for i in 0..len {
-                        let lv = *l_col.get_unchecked(i);
-                        *c0.get_unchecked_mut(i) -= u0 * lv;
-                        *c1.get_unchecked_mut(i) -= u1 * lv;
-                        *c2.get_unchecked_mut(i) -= u2 * lv;
-                        *c3.get_unchecked_mut(i) -= u3 * lv;
+            if !max_abs.is_finite() || max_abs < abs_tol {
+                active_cols -= 1;
+                if k < active_cols {
+                    dense_cols.swap(k, active_cols);
+                    let dst_base = active_cols * rem;
+                    for i in 0..rem {
+                        mat.swap(col_k_base + i, dst_base + i);
                     }
-                    idx += 4;
-                }
-                while idx < dense_nz.len() {
-                    let (j0, u0) = *dense_nz.get_unchecked(idx);
-                    let c0 = std::slice::from_raw_parts_mut(m_ptr.add(j0 * rem + tail_start), len);
-                    for i in 0..len {
-                        *c0.get_unchecked_mut(i) -= u0 * *l_col.get_unchecked(i);
+                    if active_cols >= p1 {
+                        // Incoming column came from the un-updated trailing block `p1..active_cols`.
+                        // Bring it up to date with this panel's row swaps and eliminations `p0..k`.
+                        if use_deferred_swaps {
+                            let col_k = &mut mat[col_k_base..col_k_base + rem];
+                            for (s, &pr) in panel_swaps[..n_swaps].iter().enumerate() {
+                                let r = p0 + s;
+                                if pr != r {
+                                    col_k.swap(r, pr);
+                                }
+                            }
+                        }
+                        if k > p0 {
+                            let (left, right) = mat.split_at_mut(col_k_base);
+                            let col_k = &mut right[..rem];
+                            for j in p0..k {
+                                let u = col_k[j];
+                                if u != 0.0 {
+                                    let l_slice = &left[j * rem + (j + 1)..j * rem + rem];
+                                    for (dst, &lv) in col_k[(j + 1)..rem].iter_mut().zip(l_slice) {
+                                        *dst -= u * lv;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // Incoming column came from inside `[k + 1..p1)` and already has
+                        // panel swaps and eliminations `p0..k` applied.
+                        p1 = active_cols;
                     }
-                    idx += 1;
+                } else {
+                    p1 = active_cols;
+                }
+                continue;
+            }
+
+            if use_deferred_swaps {
+                panel_swaps[n_swaps] = piv_r;
+                n_swaps += 1;
+            }
+            if piv_r != k {
+                dense_rows.swap(k, piv_r);
+                let swap_cols = if use_deferred_swaps {
+                    p0..p1
+                } else {
+                    0..active_cols
+                };
+                for j in swap_cols {
+                    let base = j * rem;
+                    mat.swap(base + k, base + piv_r);
+                }
+            }
+
+            let inv_piv = 1.0 / mat[col_k_base + k];
+            let tail_start = k + 1;
+            if tail_start < rem {
+                for i in tail_start..rem {
+                    mat[col_k_base + i] *= inv_piv;
+                }
+                if tail_start < p1 {
+                    let (left, right) = mat.split_at_mut(tail_start * rem);
+                    let l_col = &left[col_k_base + tail_start..col_k_base + rem];
+                    let panel_cols = p1 - tail_start;
+                    let (chunks4, rem_cols) =
+                        right[..panel_cols * rem].split_at_mut((panel_cols / 4) * 4 * rem);
+                    for group in chunks4.chunks_exact_mut(4 * rem) {
+                        let (c0, rest) = group.split_at_mut(rem);
+                        let (c1, rest) = rest.split_at_mut(rem);
+                        let (c2, c3) = rest.split_at_mut(rem);
+                        let (u0, u1, u2, u3) = (c0[k], c1[k], c2[k], c3[k]);
+                        if (u0 != 0.0) | (u1 != 0.0) | (u2 != 0.0) | (u3 != 0.0) {
+                            let s0 = &mut c0[tail_start..rem];
+                            let s1 = &mut c1[tail_start..rem];
+                            let s2 = &mut c2[tail_start..rem];
+                            let s3 = &mut c3[tail_start..rem];
+                            for (i, &lv) in l_col.iter().enumerate() {
+                                s0[i] -= u0 * lv;
+                                s1[i] -= u1 * lv;
+                                s2[i] -= u2 * lv;
+                                s3[i] -= u3 * lv;
+                            }
+                        }
+                    }
+                    for col_j in rem_cols.chunks_exact_mut(rem) {
+                        let u = col_j[k];
+                        if u != 0.0 {
+                            for (dst, &lv) in col_j[tail_start..rem].iter_mut().zip(l_col) {
+                                *dst -= u * lv;
+                            }
+                        }
+                    }
+                }
+            }
+            k += 1;
+        }
+
+        if use_deferred_swaps {
+            // Apply deferred panel row swaps column-by-column (`dlaswp`) to avoid
+            // power-of-two cache-set thrashing across columns outside `[p0..p1)`.
+            let has_swap = panel_swaps[..n_swaps]
+                .iter()
+                .enumerate()
+                .any(|(s, &pr)| pr != p0 + s);
+            if has_swap {
+                for j in (0..p0).chain(p1..active_cols) {
+                    let col = &mut mat[j * rem..(j + 1) * rem];
+                    for (s, &pr) in panel_swaps[..n_swaps].iter().enumerate() {
+                        let r = p0 + s;
+                        if pr != r {
+                            col.swap(r, pr);
+                        }
+                    }
+                }
+            }
+
+            // Finish trailing block updates:
+            // 1. Unit lower-triangular solve `L11 * U12 = A12` for columns `p1..active_cols`.
+            // 2. Level-3 BLAS-3 Schur complement `A22 -= L21 * U12` via serial `gemm::gemm`.
+            let k_panel = p1 - p0;
+            let n_trail = active_cols.saturating_sub(p1);
+            if k_panel > 0 && n_trail > 0 {
+                let (left, right) = mat.split_at_mut(p1 * rem);
+                for c_rel in 0..n_trail {
+                    let col_c = &mut right[c_rel * rem..(c_rel + 1) * rem];
+                    for j in p0..p1 {
+                        let u = col_c[j];
+                        if u != 0.0 {
+                            let l_slice = &left[j * rem + (j + 1)..j * rem + p1];
+                            for (dst, &lv) in col_c[(j + 1)..p1].iter_mut().zip(l_slice) {
+                                *dst -= u * lv;
+                            }
+                        }
+                    }
+                }
+
+                let m_trail = rem - p1;
+                if m_trail > 0 {
+                    let m_ptr = mat.as_mut_ptr();
+                    let cs = rem as isize;
+                    // SAFETY: Within `mat[..rem * rem]`, the three submatrices
+                    // `L21` (rows `p1..rem`, cols `p0..p1`),
+                    // `U12` (rows `p0..p1`, cols `p1..active_cols`), and
+                    // `A22` (rows `p1..rem`, cols `p1..active_cols`)
+                    // are pairwise disjoint with `p0 < p1 < active_cols <= rem`.
+                    unsafe {
+                        gemm::gemm(
+                            m_trail,
+                            n_trail,
+                            k_panel,
+                            m_ptr.add(p1 * rem + p1),
+                            cs,
+                            1,
+                            true,
+                            m_ptr.add(p0 * rem + p1) as *const f64,
+                            cs,
+                            1,
+                            m_ptr.add(p1 * rem + p0) as *const f64,
+                            cs,
+                            1,
+                            1.0_f64,
+                            -1.0_f64,
+                            false,
+                            false,
+                            false,
+                            gemm::Parallelism::None,
+                        );
+                    }
                 }
             }
         }
-        k += 1;
+
+        p0 = p1;
     }
 
     // Emit factored dense L and U columns for non-singular pivots `0..active_cols`.
@@ -4658,6 +4791,109 @@ mod tests {
                 .map(|(x, y)| (x - y).abs())
                 .fold(0.0_f64, f64::max);
             assert!(err < 1e-11, "transpose={transpose} residual={err:e}");
+        }
+    }
+
+    #[test]
+    fn dense_schur_blocked_gemm_handles_rank_deficient_panels() {
+        // 160x160 dense block (>= 96 triggers blocked GEMM with nb=32 across 5 panels)
+        // with three linearly dependent columns in panel 0 (col 5 == col 0),
+        // panel 2 (col 70 == col 10), and the trailing panel (col 155 == col 12).
+        let m = 160usize;
+        let mut a_start = vec![0usize];
+        let mut a_index = Vec::new();
+        let mut a_value = Vec::new();
+        let entry = |r: usize, c: usize| -> f64 {
+            if r == c {
+                20.0 + (c as f64) * 0.01
+            } else {
+                1.0 / ((r + c + 2) as f64)
+            }
+        };
+        for c in 0..m {
+            let src_c = match c {
+                5 => 0,
+                70 => 10,
+                155 => 12,
+                _ => c,
+            };
+            for r in 0..m {
+                a_index.push(r);
+                a_value.push(entry(r, src_c));
+            }
+            a_start.push(a_index.len());
+        }
+        let matrix = SparseMatrix::from_csc(m, m, a_start, a_index, a_value);
+        let mut factor = LuFactor::new(m);
+        let mut base_index: Vec<usize> = (0..m).collect();
+        let mut nonbase_index: Vec<usize> = (m..2 * m).collect();
+        let mut inverse_nonbase: Vec<i32> = (0..2 * m)
+            .map(|j| if j < m { -1 } else { (j - m) as i32 })
+            .collect();
+        let singular = factor
+            .build(
+                &matrix,
+                &mut base_index,
+                &mut nonbase_index,
+                &mut inverse_nonbase,
+            )
+            .expect("blocked dense Schur LU must succeed on rank-deficient core");
+        assert_eq!(singular, 3);
+        assert_eq!(factor.singular_replacements().len(), 3);
+
+        let b: Vec<f64> = (0..m).map(|i| ((i * 7) % 19) as f64 * 0.1 - 0.9).collect();
+        for transpose in [false, true] {
+            let mut rhs = SparseVec::new(m);
+            rhs.copy_from_slice(&b);
+            let prod = if transpose {
+                factor.btran(&mut rhs, 1.0);
+                matvec_bt(&matrix, &base_index, &rhs.array)
+            } else {
+                factor.ftran(&mut rhs, 1.0);
+                matvec_b(&matrix, &base_index, &rhs.array)
+            };
+            let err = prod
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(err < 1e-11, "transpose={transpose} residual={err:e}");
+        }
+    }
+
+    #[test]
+    #[ignore = "local kernel timing"]
+    fn bench_dense_schur_lu() {
+        for &(m, iters) in &[(64usize, 40usize), (128, 15), (256, 5), (512, 3), (1024, 2)] {
+            let mut a_start = vec![0usize; m + 1];
+            let mut a_index = Vec::with_capacity(m * m);
+            let mut a_value = Vec::with_capacity(m * m);
+            let mut rng = Rng(0x1234_5678_9abc_def0 ^ (m as u64));
+            for c in 0..m {
+                for r in 0..m {
+                    a_index.push(r);
+                    let v = if r == c {
+                        (m as f64) * 0.5 + 1.0
+                    } else {
+                        rng.next_f64() - 0.5
+                    };
+                    a_value.push(v);
+                }
+                a_start[c + 1] = a_index.len();
+            }
+            let matrix = SparseMatrix::from_csc(m, m, a_start, a_index, a_value);
+            let mut factor = LuFactor::new(m);
+            let mut basis: Vec<usize> = (0..m).collect();
+            // Warmup
+            assert_eq!(factor.build(&matrix, &mut basis, &mut [], &mut []), Ok(0));
+            let mut best_ms = f64::INFINITY;
+            for _ in 0..iters {
+                basis.iter_mut().enumerate().for_each(|(i, b)| *b = i);
+                let t0 = Instant::now();
+                assert_eq!(factor.build(&matrix, &mut basis, &mut [], &mut []), Ok(0));
+                best_ms = best_ms.min(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            eprintln!("dense_schur m={m:4}: best={best_ms:8.3} ms");
         }
     }
 }

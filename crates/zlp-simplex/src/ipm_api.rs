@@ -211,8 +211,9 @@ pub fn host_memory_budget_bytes() -> usize {
     {
         return override_bytes;
     }
-    static DETECTED_RAM: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let total_ram = *DETECTED_RAM.get_or_init(detect_host_ram_bytes);
+    static DETECTED_RAM: std::sync::LazyLock<Option<usize>> =
+        std::sync::LazyLock::new(detect_host_ram_bytes);
+    let total_ram = *DETECTED_RAM;
     default_budget_for_host_ram(total_ram)
 }
 
@@ -267,42 +268,27 @@ pub struct SolveStats {
     pub max_residual: f64,
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+/// Errors returned by sparse KKT factorization or linear solve routines.
+#[derive(Clone, Debug, PartialEq, thiserror::Error, serde::Serialize, serde::Deserialize)]
 pub enum KktError {
+    /// Estimated factor or workspace memory exceeds the configured limit.
+    #[error("memory budget exceeded ({required_bytes} > {limit_bytes} bytes)")]
     MemoryBudget {
         required_bytes: usize,
         limit_bytes: usize,
     },
-    ExcessiveFill {
-        predicted_nnz: usize,
-    },
+    /// Symbolic Cholesky/LDL^T fill exceeds the configured threshold.
+    #[error("excessive symbolic fill ({predicted_nnz} nnz)")]
+    ExcessiveFill { predicted_nnz: usize },
+    /// Numerical or structural KKT factorization failure.
+    #[error("factorization failed: {0}")]
     FactorFailed(String),
-    InaccurateSolve {
-        residual: f64,
-    },
+    /// Post-refinement KKT residual exceeds tolerance.
+    #[error("inaccurate KKT solve (residual={residual:.3e})")]
+    InaccurateSolve { residual: f64 },
+    /// Cooperative cancellation or deadline reached.
+    #[error("interrupted")]
     Interrupted,
-}
-
-impl std::fmt::Display for KktError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::MemoryBudget {
-                required_bytes,
-                limit_bytes,
-            } => write!(
-                f,
-                "memory budget exceeded ({required_bytes} > {limit_bytes} bytes)"
-            ),
-            Self::ExcessiveFill { predicted_nnz } => {
-                write!(f, "excessive symbolic fill ({predicted_nnz} nnz)")
-            }
-            Self::FactorFailed(msg) => write!(f, "factorization failed: {msg}"),
-            Self::InaccurateSolve { residual } => {
-                write!(f, "inaccurate KKT solve (residual={residual:.3e})")
-            }
-            Self::Interrupted => write!(f, "interrupted"),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

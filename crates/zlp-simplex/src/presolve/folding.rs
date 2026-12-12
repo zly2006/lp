@@ -20,44 +20,12 @@
 
 use super::{INF_THRESH, Instant, exact_product, expired, splitmix64};
 use crate::mps::LpModel;
-use std::collections::{HashMap, VecDeque};
-use std::hash::{BuildHasherDefault, Hash, Hasher};
+use rustc_hash::FxHashMap;
+use std::collections::VecDeque;
+use std::hash::Hash;
 
-#[derive(Default)]
-struct FastHasher(u64);
-
-impl Hasher for FastHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        splitmix64(self.0)
-    }
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        const K: u64 = 0x517cc1b727220a95;
-        let mut h = self.0;
-        let mut b = bytes;
-        while b.len() >= 8 {
-            let w = u64::from_ne_bytes(b[..8].try_into().unwrap());
-            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
-            b = &b[8..];
-        }
-        for &byte in b {
-            h = (h.rotate_left(5) ^ byte as u64).wrapping_mul(K);
-        }
-        self.0 = h;
-    }
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        const K: u64 = 0x517cc1b727220a95;
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(K);
-    }
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.write_u64(i as u64);
-    }
-}
-
-type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+/// Fast non-cryptographic hash map for folding partition refinement.
+type FastHashMap<K, V> = FxHashMap<K, V>;
 
 struct RowCsr {
     start: Vec<usize>,

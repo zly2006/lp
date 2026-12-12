@@ -414,6 +414,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fixedbitset"
+version = "0.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
+
+[[package]]
 name = "flate2"
 version = "1.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -883,6 +889,12 @@ dependencies = [
  "cfg-if",
  "libc",
 ]
+
+[[package]]
+name = "nohash-hasher"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 
 [[package]]
 name = "nu-ansi-term"
@@ -1772,9 +1784,16 @@ version = "0.1.0"
 name = "zlp-simplex"
 version = "0.1.0"
 dependencies = [
+ "fixedbitset",
+ "gemm",
+ "nohash-hasher",
+ "rustc-hash",
  "serde",
+ "smallvec",
+ "thiserror 2.0.21",
  "zlp-io",
  "zlp-pass",
+ "zlp-telemetry",
 ]
 
 [[package]]
