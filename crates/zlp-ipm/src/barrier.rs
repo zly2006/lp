@@ -47,6 +47,26 @@ fn barrier_profile_enabled() -> bool {
 const MAX_FACTOR_RETRIES: usize = 6;
 const RECENTER_AFTER: usize = 5;
 const PAR_VEC_LEN: usize = 65_536;
+/// Threshold below which positive barrier diagonal entries `h_j = z_l/s_l + z_u/s_u`
+/// are geometrically damped (`sqrt(THETA_DAMP_THRESHOLD * h_j)`), following HiPO
+/// (`Iterate.cpp:95`), to slow late-barrier `theta = (h_j + r_p)^{-1}` blowup while
+/// keeping `0.0` (free variables) and all `h_j >= 1e-12` bit-identical.
+const THETA_DAMP_THRESHOLD: f64 = 1e-12;
+/// Maximum Gondzio multiple centrality correctors allowed on heavy-factor KKT systems
+/// (matching HiPO's `kMaxCorrectors = 10` in `Parameters.h:17`).
+const HIPO_MAX_CORRECTORS: usize = 10;
+
+/// Smoothly damp tiny positive barrier diagonal entries (`0 < h < 1e-12`) via
+/// HiPO's geometric mean `sqrt(1e-12 * h)`. Leaves `0.0` (free variables) and all
+/// `h >= 1e-12` bit-identical.
+#[inline]
+fn damp_barrier_diag(h: f64) -> f64 {
+    if h > 0.0 && h < THETA_DAMP_THRESHOLD {
+        (THETA_DAMP_THRESHOLD * h).sqrt()
+    } else {
+        h
+    }
+}
 
 #[inline]
 fn par_workers(len: usize, threads: usize) -> Option<usize> {
@@ -142,6 +162,9 @@ impl Bounds {
                 for k in hi0..hi1 {
                     h_ch[hi_idx[k] - j0] += p.zu[k] / p.su[k];
                 }
+                for v in h_ch.iter_mut() {
+                    *v = damp_barrier_diag(*v);
+                }
             });
         } else {
             h.fill(0.0);
@@ -149,6 +172,9 @@ impl Bounds {
                 for (k, &j) in idx.iter().enumerate() {
                     h[j] += z[k] / s[k];
                 }
+            }
+            for v in h.iter_mut() {
+                *v = damp_barrier_diag(*v);
             }
         }
     }
@@ -706,19 +732,41 @@ fn starting_point(
         &mut work.refinement.par_rb,
         threads,
     );
-    for (v, b) in rb.iter_mut().zip(f.b) {
-        *v = b - *v;
+    // Following HiPO (`Solver.cpp:704, 788`), perturb near-zero RHS or objective
+    // vectors (`||b||_2 < 1e-6` or `||c||_2 < 1e-6`) by `+1e-3` strictly inside
+    // the temporary starting-point projections so homogeneous or feasibility-only
+    // LPs receive a well-centered interior seed without altering normal LPs.
+    let b_tiny = !f.b.is_empty() && dot_par(f.b, f.b, threads) < 1e-12;
+    for (v, &b) in rb.iter_mut().zip(f.b) {
+        let b_eff = if b_tiny { b + 1e-3 } else { b };
+        *v = b_eff - *v;
     }
+    let has_bounds = !(bounds.lower.is_empty() && bounds.upper.is_empty());
     let (dx, reduced, cnorm) = (&mut work.d.x, &mut work.trial.x, norm_par(f.c, threads));
+    // Preserve the single-solve fast path when `c` is identically zero (`y = 0`,
+    // `zl = zu >= 1.5` is already strictly dual feasible and centered on boxes),
+    // while applying HiPO's `+1e-3` projection perturbation (`Solver.cpp:788`) to
+    // tiny nonzero objectives (`0 < ||c||_2 < 1e-6`) without adding extra solves.
+    let c_proj: Option<Vec<f64>> =
+        (has_bounds && cnorm != 0.0 && dot_par(f.c, f.c, threads) < 1e-12)
+            .then(|| f.c.iter().map(|&v| v + 1e-3).collect());
     solve_regularized(kkt, identity, &mut Reg::default(), ctl, |kkt, _, _| {
         kkt.solve(&work.rhs.rc, rb, dx, &mut p.y, ctl)?;
-        if cnorm != 0.0 {
+        if let Some(ref c_vec) = c_proj {
+            kkt.solve(c_vec, &work.rhs.rb, reduced, &mut p.y, ctl)?;
+        } else if cnorm != 0.0 {
             kkt.solve(f.c, &work.rhs.rb, reduced, &mut p.y, ctl)?;
         }
         Ok(())
     })?;
     add_par(&mut p.x, dx, 1.0, threads);
-    if cnorm == 0.0 {
+    let c_eff: &[f64] = c_proj.as_deref().unwrap_or(f.c);
+    let c_eff_norm = if c_proj.is_some() {
+        norm_par(c_eff, threads)
+    } else {
+        cnorm
+    };
+    if c_eff_norm == 0.0 {
         p.y.fill(0.0);
         fill_par(reduced, 0.0, threads);
     } else {
@@ -727,22 +775,20 @@ fn starting_point(
             let chunk = vec_chunk(reduced.len(), w);
             reduced
                 .par_chunks_mut(chunk)
-                .zip(f.c.par_chunks(chunk))
+                .zip(c_eff.par_chunks(chunk))
                 .for_each(|(r_ch, c_ch)| {
                     for (v, &c) in r_ch.iter_mut().zip(c_ch) {
                         *v = c - *v;
                     }
                 });
         } else {
-            for (v, c) in reduced.iter_mut().zip(f.c) {
+            for (v, c) in reduced.iter_mut().zip(c_eff) {
                 *v = c - *v;
             }
         }
         // IPX backs away from a nearly complementary dual projection when
         // feasibility still has to be restored. Keep c - A'y consistent.
-        if !(bounds.lower.is_empty() && bounds.upper.is_empty())
-            && norm_par(reduced, threads) < 0.05 * cnorm
-        {
+        if has_bounds && norm_par(reduced, threads) < 0.05 * c_eff_norm {
             for y in &mut p.y {
                 *y *= 0.95;
             }
@@ -750,14 +796,14 @@ fn starting_point(
                 let chunk = vec_chunk(reduced.len(), w);
                 reduced
                     .par_chunks_mut(chunk)
-                    .zip(f.c.par_chunks(chunk))
+                    .zip(c_eff.par_chunks(chunk))
                     .for_each(|(r_ch, c_ch)| {
                         for (v, &c) in r_ch.iter_mut().zip(c_ch) {
                             *v = 0.95 * *v + 0.05 * c;
                         }
                     });
             } else {
-                for (v, c) in reduced.iter_mut().zip(f.c) {
+                for (v, c) in reduced.iter_mut().zip(c_eff) {
                     *v = 0.95 * *v + 0.05 * c;
                 }
             }
@@ -841,7 +887,6 @@ fn starting_point(
     // steps on large-scale or dualized LPs while staying bit-identical on
     // moderate problems where `raw_min >= -2.0`).
     const MAX_GLOBAL_SHIFT: f64 = 4.0;
-    const MAX_BAL_SHIFT: f64 = 1e3;
     let raw_p_min = min_zero(&p.sl).min(min_zero(&p.su));
     let raw_d_min = min_zero(&p.zl).min(min_zero(&p.zu));
     let primal_shift = (1.0 - 1.5 * raw_p_min).min(MAX_GLOBAL_SHIFT);
@@ -916,8 +961,14 @@ fn starting_point(
     let sum_s = 1.0 + sum_slice(&p.sl) + sum_slice(&p.su);
     let sum_z = 1.0 + sum_slice(&p.zl) + sum_slice(&p.zu);
     let products = 1.0 + dot_par(&p.sl, &p.zl, threads) + dot_par(&p.su, &p.zu, threads);
-    let bal_s = (0.5 * products / sum_z).min(MAX_BAL_SHIFT);
-    let bal_z = (0.5 * products / sum_s).min(MAX_BAL_SHIFT);
+    // Cap global complementarity balancing shifts at `MAX_GLOBAL_SHIFT` (matching
+    // `primal_shift` / `dual_shift`). Violated components have already been
+    // lifted individually via Mehrotra's `1 + 0.5 * |raw|` floor; an uncapped
+    // global `bal_s` / `bal_z` lets a 1% heavy tail of large-cost columns
+    // (common in dualized scheduling LPs with sparse `b` and wide `c`) inject a
+    // huge non-canceling shift onto every one-sided unit-scale dual variable.
+    let bal_s = (0.5 * products / sum_z).min(MAX_GLOBAL_SHIFT);
+    let bal_z = (0.5 * products / sum_s).min(MAX_GLOBAL_SHIFT);
     let add_const = |v: &mut [f64], delta: f64| {
         if let Some(w) = par_workers(v.len(), threads) {
             let chunk = vec_chunk(v.len(), w);
@@ -2185,13 +2236,16 @@ fn corrector_budget(factor: Duration, solve: Duration, refinements: usize, limit
     ((ratio / (1.0 + refinements as f64 / 2.0) - 1.0).floor() as usize).clamp(1, limit)
 }
 
-/// Deterministic Gondzio MCC budget derived from factor column density rather
-/// than wall-clock timings. Supernodal factorization cost scales roughly as
-/// `nnz_l * (nnz_l / dim)` while triangular solves are `O(nnz_l)`, so the
-/// average nonzeros per column of `L` tracks the factor/solve cost ratio.
-/// For default `limit >= 4` on moderately dense factors (`avg_col >= 16`),
-/// allow up to 6 cheap correctors since each factorization costs 6x–20x a
-/// triangular solve.
+/// Deterministic Gondzio MCC budget derived from a HiPO-style factorization-to-solve
+/// work ratio (`Solver.cpp:1500-1536`, `Parameters.h:17`) without wall-clock timings.
+///
+/// By Cauchy-Schwarz, sparse Cholesky/LDL^T factorization performs at least
+/// `2 * nnz_l * (nnz_l / dim)` scalar FLOPs (`sum_j c_j^2 >= nnz_l^2 / dim`), while
+/// a forward+backward triangular solve scales as `2 * nnz_l`. Under supernodal
+/// BLAS-3 factorization vs BLAS-2 triangular solves and fast unrefined MCC passes,
+/// scaling linearly with `est_factor_flops / (2 * nnz_l)` keeps cheap factors at
+/// `2..=4` correctors (protecting light M240 problems) while allowing up to
+/// `HIPO_MAX_CORRECTORS` (`10`) correctors on heavy-factor KKT systems.
 fn deterministic_corrector_budget(stats: FactorStats, dim: usize, limit: usize) -> usize {
     if limit == 0 {
         return 0;
@@ -2199,13 +2253,17 @@ fn deterministic_corrector_budget(stats: FactorStats, dim: usize, limit: usize) 
     if stats.nnz_l == 0 || dim == 0 {
         return limit;
     }
-    let avg_col = stats.nnz_l as f64 / dim as f64;
-    let effective_limit = if limit >= 4 && avg_col >= 16.0 {
-        limit.max(6)
+    let nnz_l = stats.nnz_l as f64;
+    let avg_col = nnz_l / dim as f64;
+    let est_factor_flops = 2.0 * nnz_l * avg_col;
+    let flop_to_solve = est_factor_flops / (2.0 * nnz_l);
+    let effective_limit = if limit >= 4 {
+        limit.max(HIPO_MAX_CORRECTORS)
     } else {
         limit
     };
-    ((avg_col / 3.5).floor() as usize).clamp(1, effective_limit)
+    let min_budget = 2.min(effective_limit);
+    ((2.0 + flop_to_solve / 16.0).floor() as usize).clamp(min_budget, effective_limit)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4881,7 +4939,7 @@ mod tests {
         };
         let opts = IpmOptions {
             run_crossover: false,
-            ..Default::default()
+            ..tight_options()
         };
         let ctl = Control::default();
         let mut kkt = crate::kkt::analyze_kkt(f, &opts.kkt, &ctl).unwrap();
@@ -4912,7 +4970,10 @@ mod tests {
             exit.iterations
         );
         // Optimum: x0 = 100, x1 = 200, obj = -1_100_000.
-        assert!((exit.primal_obj - (-1_100_000.0)).abs() <= 1e-3);
+        assert!(
+            (exit.primal_obj - (-1_100_000.0)).abs() <= 1e-3,
+            "unexpected obj on large-cost one-sided LP: {exit:?}"
+        );
 
         // Part B: Boxed LP with large upper bound `5e5` (`Linf`/`L1`-style):
         // `dual_scale_for` must keep `z_min >= 1e-3` so `H = z/s` is not
@@ -4961,5 +5022,426 @@ mod tests {
         let exit_b = run_barrier(f_box, &mut *kkt_b, &opts, &ctl);
         assert_eq!(exit_b.status, BarrierStatus::OptimalInterior);
         assert!(exit_b.iterations <= 16);
+    }
+
+    /// HiPO `theta` small-diagonal damping (`Iterate.cpp:95`):
+    /// - Free variables (`h == 0.0`) remain `0.0`.
+    /// - Entries `h >= 1e-12` are 100% bit-identical to raw `z_l/s_l + z_u/s_u`.
+    /// - Tiny positive entries `0 < h < 1e-12` are smoothly damped via
+    ///   `sqrt(1e-12 * h)` identically across 1T and 4T, improving `(h + r_p)^{-1}`
+    ///   conditioning without hurting tight `< 1e-10` barrier convergence.
+    #[test]
+    fn theta_small_diagonal_damping_preserves_large_and_damps_tiny_and_converges() {
+        // Test exact scalar and wide parallel `Bounds::diagonal_par` bit-identity.
+        let n = PAR_VEC_LEN + 8;
+        let lower: Vec<f64> = (0..n)
+            .map(|j| if j == 0 { f64::NEG_INFINITY } else { 0.0 })
+            .collect();
+        let upper = vec![f64::INFINITY; n];
+        let start = vec![0usize; n + 1];
+        let b: [f64; 0] = [];
+        let c = vec![0.0; n];
+        let f = Form {
+            structural: Csc {
+                rows: 0,
+                cols: n,
+                start: &start,
+                row: &[],
+                value: &[],
+            },
+            logical_row: &[],
+            b: &b,
+            c: &c,
+            lower: &lower,
+            upper: &upper,
+            offset: 0.0,
+        };
+        let bounds = Bounds::new(f);
+        let mut sl = vec![1.0; bounds.lower.len()];
+        let mut zl = vec![1.0; bounds.lower.len()];
+        // Assign representative raw `h = zl / sl` across tiny, boundary, and large scales.
+        let samples = [1e-24, 1e-20, 1e-16, 1e-14, 1e-12, 1e-11, 1e-6, 1.0, 1e8];
+        for (k, &raw) in samples.iter().enumerate() {
+            sl[k] = 1.0;
+            zl[k] = raw;
+        }
+        let p = Interior {
+            x: vec![1.0; n],
+            y: Vec::new(),
+            sl,
+            zl,
+            su: Vec::new(),
+            zu: Vec::new(),
+        };
+        let (mut h_seq, mut h_par) = (vec![0.0; n], vec![0.0; n]);
+        bounds.diagonal(&p, &mut h_seq);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| bounds.diagonal_par(&p, &mut h_par, 4));
+        assert_eq!(h_seq, h_par, "1T and 4T damped diagonals must be bit-exact");
+        // Variable 0 is free (`lower = -inf, upper = +inf`), so `h[0]` must stay `0.0`.
+        assert_eq!(h_seq[0].to_bits(), 0.0_f64.to_bits());
+        // Check each sample (`j = k + 1`).
+        for (k, &raw) in samples.iter().enumerate() {
+            let got = h_seq[k + 1];
+            if raw >= THETA_DAMP_THRESHOLD {
+                assert_eq!(
+                    got.to_bits(),
+                    raw.to_bits(),
+                    "h >= 1e-12 must stay bit-identical for raw={raw:e}"
+                );
+            } else {
+                let expected = (THETA_DAMP_THRESHOLD * raw).sqrt();
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "0 < h < 1e-12 must match sqrt(1e-12 * h) for raw={raw:e}"
+                );
+                assert!(got > raw && got < THETA_DAMP_THRESHOLD);
+            }
+        }
+        // Strictly monotone on tiny positive entries and sharply reduces theta blowup.
+        assert!(h_seq[1] < h_seq[2] && h_seq[2] < h_seq[3] && h_seq[3] < h_seq[4]);
+        let r_p = 1e-14;
+        let theta_raw = 1.0 / (1e-14 + r_p);
+        let theta_damped = 1.0 / (h_seq[4] + r_p);
+        assert!(
+            theta_damped < 0.2 * theta_raw,
+            "damping should cut theta growth at h=1e-14: raw={theta_raw:e} damped={theta_damped:e}"
+        );
+
+        // End-to-end tight-tolerance (`1e-10`) barrier solve where active basic variables
+        // drive `z/s` well below `1e-12` late in the solve.
+        let lp = Problem::new(
+            &[&[1.0, 1.0, 0.5, 0.25], &[0.5, 0.0, 1.0, 1.0]],
+            &[1.0, 4.0, 2.0, 5.0],
+            &[0.0; 4],
+            &[INF; 4],
+            &[(10.0, 10.0), (8.0, 8.0)],
+        );
+        let form = lp.form();
+        let opts = IpmOptions {
+            run_crossover: false,
+            ..tight_options()
+        };
+        let ctl = Control::default();
+        let mut kkt = crate::kkt::analyze_kkt(form, &opts.kkt, &ctl).unwrap();
+        let exit = run_barrier(form, &mut *kkt, &opts, &ctl);
+        assert_eq!(exit.status, BarrierStatus::OptimalInterior);
+        assert!(exit.primal_residual <= 1e-10);
+        assert!(exit.dual_residual <= 1e-10);
+        assert!(exit.rel_gap <= 1e-10);
+        assert!(
+            exit.barrier_diag.iter().any(|&v| v < 1e-10),
+            "expected small late-barrier diagonals on basic variables: {:?}",
+            exit.barrier_diag
+        );
+    }
+
+    /// Flop/NNZ-driven Gondzio MCC budget scales deterministically from `2..=4` on
+    /// cheap factors up to `10` on heavy-factor KKT systems while honoring caller caps.
+    #[test]
+    fn flop_nnz_corrector_budget_scales_deterministically_up_to_ten() {
+        let mk = |nnz_l| FactorStats {
+            nnz_l,
+            pivot_perturbations: 0,
+            used_woodbury: false,
+            used_augmented: false,
+        };
+        // Explicit `limit == 0` disables correctors; small explicit limits are honored.
+        assert_eq!(deterministic_corrector_budget(mk(500_000), 1_000, 0), 0);
+        assert_eq!(deterministic_corrector_budget(mk(500_000), 1_000, 1), 1);
+        assert_eq!(deterministic_corrector_budget(mk(500_000), 1_000, 3), 3);
+        // Zero nnz or dim falls back cleanly to caller limit.
+        assert_eq!(deterministic_corrector_budget(mk(0), 1_000, 4), 4);
+        assert_eq!(deterministic_corrector_budget(mk(10_000), 0, 4), 4);
+
+        // Default `limit = 4`: cheap factors stay in `2..=4` so light M240 LPs stay fast.
+        let dim = 10_000;
+        let light = deterministic_corrector_budget(mk(4 * dim), dim, 4);
+        let light_med = deterministic_corrector_budget(mk(16 * dim), dim, 4);
+        let medium = deterministic_corrector_budget(mk(32 * dim), dim, 4);
+        let med_dense = deterministic_corrector_budget(mk(64 * dim), dim, 4);
+        let heavy_neos = deterministic_corrector_budget(mk(160 * dim), dim, 4);
+        let heavy_rail = deterministic_corrector_budget(mk(400 * dim), dim, 4);
+        let heavy_psched = deterministic_corrector_budget(mk(600 * dim), dim, 4);
+
+        assert!((2..=4).contains(&light), "light={light}");
+        assert!((2..=4).contains(&light_med), "light_med={light_med}");
+        assert!((2..=4).contains(&medium), "medium={medium}");
+        assert_eq!(med_dense, 6);
+        assert_eq!(heavy_neos, 10);
+        assert_eq!(heavy_rail, 10);
+        assert_eq!(heavy_psched, 10);
+
+        // Monotonicity and strict determinism across repeated calls.
+        let curve = [
+            light,
+            light_med,
+            medium,
+            med_dense,
+            heavy_neos,
+            heavy_rail,
+            heavy_psched,
+        ];
+        for pair in curve.windows(2) {
+            assert!(pair[0] <= pair[1], "budget must be monotone: {curve:?}");
+        }
+        for avg in [4, 16, 32, 64, 128, 400, 600] {
+            let b1 = deterministic_corrector_budget(mk(avg * dim), dim, 4);
+            let b2 = deterministic_corrector_budget(mk(avg * dim), dim, 4);
+            assert_eq!(b1, b2);
+        }
+    }
+
+    /// Near-zero objective (`||c||_2 < 1e-6`, feasibility-only LP) and near-zero RHS
+    /// (`||b||_2 < 1e-6`, homogeneous LP) starting points stay well-centered and
+    /// converge cleanly to `< 1e-10` accuracy.
+    #[test]
+    fn zero_objective_and_zero_rhs_starting_point_well_centered_and_converges() {
+        // Part A: Feasibility-only boxed LP (`c = 0`, `x0 + x1 = 1.0`, `x1 + x2 = 1.2`, `0 <= x <= 1`).
+        let start = [0usize, 1, 3, 4];
+        let row = [0u32, 0, 1, 1];
+        let value = [1.0, 1.0, 1.0, 1.0];
+        let b = [1.0, 1.2];
+        let c_zero = [0.0; 3];
+        let lower = [0.0; 3];
+        let upper = [1.0; 3];
+        let f_feas = Form {
+            structural: Csc {
+                rows: 2,
+                cols: 3,
+                start: &start,
+                row: &row,
+                value: &value,
+            },
+            logical_row: &[],
+            b: &b,
+            c: &c_zero,
+            lower: &lower,
+            upper: &upper,
+            offset: 0.0,
+        };
+        let opts = IpmOptions {
+            run_crossover: false,
+            ..tight_options()
+        };
+        let ctl = Control::default();
+        let mut kkt = crate::kkt::analyze_kkt(f_feas, &opts.kkt, &ctl).unwrap();
+        let bounds = Bounds::new(f_feas);
+        let mut p = Interior {
+            x: vec![0.0; 3],
+            y: vec![0.0; 2],
+            sl: vec![1.0; 3],
+            zl: vec![1.0; 3],
+            su: vec![1.0; 3],
+            zu: vec![1.0; 3],
+        };
+        let mut work = StepWork::new(f_feas, &bounds, &p, &ctl);
+        let mut rb = vec![0.0; 2];
+        let id = vec![1.0; 3];
+        starting_point(
+            f_feas, &bounds, &mut p, &mut work, &mut rb, &id, &mut *kkt, &ctl,
+        )
+        .unwrap();
+        assert!(usable(&p));
+        // Exact `c = 0` keeps well-centered strictly positive dual slacks without an extra solve.
+        assert!(p.zl.iter().chain(&p.zu).all(|&z| z >= 1.0));
+        let exit = run_barrier(f_feas, &mut *kkt, &opts, &ctl);
+        assert_eq!(exit.status, BarrierStatus::OptimalInterior);
+        assert!(exit.primal_residual <= 1e-10);
+        assert!(exit.dual_residual <= 1e-10);
+        assert!(exit.rel_gap <= 1e-10);
+        assert!(exit.iterations <= 16);
+
+        // Part A2: Near-zero nonzero objective (`0 < ||c||_2 < 1e-6`) gets HiPO's
+        // `+1e-3` projection perturbation so `y` is non-degenerate (`norm(y) > 1e-6`).
+        let c_tiny = [1e-9, -1e-9, 1e-9];
+        let f_tiny = Form {
+            c: &c_tiny,
+            ..f_feas
+        };
+        let mut kkt_t = crate::kkt::analyze_kkt(f_tiny, &opts.kkt, &ctl).unwrap();
+        let mut pt = Interior {
+            x: vec![0.0; 3],
+            y: vec![0.0; 2],
+            sl: vec![1.0; 3],
+            zl: vec![1.0; 3],
+            su: vec![1.0; 3],
+            zu: vec![1.0; 3],
+        };
+        let mut work_t = StepWork::new(f_tiny, &bounds, &pt, &ctl);
+        starting_point(
+            f_tiny,
+            &bounds,
+            &mut pt,
+            &mut work_t,
+            &mut rb,
+            &id,
+            &mut *kkt_t,
+            &ctl,
+        )
+        .unwrap();
+        assert!(usable(&pt));
+        assert!(
+            norm(&pt.y) > 1e-6,
+            "near-zero objective LP starting point should break tiny-y degeneracy: y={:?}",
+            pt.y
+        );
+        let exit_t = run_barrier(f_tiny, &mut *kkt_t, &opts, &ctl);
+        assert_eq!(exit_t.status, BarrierStatus::OptimalInterior);
+        assert!(exit_t.primal_residual <= 1e-10);
+        assert!(exit_t.dual_residual <= 1e-10);
+        assert!(exit_t.rel_gap <= 1e-10);
+        assert!(exit_t.iterations <= 16);
+
+        // Part B: Homogeneous RHS LP (`b = 0`, nontrivial cost `c`, `0 <= x <= 1`).
+        let b_zero = [0.0, 0.0];
+        let c_nz = [1.0, -2.0, 0.5];
+        let val_hom = [1.0, -1.0, 1.0, -1.0];
+        let f_hom = Form {
+            structural: Csc {
+                rows: 2,
+                cols: 3,
+                start: &start,
+                row: &row,
+                value: &val_hom,
+            },
+            logical_row: &[],
+            b: &b_zero,
+            c: &c_nz,
+            lower: &lower,
+            upper: &upper,
+            offset: 0.0,
+        };
+        let mut kkt_h = crate::kkt::analyze_kkt(f_hom, &opts.kkt, &ctl).unwrap();
+        let mut ph = Interior {
+            x: vec![0.0; 3],
+            y: vec![0.0; 2],
+            sl: vec![1.0; 3],
+            zl: vec![1.0; 3],
+            su: vec![1.0; 3],
+            zu: vec![1.0; 3],
+        };
+        let mut work_h = StepWork::new(f_hom, &bounds, &ph, &ctl);
+        starting_point(
+            f_hom,
+            &bounds,
+            &mut ph,
+            &mut work_h,
+            &mut rb,
+            &id,
+            &mut *kkt_h,
+            &ctl,
+        )
+        .unwrap();
+        assert!(usable(&ph));
+        assert!(
+            norm(&ph.x) > 1e-6,
+            "zero-RHS LP starting point should break x=0 degeneracy: x={:?}",
+            ph.x
+        );
+        let exit_h = run_barrier(f_hom, &mut *kkt_h, &opts, &ctl);
+        assert_eq!(exit_h.status, BarrierStatus::OptimalInterior);
+        assert!(exit_h.primal_residual <= 1e-10);
+        assert!(exit_h.dual_residual <= 1e-10);
+        assert!(exit_h.rel_gap <= 1e-10);
+        // Optimum: x0 = x1 = x2 = 1.0, obj = -0.5.
+        assert!((exit_h.primal_obj - (-0.5)).abs() <= 1e-8);
+    }
+
+    /// Regression test for heavy-tailed dualized LPs (sparse `b`, wide one-sided `c`
+    /// where 98% of variables have `c = 1` and a small tail has `|c| ~ 5000`):
+    /// - Violated outlier dual slacks must still be lifted individually (`> 1000`)
+    ///   so step 0 is never blocked.
+    /// - Global complementarity balancing (`bal_s`, `bal_z`) must stay capped at
+    ///   `MAX_GLOBAL_SHIFT` so the outlier tail does not inflate every unit-scale
+    ///   one-sided dual variable and initial `mu`.
+    #[test]
+    fn starting_point_outlier_dual_costs_do_not_pollute_unit_scale_one_sided_vars() {
+        let m = 20usize;
+        let n = 40usize;
+        let mut start = Vec::with_capacity(n + 1);
+        let mut row = Vec::with_capacity(n);
+        let mut value = Vec::with_capacity(n);
+        for j in 0..n {
+            start.push(row.len());
+            row.push((j % m) as u32);
+            value.push(1.0);
+        }
+        start.push(row.len());
+        // Sparse RHS (only 1 nonzero, mirroring dualized scheduling LPs).
+        let mut b = vec![0.0; m];
+        b[0] = 1.0;
+        // Heavy-tailed objective: most columns are unit cost `1.0`, one row pair has `-5000 / 10`.
+        let mut c = vec![1.0; n];
+        c[0] = -5000.0;
+        c[m] = 10.0;
+        c[1] = 5000.0;
+        let lower = vec![0.0; n];
+        let upper = vec![f64::INFINITY; n];
+        let f = Form {
+            structural: Csc {
+                rows: m,
+                cols: n,
+                start: &start,
+                row: &row,
+                value: &value,
+            },
+            logical_row: &[],
+            b: &b,
+            c: &c,
+            lower: &lower,
+            upper: &upper,
+            offset: 0.0,
+        };
+        let opts = IpmOptions {
+            run_crossover: false,
+            ..tight_options()
+        };
+        let ctl = Control::default();
+        let mut kkt = crate::kkt::analyze_kkt(f, &opts.kkt, &ctl).unwrap();
+        let bounds = Bounds::new(f);
+        let mut p = Interior {
+            x: vec![0.0; n],
+            y: vec![0.0; m],
+            sl: vec![1.0; n],
+            zl: vec![1.0; n],
+            su: Vec::new(),
+            zu: Vec::new(),
+        };
+        let mut work = StepWork::new(f, &bounds, &p, &ctl);
+        let mut rb = vec![0.0; m];
+        let id = vec![1.0; n];
+        starting_point(f, &bounds, &mut p, &mut work, &mut rb, &id, &mut *kkt, &ctl).unwrap();
+        // Outlier violated column `0` (`raw_z ~ -2505`) is individually lifted.
+        assert!(
+            p.zl[0] > 1000.0,
+            "violated outlier dual slack must be lifted: zl[0]={}",
+            p.zl[0]
+        );
+        // Unit-scale one-sided columns on unaffected rows (`j % m >= 2`) must NOT
+        // be polluted by `bal_z` (rows 0 and 1 carry the ±5000 outlier costs).
+        let max_unit_zl =
+            p.zl.iter()
+                .enumerate()
+                .filter(|&(j, _)| j % m >= 2)
+                .map(|(_, &v)| v)
+                .fold(0.0_f64, f64::max);
+        assert!(
+            max_unit_zl <= 12.0,
+            "outlier dual costs must not pollute unit-scale one-sided dual slacks: max_unit_zl={max_unit_zl}"
+        );
+        let exit = run_barrier(f, &mut *kkt, &opts, &ctl);
+        assert_eq!(exit.status, BarrierStatus::OptimalInterior);
+        assert!(
+            exit.iterations <= 16,
+            "expected fast convergence on heavy-tailed dualized LP, got {} iters",
+            exit.iterations
+        );
+        // Optimum: x0 = 1, all other x_j = 0 -> obj = -5000.
+        assert!((exit.primal_obj - (-5000.0)).abs() <= 1e-4);
     }
 }
