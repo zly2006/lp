@@ -3109,6 +3109,7 @@ struct SparseFactor {
     numeric: NumericFactor,
     rhs: Vec<f64>,
     nnz_l: usize,
+    factor_flops: f64,
     required: usize,
 }
 /// Symbolic candidates own no numeric factor, solve workspace or Woodbury panel.
@@ -5839,6 +5840,7 @@ impl SparsePlan {
                     threads: self.threads,
                 },
                 nnz_l: self.fill,
+                factor_flops: self.factor_flops,
                 required: self.required,
             },
             self.dest,
@@ -7784,6 +7786,7 @@ impl NewtonSystem for NormalEquationsKkt<'_> {
         (self.reg, self.ready) = (reg, true);
         Ok(FactorStats {
             nnz_l: state.sparse.nnz_l,
+            factor_flops: state.sparse.factor_flops,
             pivot_perturbations: changed,
             used_woodbury: !state.dense.is_empty(),
             used_augmented: false,
@@ -8156,6 +8159,7 @@ impl NewtonSystem for AugmentedKkt<'_> {
         (self.reg, self.ready) = (reg, true);
         Ok(FactorStats {
             nnz_l: self.state.sparse.nnz_l,
+            factor_flops: self.state.sparse.factor_flops,
             pivot_perturbations: total_changed,
             used_woodbury: false,
             used_augmented: true,

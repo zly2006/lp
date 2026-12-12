@@ -100,6 +100,7 @@ impl Default for Reg {
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct FactorStats {
     pub nnz_l: usize,
+    pub factor_flops: f64,
     pub pivot_perturbations: usize,
     pub used_woodbury: bool,
     pub used_augmented: bool,

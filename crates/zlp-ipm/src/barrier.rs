@@ -2256,16 +2256,28 @@ fn deterministic_corrector_budget(stats: FactorStats, dim: usize, limit: usize) 
         return limit;
     }
     let nnz_l = stats.nnz_l as f64;
-    let avg_col = nnz_l / dim as f64;
-    let est_factor_flops = 2.0 * nnz_l * avg_col;
-    let flop_to_solve = est_factor_flops / (2.0 * nnz_l);
+    let factor_flops = if stats.factor_flops > 0.0 && stats.factor_flops.is_finite() {
+        stats.factor_flops
+    } else {
+        // Fallback Cauchy-Schwarz lower bound `2 * nnz(L)^2 / dim` when exact
+        // symbolic FLOPs are not provided (e.g. unit-test mock systems).
+        2.0 * nnz_l * (nnz_l / dim as f64)
+    };
+    // HiPO `Solver::chooseNumberOfCorrectors()` (`Solver.cpp:1505-1531`):
+    //   alpha = 1 / 112 (empirical BLAS-3 factor throughput vs BLAS-2 solve),
+    //   ratio = alpha * factor_flops / (2 * nnz_l),
+    //   k = floor(ratio / (1 + kRefineMaxIter / 2))  (kRefineMaxIter = 3 => 2.5).
+    // Combined denominator = 2 * 112 * 2.5 = 560 * nnz_l so cheap/medium factors
+    // keep 1-2 correctors (never bloating triangular-solve-heavy LPs) while truly
+    // factor-dominated dense-front KKT systems scale smoothly up to 10.
+    const HIPO_SOLVE_WEIGHT: f64 = 2.0 * 112.0 * 2.5;
     let effective_limit = if limit >= 4 {
         limit.max(HIPO_MAX_CORRECTORS)
     } else {
         limit
     };
-    let min_budget = 2.min(effective_limit);
-    ((2.0 + flop_to_solve / 16.0).floor() as usize).clamp(min_budget, effective_limit)
+    let k = (factor_flops / (HIPO_SOLVE_WEIGHT * nnz_l)).floor() as usize;
+    k.clamp(1.min(effective_limit), effective_limit)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5142,58 +5154,58 @@ mod tests {
         );
     }
 
-    /// Flop/NNZ-driven Gondzio MCC budget scales deterministically from `2..=4` on
-    /// cheap factors up to `10` on heavy-factor KKT systems while honoring caller caps.
+    /// HiPO flop/NNZ-driven Gondzio MCC budget keeps cheap/medium factors lean
+    /// (`1..=2` correctors) while scaling smoothly up to `10` on genuinely
+    /// factor-dominated dense-front KKT systems and honoring explicit caller caps.
     #[test]
     fn flop_nnz_corrector_budget_scales_deterministically_up_to_ten() {
-        let mk = |nnz_l| FactorStats {
+        let mk = |nnz_l, factor_flops| FactorStats {
             nnz_l,
+            factor_flops,
             pivot_perturbations: 0,
             used_woodbury: false,
             used_augmented: false,
         };
         // Explicit `limit == 0` disables correctors; small explicit limits are honored.
-        assert_eq!(deterministic_corrector_budget(mk(500_000), 1_000, 0), 0);
-        assert_eq!(deterministic_corrector_budget(mk(500_000), 1_000, 1), 1);
-        assert_eq!(deterministic_corrector_budget(mk(500_000), 1_000, 3), 3);
+        assert_eq!(
+            deterministic_corrector_budget(mk(500_000, 1e12), 1_000, 0),
+            0
+        );
+        assert_eq!(
+            deterministic_corrector_budget(mk(500_000, 1e12), 1_000, 1),
+            1
+        );
+        assert_eq!(
+            deterministic_corrector_budget(mk(500_000, 1e12), 1_000, 3),
+            3
+        );
         // Zero nnz or dim falls back cleanly to caller limit.
-        assert_eq!(deterministic_corrector_budget(mk(0), 1_000, 4), 4);
-        assert_eq!(deterministic_corrector_budget(mk(10_000), 0, 4), 4);
+        assert_eq!(deterministic_corrector_budget(mk(0, 0.0), 1_000, 4), 4);
+        assert_eq!(deterministic_corrector_budget(mk(10_000, 1e8), 0, 4), 4);
 
-        // Default `limit = 4`: cheap factors stay in `2..=4` so light M240 LPs stay fast.
+        // Exact symbolic `factor_flops` scaling (matching HiPO `560 * nnz_l` ratio):
         let dim = 10_000;
-        let light = deterministic_corrector_budget(mk(4 * dim), dim, 4);
-        let light_med = deterministic_corrector_budget(mk(16 * dim), dim, 4);
-        let medium = deterministic_corrector_budget(mk(32 * dim), dim, 4);
-        let med_dense = deterministic_corrector_budget(mk(64 * dim), dim, 4);
-        let heavy_neos = deterministic_corrector_budget(mk(160 * dim), dim, 4);
-        let heavy_rail = deterministic_corrector_budget(mk(400 * dim), dim, 4);
-        let heavy_psched = deterministic_corrector_budget(mk(600 * dim), dim, 4);
+        let nnz = 1_000_000;
+        let light = deterministic_corrector_budget(mk(nnz, 50.0 * nnz as f64), dim, 4);
+        let medium = deterministic_corrector_budget(mk(nnz, 400.0 * nnz as f64), dim, 4);
+        let pde = deterministic_corrector_budget(mk(nnz, 1700.0 * nnz as f64), dim, 4);
+        let dense_root = deterministic_corrector_budget(mk(nnz, 4500.0 * nnz as f64), dim, 4);
+        let extreme = deterministic_corrector_budget(mk(nnz, 6500.0 * nnz as f64), dim, 4);
 
-        assert!((2..=4).contains(&light), "light={light}");
-        assert!((2..=4).contains(&light_med), "light_med={light_med}");
-        assert!((2..=4).contains(&medium), "medium={medium}");
-        assert_eq!(med_dense, 6);
-        assert_eq!(heavy_neos, 10);
-        assert_eq!(heavy_rail, 10);
-        assert_eq!(heavy_psched, 10);
+        assert_eq!(light, 1);
+        assert_eq!(medium, 1);
+        assert_eq!(pde, 3);
+        assert_eq!(dense_root, 8);
+        assert_eq!(extreme, 10);
 
         // Monotonicity and strict determinism across repeated calls.
-        let curve = [
-            light,
-            light_med,
-            medium,
-            med_dense,
-            heavy_neos,
-            heavy_rail,
-            heavy_psched,
-        ];
+        let curve = [light, medium, pde, dense_root, extreme];
         for pair in curve.windows(2) {
             assert!(pair[0] <= pair[1], "budget must be monotone: {curve:?}");
         }
-        for avg in [4, 16, 32, 64, 128, 400, 600] {
-            let b1 = deterministic_corrector_budget(mk(avg * dim), dim, 4);
-            let b2 = deterministic_corrector_budget(mk(avg * dim), dim, 4);
+        for mult in [50.0, 400.0, 1700.0, 4500.0, 6500.0] {
+            let b1 = deterministic_corrector_budget(mk(nnz, mult * nnz as f64), dim, 4);
+            let b2 = deterministic_corrector_budget(mk(nnz, mult * nnz as f64), dim, 4);
             assert_eq!(b1, b2);
         }
     }

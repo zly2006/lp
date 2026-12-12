@@ -1764,6 +1764,7 @@ pub(crate) mod test_oracle {
             self.reg = reg;
             Ok(FactorStats {
                 nnz_l: self.m * self.m,
+                factor_flops: 0.0,
                 pivot_perturbations: 0,
                 used_woodbury: false,
                 used_augmented: true,
