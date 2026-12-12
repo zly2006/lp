@@ -307,6 +307,7 @@ impl LpModel {
         ) = (None, None, None, None);
 
         let mut row_map = NameTable::new();
+        let mut free_rows = std::collections::HashSet::new();
         let mut row_senses: Vec<RowSense> = Vec::new();
         let (mut rhs_vals, mut row_lb, mut row_ub) = (Vec::new(), Vec::new(), Vec::new());
 
@@ -428,6 +429,9 @@ impl LpModel {
                 }
                 Section::Rows if tokens.len() >= 2 => match tokens[0] {
                     b"N" if obj_row.is_none() => obj_row = Some(tokens[1].to_vec()),
+                    b"N" => {
+                        free_rows.insert(tokens[1].to_vec());
+                    }
                     b"E" | b"L" | b"G" => {
                         row_map.insert(tokens[1], row_senses.len());
                         row_senses.push(match tokens[0] {
@@ -534,6 +538,11 @@ impl LpModel {
                                 obj_offset = -val;
                             } else if let Some(ridx) = row_map.get(rname) {
                                 rhs_vals[ridx] = val;
+                            } else if !free_rows.contains(rname) {
+                                return Err(format!(
+                                    "Unknown RHS row '{}'",
+                                    String::from_utf8_lossy(rname)
+                                ));
                             }
                         } else if let Some(ridx) = row_map.get(rname) {
                             let r = rhs_vals[ridx];
@@ -626,7 +635,12 @@ impl LpModel {
                             (col_is_int[c], col_has_bound[c], col_has_exp_lb[c]) =
                                 (true, true, true);
                         }
-                        _ => {}
+                        _ => {
+                            return Err(format!(
+                                "Unsupported MPS bound '{}'",
+                                String::from_utf8_lossy(btype)
+                            ));
+                        }
                     }
                 }
                 _ => {}
@@ -838,6 +852,25 @@ mod tests {
 
     const BOX_MODEL: &str =
         "ROWS\n N OBJ\nCOLUMNS\n X OBJ 1\nRHS\n RHS1 OBJ -3\nBOUNDS\n UP B X 7\nENDATA\n";
+
+    #[test]
+    fn unsupported_bounds_and_unknown_rhs_cannot_change_the_model_silently() {
+        for kind in ["SC", "SI", "XX"] {
+            let input = BOX_MODEL.replace(" UP B", &format!(" {kind} B"));
+            let error = LpModel::from_mps_reader(input.as_bytes()).unwrap_err();
+            assert!(error.contains(kind));
+        }
+        let free = BOX_MODEL
+            .replace(" N OBJ", " N OBJ\n N FREE")
+            .replace("RHS1 OBJ", "RHS1 FREE");
+        LpModel::from_mps_reader(free.as_bytes()).unwrap();
+        let input = BOX_MODEL.replace("RHS1 OBJ", "RHS1 UNKNOWN");
+        assert!(
+            LpModel::from_mps_reader(input.as_bytes())
+                .unwrap_err()
+                .contains("UNKNOWN")
+        );
+    }
 
     #[test]
     fn parses_all_objective_senses_and_offset() {
