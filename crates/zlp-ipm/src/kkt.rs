@@ -2115,8 +2115,7 @@ impl NumericFactor {
 
     fn solve(&mut self, rhs: &mut [f64], n: usize, cols: usize) {
         use SymbolicCholeskyRaw::*;
-        let stack = MemStack::new(&mut self.scratch);
-        if cols == 1
+        if (1..=4).contains(&cols)
             && let Supernodal(s) = &self.symbolic
         {
             if self.threads > 1
@@ -2124,13 +2123,20 @@ impl NumericFactor {
                 && let Some(etree) = &self.etree
                 && etree.has_parallel_solve
             {
-                supernodal_sweep_par(s, etree, &self.factor, rhs, self.ldlt, self.threads);
+                for col in rhs.chunks_exact_mut(n).take(cols) {
+                    supernodal_sweep_par(s, etree, &self.factor, col, self.ldlt, self.threads);
+                }
                 return;
             }
-            supernodal_sweep::<false>(s, &self.factor, rhs, self.ldlt, self.threads, stack);
-            supernodal_sweep::<true>(s, &self.factor, rhs, self.ldlt, self.threads, stack);
+            for col in rhs.chunks_exact_mut(n).take(cols) {
+                let stack = MemStack::new(&mut self.scratch);
+                supernodal_sweep::<false>(s, &self.factor, col, self.ldlt, self.threads, stack);
+                let stack = MemStack::new(&mut self.scratch);
+                supernodal_sweep::<true>(s, &self.factor, col, self.ldlt, self.threads, stack);
+            }
             return;
         }
+        let stack = MemStack::new(&mut self.scratch);
         let par = faer_par(self.threads);
         let rhs = faer::MatMut::from_column_major_slice_mut(rhs, n, cols);
         match (&self.symbolic, self.ldlt) {
@@ -2890,6 +2896,1160 @@ fn nvk_inc(slot: &mut i32, delta: i32) {
     *slot -= delta;
 }
 
+/// Weighted undirected CSR graph used by deterministic Multilevel Nested Dissection.
+struct NdGraph {
+    /// Number of vertices in this graph level.
+    nv: usize,
+    /// Per-vertex weights (initially 1 at the finest level).
+    vwgt: Vec<u32>,
+    /// CSR row offsets of length `nv + 1`.
+    xadj: Vec<usize>,
+    /// Neighbor vertex indices of length `xadj[nv]`.
+    adjncy: Vec<u32>,
+    /// Symmetric edge weights parallel to `adjncy`.
+    adjwgt: Vec<u32>,
+}
+
+/// Minimum subgraph size below which MLND switches directly to AMD.
+const ND_LEAF_SIZE: usize = 128;
+/// Coarse-graph target size at which HEM coarsening stops.
+const ND_COARSE_TARGET: usize = 128;
+
+impl NdGraph {
+    /// Coarsen via deterministic Heavy-Edge Matching (HEM) in ascending degree order.
+    /// Returns `None` when coarsening achieves less than 10% vertex reduction.
+    fn coarsen_hem(&self, ctl: &Control<'_>) -> Result<Option<(Self, Vec<u32>)>, KktError> {
+        let n = self.nv;
+        if n <= ND_COARSE_TARGET {
+            return Ok(None);
+        }
+        check_stop(ctl)?;
+        let total_w: u64 = self.vwgt.iter().map(|&w| w as u64).sum();
+        let max_vwgt = ((total_w / 32).max(2)).min(u32::MAX as u64) as u32;
+
+        // Visit vertices in ascending degree order (O(n) counting sort with
+        // deterministic ascending-index tie-break) so low-degree vertices pair
+        // first instead of remaining isolated.
+        let mut max_deg = 0usize;
+        for u in 0..n {
+            max_deg = max_deg.max(self.xadj[u + 1] - self.xadj[u]);
+        }
+        let mut deg_cnt = vec![0usize; max_deg + 1];
+        for u in 0..n {
+            deg_cnt[self.xadj[u + 1] - self.xadj[u]] += 1;
+        }
+        let mut deg_off = vec![0usize; max_deg + 1];
+        let mut acc = 0usize;
+        for d in 0..=max_deg {
+            deg_off[d] = acc;
+            acc += deg_cnt[d];
+        }
+        let mut order = vec![0u32; n];
+        for u in 0..n {
+            let d = self.xadj[u + 1] - self.xadj[u];
+            order[deg_off[d]] = u as u32;
+            deg_off[d] += 1;
+        }
+
+        let mut cmap = vec![u32::MAX; n];
+        let mut c_vwgt = Vec::with_capacity(n / 2 + 1);
+        let mut match_pair: Vec<(u32, u32)> = Vec::with_capacity(n / 2 + 1);
+        let mut cnv = 0u32;
+
+        for (step, &u) in order.iter().enumerate() {
+            if (step & 4095) == 0 {
+                check_stop(ctl)?;
+            }
+            let ui = u as usize;
+            if cmap[ui] != u32::MAX {
+                continue;
+            }
+            let wu = self.vwgt[ui];
+            let mut best_v = u32::MAX;
+            let mut best_ew = 0u32;
+            let mut best_vw = u32::MAX;
+            for p in self.xadj[ui]..self.xadj[ui + 1] {
+                let v = self.adjncy[p];
+                let vi = v as usize;
+                if cmap[vi] != u32::MAX || v == u {
+                    continue;
+                }
+                let wv = self.vwgt[vi];
+                if wu.saturating_add(wv) > max_vwgt {
+                    continue;
+                }
+                let ew = self.adjwgt[p];
+                if ew > best_ew
+                    || (ew == best_ew && (wv < best_vw || (wv == best_vw && v < best_v)))
+                {
+                    best_ew = ew;
+                    best_vw = wv;
+                    best_v = v;
+                }
+            }
+            cmap[ui] = cnv;
+            if best_v != u32::MAX {
+                let vi = best_v as usize;
+                cmap[vi] = cnv;
+                c_vwgt.push(wu.saturating_add(self.vwgt[vi]));
+                match_pair.push((u, best_v));
+            } else {
+                c_vwgt.push(wu);
+                match_pair.push((u, u32::MAX));
+            }
+            cnv += 1;
+        }
+
+        let cnv_u = cnv as usize;
+        if cnv_u * 10 > n * 9 {
+            return Ok(None);
+        }
+
+        // Build coarse CSR graph, merging parallel edges deterministically.
+        let mut c_xadj = Vec::with_capacity(cnv_u + 1);
+        let mut c_adjncy = Vec::with_capacity(self.adjncy.len());
+        let mut c_adjwgt = Vec::with_capacity(self.adjncy.len());
+        let mut mark = vec![u32::MAX; cnv_u];
+        let mut pos = vec![0usize; cnv_u];
+        c_xadj.push(0);
+
+        for (cu, &(u, v)) in match_pair.iter().enumerate() {
+            if (cu & 4095) == 0 {
+                check_stop(ctl)?;
+            }
+            let cu_u32 = cu as u32;
+            mark[cu] = cu_u32;
+            let start = c_adjncy.len();
+            let mut add_nbrs = |orig: u32| {
+                let oi = orig as usize;
+                for p in self.xadj[oi]..self.xadj[oi + 1] {
+                    let cv = cmap[self.adjncy[p] as usize];
+                    let cvi = cv as usize;
+                    let ew = self.adjwgt[p];
+                    if mark[cvi] != cu_u32 {
+                        mark[cvi] = cu_u32;
+                        pos[cvi] = c_adjncy.len();
+                        c_adjncy.push(cv);
+                        c_adjwgt.push(ew);
+                    } else if cv != cu_u32 {
+                        let slot = pos[cvi];
+                        c_adjwgt[slot] = c_adjwgt[slot].saturating_add(ew);
+                    }
+                }
+            };
+            add_nbrs(u);
+            if v != u32::MAX {
+                add_nbrs(v);
+            }
+            // Keep coarse adjacency sorted by neighbor id for strict determinism.
+            let end = c_adjncy.len();
+            if end - start > 1 {
+                let mut pairs: Vec<(u32, u32)> = (start..end)
+                    .map(|idx| (c_adjncy[idx], c_adjwgt[idx]))
+                    .collect();
+                pairs.sort_unstable_by_key(|&(nb, _)| nb);
+                for (k, (nb, w)) in pairs.into_iter().enumerate() {
+                    c_adjncy[start + k] = nb;
+                    c_adjwgt[start + k] = w;
+                }
+            }
+            c_xadj.push(end);
+        }
+
+        Ok(Some((
+            Self {
+                nv: cnv_u,
+                vwgt: c_vwgt,
+                xadj: c_xadj,
+                adjncy: c_adjncy,
+                adjwgt: c_adjwgt,
+            },
+            cmap,
+        )))
+    }
+
+    /// Find a pseudo-peripheral vertex via 2 BFS passes starting from `seed`.
+    fn pseudo_peripheral(&self, mut seed: usize) -> usize {
+        let mut dist = vec![u32::MAX; self.nv];
+        let mut queue = std::collections::VecDeque::with_capacity(self.nv);
+        for _ in 0..2 {
+            dist.fill(u32::MAX);
+            queue.clear();
+            dist[seed] = 0;
+            queue.push_back(seed as u32);
+            let mut far = seed;
+            let mut max_d = 0u32;
+            while let Some(u) = queue.pop_front() {
+                let ui = u as usize;
+                let du = dist[ui];
+                if du > max_d
+                    || (du == max_d
+                        && self.xadj[ui + 1] - self.xadj[ui] < self.xadj[far + 1] - self.xadj[far])
+                {
+                    max_d = du;
+                    far = ui;
+                }
+                for &v in &self.adjncy[self.xadj[ui]..self.xadj[ui + 1]] {
+                    let vi = v as usize;
+                    if dist[vi] == u32::MAX {
+                        dist[vi] = du + 1;
+                        queue.push_back(v);
+                    }
+                }
+            }
+            seed = far;
+        }
+        seed
+    }
+
+    /// Compute a 2-way vertex separator (`part[u] in {0, 1, 2}` where `2` is the
+    /// separator) on a coarse graph via multi-start Greedy Graph Growing + FM.
+    fn bisect_coarse_vertex_sep(&self) -> Vec<u8> {
+        let n = self.nv;
+        let total_w: u64 = self.vwgt.iter().map(|&w| w as u64).sum();
+        let half_w = total_w / 2;
+
+        // Deterministic seed set: 2 pseudo-peripheral endpoints + up to 6 spread seeds.
+        let p0 = self.pseudo_peripheral(0);
+        let p1 = self.pseudo_peripheral(p0);
+        let mut seeds = Vec::with_capacity(8);
+        seeds.push(p0);
+        if p1 != p0 {
+            seeds.push(p1);
+        }
+        let step = (n / 6).max(1);
+        let mut idx = 0usize;
+        while seeds.len() < 8 && idx < n {
+            if !seeds.contains(&idx) {
+                seeds.push(idx);
+            }
+            idx += step;
+        }
+
+        let mut best_part = vec![0u8; n];
+        let mut best_score = u64::MAX;
+
+        for &seed in &seeds {
+            let mut part = vec![1u8; n];
+            let mut in_heap = vec![false; n];
+            let mut gain = vec![0i64; n];
+            for u in 0..n {
+                let mut deg_w = 0i64;
+                for p in self.xadj[u]..self.xadj[u + 1] {
+                    deg_w += self.adjwgt[p] as i64;
+                }
+                gain[u] = -deg_w;
+            }
+            let mut heap: std::collections::BinaryHeap<(i64, i64, usize)> =
+                std::collections::BinaryHeap::new();
+            let mut w0 = 0u64;
+
+            let push_nbrs =
+                |u: usize,
+                 part: &[u8],
+                 gain: &mut [i64],
+                 in_heap: &mut [bool],
+                 heap: &mut std::collections::BinaryHeap<(i64, i64, usize)>| {
+                    for p in self.xadj[u]..self.xadj[u + 1] {
+                        let v = self.adjncy[p] as usize;
+                        if part[v] == 1 {
+                            gain[v] += 2 * self.adjwgt[p] as i64;
+                            in_heap[v] = true;
+                            heap.push((gain[v], -(self.vwgt[v] as i64), n - v));
+                        }
+                    }
+                };
+
+            part[seed] = 0;
+            w0 += self.vwgt[seed] as u64;
+            push_nbrs(seed, &part, &mut gain, &mut in_heap, &mut heap);
+
+            let mut scan_next = 0usize;
+            while w0 < half_w {
+                let mut picked = None;
+                while let Some((g, _, rev_v)) = heap.pop() {
+                    let v = n - rev_v;
+                    if part[v] == 1 && gain[v] == g {
+                        picked = Some(v);
+                        break;
+                    }
+                }
+                let u = match picked {
+                    Some(v) => v,
+                    None => {
+                        while scan_next < n && part[scan_next] != 1 {
+                            scan_next += 1;
+                        }
+                        if scan_next >= n {
+                            break;
+                        }
+                        scan_next
+                    }
+                };
+                part[u] = 0;
+                w0 += self.vwgt[u] as u64;
+                push_nbrs(u, &part, &mut gain, &mut in_heap, &mut heap);
+            }
+
+            // Refine the 2-way edge cut with FM before scoring.
+            self.fm_edge_cut_refine(&mut part, 4);
+            let mut sep_part = self.edge_cut_to_vertex_sep(&part);
+            self.prune_separator(&mut sep_part);
+            self.fm_vertex_sep_refine(&mut sep_part, 6);
+
+            let (mut sw0, mut sw1, mut sw2) = (0u64, 0u64, 0u64);
+            for (u, &p) in sep_part.iter().enumerate() {
+                match p {
+                    0 => sw0 += self.vwgt[u] as u64,
+                    1 => sw1 += self.vwgt[u] as u64,
+                    _ => sw2 += self.vwgt[u] as u64,
+                }
+            }
+            // Reject degenerate one-sided partitions unless nothing else exists.
+            let penalty = if sw0 == 0 || sw1 == 0 {
+                total_w * 4
+            } else if sw0.max(sw1) * 10 > (sw0 + sw1) * 7 {
+                sw2 / 2 + 1
+            } else {
+                0
+            };
+            let score = sw2.saturating_add(penalty);
+            if score < best_score {
+                best_score = score;
+                best_part = part;
+            }
+        }
+        best_part
+    }
+
+    /// 2-way boundary-only Fiduccia-Mattheyses edge-cut refinement (`part in {0, 1}`).
+    fn fm_edge_cut_refine(&self, part: &mut [u8], passes: usize) {
+        let n = self.nv;
+        let total_w: u64 = self.vwgt.iter().map(|&w| w as u64).sum();
+        let max_side = ((total_w as f64) * 0.56) as u64;
+        let mut locked = vec![false; n];
+        let mut gain = vec![0i64; n];
+        let mut ed_arr = vec![0i64; n];
+        let mut undo: Vec<(usize, u8)> = Vec::new();
+        let mut heap: std::collections::BinaryHeap<(i64, usize)> =
+            std::collections::BinaryHeap::new();
+
+        for _ in 0..passes {
+            let mut w = [0u64; 2];
+            let mut cut = 0i64;
+            let mut boundary_cnt = 0usize;
+            locked.fill(false);
+            undo.clear();
+            heap.clear();
+            for u in 0..n {
+                let pu = part[u];
+                w[pu as usize] += self.vwgt[u] as u64;
+                let (mut ed, mut id) = (0i64, 0i64);
+                for p in self.xadj[u]..self.xadj[u + 1] {
+                    let v = self.adjncy[p] as usize;
+                    let ew = self.adjwgt[p] as i64;
+                    if part[v] != pu {
+                        ed += ew;
+                    } else {
+                        id += ew;
+                    }
+                }
+                ed_arr[u] = ed;
+                gain[u] = ed - id;
+                cut += ed;
+                if ed > 0 {
+                    boundary_cnt += 1;
+                    heap.push((gain[u], n - u));
+                }
+            }
+            cut /= 2;
+            if boundary_cnt == 0 {
+                break;
+            }
+            let mut best_cut = cut;
+            let mut best_diff = w[0].abs_diff(w[1]);
+            let mut best_undo_len = 0usize;
+            let mut no_improve = 0usize;
+            let max_no_improve = (boundary_cnt / 4).clamp(48, 384);
+
+            while let Some((g, rev_u)) = heap.pop() {
+                let u = n - rev_u;
+                if locked[u] || gain[u] != g || ed_arr[u] <= 0 {
+                    continue;
+                }
+                let from = part[u] as usize;
+                let to = 1 - from;
+                let wu = self.vwgt[u] as u64;
+                if w[to] + wu > max_side && w[to] >= w[from] {
+                    continue;
+                }
+                if g < 0 && no_improve >= max_no_improve {
+                    break;
+                }
+                locked[u] = true;
+                undo.push((u, part[u]));
+                part[u] = to as u8;
+                w[from] -= wu;
+                w[to] += wu;
+                cut -= g;
+                for p in self.xadj[u]..self.xadj[u + 1] {
+                    let v = self.adjncy[p] as usize;
+                    let ew = self.adjwgt[p] as i64;
+                    if part[v] == to as u8 {
+                        ed_arr[v] -= ew;
+                        gain[v] -= 2 * ew;
+                    } else {
+                        ed_arr[v] += ew;
+                        gain[v] += 2 * ew;
+                    }
+                    if !locked[v] && ed_arr[v] > 0 {
+                        heap.push((gain[v], n - v));
+                    }
+                }
+                let cur_diff = w[0].abs_diff(w[1]);
+                if w[0] > 0
+                    && w[1] > 0
+                    && (cut < best_cut || (cut == best_cut && cur_diff < best_diff))
+                {
+                    best_cut = cut;
+                    best_diff = cur_diff;
+                    best_undo_len = undo.len();
+                    no_improve = 0;
+                } else {
+                    no_improve += 1;
+                    if g < 0 && no_improve >= max_no_improve {
+                        break;
+                    }
+                }
+            }
+            for &(u, old_p) in undo[best_undo_len..].iter().rev() {
+                part[u] = old_p;
+            }
+            if best_undo_len == 0 {
+                break;
+            }
+        }
+    }
+
+    /// Convert a 2-way edge partition (`part in {0, 1}`) into an exact minimum
+    /// cardinality vertex separator (`{0, 1, 2}`) via Hopcroft-Karp maximum
+    /// bipartite matching and Konig's theorem (also comparing pure `B0`/`B1`
+    /// when vertex weights are non-uniform).
+    fn edge_cut_to_vertex_sep(&self, part: &[u8]) -> Vec<u8> {
+        let n = self.nv;
+        let mut b0_id = vec![u32::MAX; n];
+        let mut b1_id = vec![u32::MAX; n];
+        let mut b0 = Vec::new();
+        let mut b1 = Vec::new();
+        let (mut bw0, mut bw1) = (0u64, 0u64);
+        for u in 0..n {
+            let pu = part[u];
+            let mut crosses = false;
+            for &v in &self.adjncy[self.xadj[u]..self.xadj[u + 1]] {
+                if part[v as usize] != pu {
+                    crosses = true;
+                    break;
+                }
+            }
+            if crosses {
+                if pu == 0 {
+                    b0_id[u] = b0.len() as u32;
+                    b0.push(u);
+                    bw0 += self.vwgt[u] as u64;
+                } else {
+                    b1_id[u] = b1.len() as u32;
+                    b1.push(u);
+                    bw1 += self.vwgt[u] as u64;
+                }
+            }
+        }
+        let (n0, n1) = (b0.len(), b1.len());
+        if n0 == 0 || n1 == 0 {
+            return part.to_vec();
+        }
+        // Build bipartite cut adjacency from `B0` to `B1`.
+        let mut adj_ptr = Vec::with_capacity(n0 + 1);
+        let mut adj_b1 = Vec::new();
+        adj_ptr.push(0);
+        for &u in &b0 {
+            for &v in &self.adjncy[self.xadj[u]..self.xadj[u + 1]] {
+                let id1 = b1_id[v as usize];
+                if id1 != u32::MAX {
+                    adj_b1.push(id1);
+                }
+            }
+            adj_ptr.push(adj_b1.len());
+        }
+
+        // Hopcroft-Karp maximum bipartite matching.
+        let mut pair_u = vec![u32::MAX; n0];
+        let mut pair_v = vec![u32::MAX; n1];
+        let mut dist = vec![u32::MAX; n0];
+        let mut cur_edge = vec![0usize; n0];
+        let mut queue = std::collections::VecDeque::with_capacity(n0);
+
+        // Greedy initial matching for fast startup.
+        for u in 0..n0 {
+            for &v in &adj_b1[adj_ptr[u]..adj_ptr[u + 1]] {
+                if pair_v[v as usize] == u32::MAX {
+                    pair_u[u] = v;
+                    pair_v[v as usize] = u as u32;
+                    break;
+                }
+            }
+        }
+
+        // Iterative Hopcroft-Karp phases (no recursion stack overflow).
+        let mut dfs_stack: Vec<(usize, u32)> = Vec::new();
+        loop {
+            queue.clear();
+            let mut found_free = false;
+            for u in 0..n0 {
+                if pair_u[u] == u32::MAX {
+                    dist[u] = 0;
+                    queue.push_back(u as u32);
+                } else {
+                    dist[u] = u32::MAX;
+                }
+            }
+            let mut max_layer = u32::MAX;
+            while let Some(u) = queue.pop_front() {
+                let ui = u as usize;
+                let du = dist[ui];
+                if du >= max_layer {
+                    continue;
+                }
+                for &v in &adj_b1[adj_ptr[ui]..adj_ptr[ui + 1]] {
+                    let pv = pair_v[v as usize];
+                    if pv == u32::MAX {
+                        found_free = true;
+                        max_layer = du + 1;
+                    } else if dist[pv as usize] == u32::MAX {
+                        dist[pv as usize] = du + 1;
+                        queue.push_back(pv);
+                    }
+                }
+            }
+            if !found_free {
+                break;
+            }
+            cur_edge.copy_from_slice(&adj_ptr[..n0]);
+            let mut augmented = 0usize;
+            for start_u in 0..n0 {
+                if pair_u[start_u] != u32::MAX {
+                    continue;
+                }
+                dfs_stack.clear();
+                dfs_stack.push((start_u, u32::MAX));
+                'dfs: while let Some(&(u, _)) = dfs_stack.last() {
+                    while cur_edge[u] < adj_ptr[u + 1] {
+                        let v = adj_b1[cur_edge[u]];
+                        cur_edge[u] += 1;
+                        let pv = pair_v[v as usize];
+                        if pv == u32::MAX {
+                            // Augment along `dfs_stack` + `(u, v)`.
+                            let mut cur_v = v;
+                            while let Some((pu, next_v)) = dfs_stack.pop() {
+                                pair_u[pu] = cur_v;
+                                pair_v[cur_v as usize] = pu as u32;
+                                cur_v = next_v;
+                            }
+                            augmented += 1;
+                            break 'dfs;
+                        } else if dist[pv as usize] == dist[u] + 1 {
+                            dfs_stack.push((pv as usize, v));
+                            continue 'dfs;
+                        }
+                    }
+                    dist[u] = u32::MAX;
+                    dfs_stack.pop();
+                }
+            }
+            if augmented == 0 {
+                break;
+            }
+        }
+
+        // Konig's theorem: alternating reachability from unmatched `B0` vertices.
+        let mut vis0 = vec![false; n0];
+        let mut vis1 = vec![false; n1];
+        queue.clear();
+        for u in 0..n0 {
+            if pair_u[u] == u32::MAX {
+                vis0[u] = true;
+                queue.push_back(u as u32);
+            }
+        }
+        while let Some(u) = queue.pop_front() {
+            let ui = u as usize;
+            for &v in &adj_b1[adj_ptr[ui]..adj_ptr[ui + 1]] {
+                let vi = v as usize;
+                if !vis1[vi] {
+                    vis1[vi] = true;
+                    let pv = pair_v[vi];
+                    if pv != u32::MAX && !vis0[pv as usize] {
+                        vis0[pv as usize] = true;
+                        queue.push_back(pv);
+                    }
+                }
+            }
+        }
+
+        let mut konig = part.to_vec();
+        let mut kw = 0u64;
+        for (i, &u) in b0.iter().enumerate() {
+            if !vis0[i] {
+                konig[u] = 2;
+                kw += self.vwgt[u] as u64;
+            }
+        }
+        for (i, &v) in b1.iter().enumerate() {
+            if vis1[i] {
+                konig[v] = 2;
+                kw += self.vwgt[v] as u64;
+            }
+        }
+
+        if kw <= bw0 && kw <= bw1 {
+            konig
+        } else if bw0 <= bw1 {
+            let mut out = part.to_vec();
+            for u in b0 {
+                out[u] = 2;
+            }
+            out
+        } else {
+            let mut out = part.to_vec();
+            for u in b1 {
+                out[u] = 2;
+            }
+            out
+        }
+    }
+
+    /// Move any separator vertex that touches only one side directly into that side.
+    fn prune_separator(&self, part: &mut [u8]) {
+        for u in 0..self.nv {
+            if part[u] != 2 {
+                continue;
+            }
+            let (mut has0, mut has1) = (false, false);
+            for &v in &self.adjncy[self.xadj[u]..self.xadj[u + 1]] {
+                match part[v as usize] {
+                    0 => has0 = true,
+                    1 => has1 = true,
+                    _ => {}
+                }
+                if has0 && has1 {
+                    break;
+                }
+            }
+            if !has1 {
+                part[u] = 0;
+            } else if !has0 {
+                part[u] = 1;
+            }
+        }
+    }
+
+    /// Two-sided Fiduccia-Mattheyses vertex-separator refinement (METIS-style).
+    /// Preserves the exact invariant that no edge directly connects `part == 0`
+    /// and `part == 1`.
+    fn fm_vertex_sep_refine(&self, part: &mut [u8], passes: usize) {
+        let n = self.nv;
+        let mut adj_w0 = vec![0u64; n];
+        let mut adj_w1 = vec![0u64; n];
+        let mut locked = vec![false; n];
+        let mut undo: Vec<(u32, u8)> = Vec::new();
+        let mut heap: std::collections::BinaryHeap<(i64, usize, u8)> =
+            std::collections::BinaryHeap::new();
+
+        for _ in 0..passes {
+            let mut w = [0u64; 3];
+            for (u, &p) in part.iter().enumerate() {
+                w[p as usize] += self.vwgt[u] as u64;
+            }
+            if w[2] == 0 {
+                break;
+            }
+            locked.fill(false);
+            undo.clear();
+            heap.clear();
+
+            let mut sep_count = 0usize;
+            for u in 0..n {
+                if part[u] == 2 {
+                    sep_count += 1;
+                    let (mut a0, mut a1) = (0u64, 0u64);
+                    for &v in &self.adjncy[self.xadj[u]..self.xadj[u + 1]] {
+                        match part[v as usize] {
+                            0 => a0 += self.vwgt[v as usize] as u64,
+                            1 => a1 += self.vwgt[v as usize] as u64,
+                            _ => {}
+                        }
+                    }
+                    adj_w0[u] = a0;
+                    adj_w1[u] = a1;
+                    let wu = self.vwgt[u] as i64;
+                    heap.push((wu - a1 as i64, n - u, 0u8));
+                    heap.push((wu - a0 as i64, n - u, 1u8));
+                }
+            }
+
+            let mut best_w2 = w[2];
+            let mut best_diff = w[0].abs_diff(w[1]);
+            let mut best_undo_len = 0usize;
+            let mut no_improve = 0usize;
+            let max_no_improve = (sep_count / 4).clamp(64, 256);
+
+            while let Some((g, rev_u, to)) = heap.pop() {
+                let u = n - rev_u;
+                if locked[u] || part[u] != 2 {
+                    continue;
+                }
+                let to_i = to as usize;
+                let other_i = 1 - to_i;
+                let other_w = if other_i == 0 { adj_w0[u] } else { adj_w1[u] };
+                let cur_g = self.vwgt[u] as i64 - other_w as i64;
+                if cur_g != g {
+                    continue;
+                }
+                let wu = self.vwgt[u] as u64;
+                let sides = w[0] + w[1];
+                let max_side = ((sides as f64) * 0.62) as u64;
+                // Enforce side balance unless moving toward the lighter side.
+                if w[to_i] + wu > max_side && w[to_i] >= w[other_i] {
+                    continue;
+                }
+                if cur_g < 0 && no_improve >= max_no_improve {
+                    break;
+                }
+
+                // Execute move `u: 2 -> to`, pulling any `other`-side neighbors into `2`.
+                locked[u] = true;
+                undo.push((u as u32, 2));
+                part[u] = to;
+                w[2] -= wu;
+                w[to_i] += wu;
+
+                for &v in &self.adjncy[self.xadj[u]..self.xadj[u + 1]] {
+                    let vi = v as usize;
+                    let pv = part[vi];
+                    if pv == 2 {
+                        if to_i == 0 {
+                            adj_w0[vi] += wu;
+                        } else {
+                            adj_w1[vi] += wu;
+                        }
+                        if !locked[vi] {
+                            let wv = self.vwgt[vi] as i64;
+                            heap.push((wv - adj_w1[vi] as i64, n - vi, 0u8));
+                            heap.push((wv - adj_w0[vi] as i64, n - vi, 1u8));
+                        }
+                    } else if pv as usize == other_i {
+                        let wv = self.vwgt[vi] as u64;
+                        undo.push((v, pv));
+                        part[vi] = 2;
+                        w[other_i] -= wv;
+                        w[2] += wv;
+                        let (mut a0, mut a1) = (0u64, 0u64);
+                        for &z in &self.adjncy[self.xadj[vi]..self.xadj[vi + 1]] {
+                            let zi = z as usize;
+                            match part[zi] {
+                                0 => a0 += self.vwgt[zi] as u64,
+                                1 => a1 += self.vwgt[zi] as u64,
+                                _ => {
+                                    if other_i == 0 {
+                                        adj_w0[zi] = adj_w0[zi].saturating_sub(wv);
+                                    } else {
+                                        adj_w1[zi] = adj_w1[zi].saturating_sub(wv);
+                                    }
+                                    if !locked[zi] {
+                                        let wz = self.vwgt[zi] as i64;
+                                        heap.push((wz - adj_w1[zi] as i64, n - zi, 0u8));
+                                        heap.push((wz - adj_w0[zi] as i64, n - zi, 1u8));
+                                    }
+                                }
+                            }
+                        }
+                        adj_w0[vi] = a0;
+                        adj_w1[vi] = a1;
+                        if !locked[vi] {
+                            let wvi = wv as i64;
+                            heap.push((wvi - a1 as i64, n - vi, 0u8));
+                            heap.push((wvi - a0 as i64, n - vi, 1u8));
+                        }
+                    }
+                }
+
+                let cur_diff = w[0].abs_diff(w[1]);
+                let improved = (w[0] > 0 && w[1] > 0)
+                    && (w[2] < best_w2 || (w[2] == best_w2 && cur_diff < best_diff));
+                if improved {
+                    best_w2 = w[2];
+                    best_diff = cur_diff;
+                    best_undo_len = undo.len();
+                    no_improve = 0;
+                } else {
+                    no_improve += 1;
+                    if cur_g < 0 && no_improve >= max_no_improve {
+                        break;
+                    }
+                }
+            }
+
+            // Roll back any suffix moves after the best separator state in this pass.
+            for &(v, old_p) in undo[best_undo_len..].iter().rev() {
+                part[v as usize] = old_p;
+            }
+            if best_undo_len == 0 {
+                break;
+            }
+        }
+    }
+
+    /// Compute a multilevel vertex separator (`part[u] in {0, 1, 2}`).
+    fn ml_vertex_separator(&self, ctl: &Control<'_>) -> Result<Vec<u8>, KktError> {
+        let mut levels: Vec<(Self, Vec<u32>)> = Vec::new();
+        let mut cur_opt: Option<Self> = None;
+
+        for _ in 0..20 {
+            check_stop(ctl)?;
+            let g_ref = cur_opt.as_ref().unwrap_or(self);
+            if g_ref.nv <= ND_COARSE_TARGET {
+                break;
+            }
+            match g_ref.coarsen_hem(ctl)? {
+                Some((coarse, cmap)) => {
+                    if let Some(prev) = cur_opt.replace(coarse) {
+                        levels.push((prev, cmap));
+                    } else {
+                        // Sentinel level for `self`: push empty placeholder, handle below.
+                        levels.push((
+                            Self {
+                                nv: 0,
+                                vwgt: Vec::new(),
+                                xadj: Vec::new(),
+                                adjncy: Vec::new(),
+                                adjwgt: Vec::new(),
+                            },
+                            cmap,
+                        ));
+                    }
+                }
+                None => break,
+            }
+        }
+
+        let mut part = match cur_opt.as_ref() {
+            Some(coarsest) => coarsest.bisect_coarse_vertex_sep(),
+            None => self.bisect_coarse_vertex_sep(),
+        };
+
+        // Uncoarsen the 2-way edge partition with boundary FM all the way back
+        // to the finest level (keeping the cut boundary razor-thin), then
+        // extract an exact minimum-cardinality vertex separator via Hopcroft-Karp
+        // + Konig's theorem and polish with 2-sided vertex-separator FM.
+        while let Some((fine, cmap)) = levels.pop() {
+            check_stop(ctl)?;
+            let fine_ref = if fine.nv == 0 { self } else { &fine };
+            let mut next_part = vec![0u8; fine_ref.nv];
+            for (u, &cu) in cmap.iter().enumerate() {
+                next_part[u] = part[cu as usize];
+            }
+            let edge_passes = if fine_ref.nv > 8_192 { 1 } else { 2 };
+            fine_ref.fm_edge_cut_refine(&mut next_part, edge_passes);
+            part = next_part;
+        }
+        let mut sep = self.edge_cut_to_vertex_sep(&part);
+        self.prune_separator(&mut sep);
+        let sep_passes = if self.nv > 8_192 { 2 } else { 4 };
+        self.fm_vertex_sep_refine(&mut sep, sep_passes);
+        Ok(sep)
+    }
+
+    /// Extract the induced unweighted subgraph on `subset`, preserving local
+    /// vertex order `0..subset.len()`.
+    fn induced_subgraph(&self, subset: &[u32], local_id: &mut [u32]) -> Self {
+        let m = subset.len();
+        for (i, &u) in subset.iter().enumerate() {
+            local_id[u as usize] = i as u32;
+        }
+        let mut xadj = Vec::with_capacity(m + 1);
+        let mut adjncy = Vec::new();
+        xadj.push(0);
+        for &u in subset {
+            let ui = u as usize;
+            for &v in &self.adjncy[self.xadj[ui]..self.xadj[ui + 1]] {
+                let lv = local_id[v as usize];
+                if lv != u32::MAX {
+                    adjncy.push(lv);
+                }
+            }
+            xadj.push(adjncy.len());
+        }
+        for &u in subset {
+            local_id[u as usize] = u32::MAX;
+        }
+        let nnz = adjncy.len();
+        Self {
+            nv: m,
+            vwgt: vec![1u32; m],
+            xadj,
+            adjncy,
+            adjwgt: vec![1u32; nnz],
+        }
+    }
+
+    /// Order a subgraph via interruptible AMD on its lower-triangular pattern.
+    fn order_amd(&self, ctl: &Control<'_>) -> Result<Vec<usize>, KktError> {
+        let n = self.nv;
+        if n <= 2 {
+            return Ok((0..n).collect());
+        }
+        let mut ptr = Vec::with_capacity(n + 1);
+        let mut row = Vec::with_capacity(n + self.adjncy.len() / 2);
+        ptr.push(0);
+        for j in 0..n {
+            row.push(j);
+            let start = row.len();
+            for &r in &self.adjncy[self.xadj[j]..self.xadj[j + 1]] {
+                let ru = r as usize;
+                if ru > j {
+                    row.push(ru);
+                }
+            }
+            if row.len() - start > 1 {
+                row[start..].sort_unstable();
+            }
+            ptr.push(row.len());
+        }
+        let pat = Pattern { dim: n, ptr, row };
+        let req = amd_interruptible_scratch(n, pat.row.len());
+        let mut buf =
+            MemBuffer::try_new(req).map_err(|_| failed("ND leaf AMD scratch allocation failed"))?;
+        let (perm, _) =
+            amd_order_interruptible(&pat, amd::Control::default(), MemStack::new(&mut buf), ctl)?;
+        Ok(perm)
+    }
+
+    /// Recursively order vertices via Multilevel Nested Dissection, switching
+    /// to AMD on small leaves or when a graph has no small separator.
+    fn nd_order_recursive(
+        &self,
+        depth: usize,
+        threads: usize,
+        ctl: &Control<'_>,
+    ) -> Result<Vec<usize>, KktError> {
+        check_stop(ctl)?;
+        let n = self.nv;
+        if n <= ND_LEAF_SIZE || depth >= 20 {
+            return self.order_amd(ctl);
+        }
+        let part = self.ml_vertex_separator(ctl)?;
+        let (mut side_a, mut side_b, mut sep) = (Vec::new(), Vec::new(), Vec::new());
+        for (u, &p) in part.iter().enumerate() {
+            match p {
+                0 => side_a.push(u as u32),
+                1 => side_b.push(u as u32),
+                _ => sep.push(u as u32),
+            }
+        }
+        if side_a.is_empty() || side_b.is_empty() || sep.len() * 5 >= n * 2 {
+            return self.order_amd(ctl);
+        }
+
+        let mut local_id = vec![u32::MAX; n];
+        let ga = self.induced_subgraph(&side_a, &mut local_id);
+        let gb = self.induced_subgraph(&side_b, &mut local_id);
+        let gs = if sep.len() >= 16 {
+            Some(self.induced_subgraph(&sep, &mut local_id))
+        } else {
+            None
+        };
+        drop(local_id);
+
+        let (ord_a, ord_b) = if threads > 1 && n >= 4_096 {
+            let ta = (threads / 2).max(1);
+            let tb = (threads - ta).max(1);
+            let (ra, rb) = rayon::join(
+                || ga.nd_order_recursive(depth + 1, ta, ctl),
+                || gb.nd_order_recursive(depth + 1, tb, ctl),
+            );
+            (ra?, rb?)
+        } else {
+            (
+                ga.nd_order_recursive(depth + 1, 1, ctl)?,
+                gb.nd_order_recursive(depth + 1, 1, ctl)?,
+            )
+        };
+
+        let mut out = Vec::with_capacity(n);
+        for loc in ord_a {
+            out.push(side_a[loc] as usize);
+        }
+        for loc in ord_b {
+            out.push(side_b[loc] as usize);
+        }
+        if let Some(gs) = gs {
+            for loc in gs.order_amd(ctl)? {
+                out.push(sep[loc] as usize);
+            }
+        } else {
+            for u in sep {
+                out.push(u as usize);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Deterministic, cooperatively interruptible Multilevel Nested Dissection
+/// ordering for a sorted lower-triangular CSC `Pattern` with explicit diagonals.
+fn mlnd_order_interruptible(
+    pattern: &Pattern,
+    ordering: amd::Control,
+    ctl: &Control<'_>,
+) -> Result<(Vec<usize>, Vec<usize>), KktError> {
+    let n = pattern.dim;
+    if n == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    check_stop(ctl)?;
+
+    // Compute symmetric off-diagonal degree for every vertex.
+    let mut deg = vec![0usize; n];
+    for j in 0..n {
+        if (j & 4095) == 0 {
+            check_stop(ctl)?;
+        }
+        let s = pattern.ptr[j] + 1;
+        let e = pattern.ptr[j + 1];
+        deg[j] += e - s;
+        for &r in &pattern.row[s..e] {
+            deg[r] += 1;
+        }
+    }
+
+    let dense_thresh = if ordering.dense < 0.0 {
+        n
+    } else {
+        ((ordering.dense.min(6.0) * (n as f64).sqrt()).floor() as usize)
+            .max(64)
+            .min(n)
+    };
+
+    let mut isolated = Vec::new();
+    let mut dense_nodes = Vec::new();
+    let mut active_orig = Vec::with_capacity(n);
+    let mut orig_to_active = vec![u32::MAX; n];
+    for i in 0..n {
+        if deg[i] == 0 {
+            isolated.push(i);
+        } else if deg[i] > dense_thresh {
+            dense_nodes.push(i);
+        } else {
+            orig_to_active[i] = active_orig.len() as u32;
+            active_orig.push(i);
+        }
+    }
+
+    let na = active_orig.len();
+    let mut active_deg = vec![0usize; na];
+    for j in 0..n {
+        let aj = orig_to_active[j];
+        if aj == u32::MAX {
+            continue;
+        }
+        for &r in &pattern.row[pattern.ptr[j] + 1..pattern.ptr[j + 1]] {
+            let ar = orig_to_active[r];
+            if ar != u32::MAX {
+                active_deg[aj as usize] += 1;
+                active_deg[ar as usize] += 1;
+            }
+        }
+    }
+    let xadj = prefix_sum(&active_deg);
+    let mut cursor = xadj[..na].to_vec();
+    let mut adjncy = vec![0u32; xadj[na]];
+    for j in 0..n {
+        if (j & 4095) == 0 {
+            check_stop(ctl)?;
+        }
+        let aj = orig_to_active[j];
+        if aj == u32::MAX {
+            continue;
+        }
+        for &r in &pattern.row[pattern.ptr[j] + 1..pattern.ptr[j + 1]] {
+            let ar = orig_to_active[r];
+            if ar != u32::MAX {
+                let pj = cursor[aj as usize];
+                adjncy[pj] = ar;
+                cursor[aj as usize] = pj + 1;
+                let pr = cursor[ar as usize];
+                adjncy[pr] = aj;
+                cursor[ar as usize] = pr + 1;
+            }
+        }
+    }
+    let adj_len = xadj[na];
+    let graph = NdGraph {
+        nv: na,
+        vwgt: vec![1u32; na],
+        xadj,
+        adjncy,
+        adjwgt: vec![1u32; adj_len],
+    };
+
+    // Split active vertices into connected components via deterministic BFS.
+    let mut visited = vec![false; na];
+    let mut queue = std::collections::VecDeque::new();
+    let mut perm = Vec::with_capacity(n);
+    perm.extend_from_slice(&isolated);
+
+    let mut local_id = vec![u32::MAX; na];
+    for start in 0..na {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        queue.push_back(start as u32);
+        let mut comp = Vec::new();
+        while let Some(u) = queue.pop_front() {
+            comp.push(u);
+            let ui = u as usize;
+            for &v in &graph.adjncy[graph.xadj[ui]..graph.xadj[ui + 1]] {
+                let vi = v as usize;
+                if !visited[vi] {
+                    visited[vi] = true;
+                    queue.push_back(v);
+                }
+            }
+        }
+        if comp.len() == 1 {
+            perm.push(active_orig[comp[0] as usize]);
+        } else if comp.len() == na {
+            let ord = graph.nd_order_recursive(0, ctl.threads.max(1), ctl)?;
+            for loc in ord {
+                perm.push(active_orig[loc]);
+            }
+        } else {
+            let sub = graph.induced_subgraph(&comp, &mut local_id);
+            let ord = sub.nd_order_recursive(0, ctl.threads.max(1), ctl)?;
+            for loc in ord {
+                perm.push(active_orig[comp[loc] as usize]);
+            }
+        }
+    }
+    perm.extend_from_slice(&dense_nodes);
+
+    let mut inv = vec![0usize; n];
+    for (pos, &orig) in perm.iter().enumerate() {
+        inv[orig] = pos;
+    }
+    Ok((perm, inv))
+}
+
 /// Guard static-ordering quasi-definite `LDL^T` against premature elimination of
 /// zero-slack dual rows (`dual_diag_base[r] == 0`, diagonal purely `+reg.dual`).
 ///
@@ -3352,20 +4512,84 @@ impl SparsePlan {
         }
         let t_amd = t0.elapsed().as_secs_f64();
         check_stop(ctl)?;
-        let (upper, mut dest) = permuted_upper(pattern, &inverse, ctl)?;
+        let (mut upper, mut dest) = permuted_upper(pattern, &inverse, ctl)?;
         check_stop(ctl)?;
         // For triangular U with a structural diagonal, U^T U adds only
         // edges among later neighbours of each pivot. Elimination already
         // makes those neighbours a clique, so both have the same etree.
         // faer's QR tree builder compresses paths and never expands L.
         let mut etree = vec![0usize; n];
-        let tree = qr::col_etree(upper.view(), None, &mut etree, MemStack::new(&mut scratch));
-        let (counts, fill) = bounded_column_counts(&upper, tree.into_inner(), base, ctl)?;
+        let mut counts;
+        let mut fill;
+        {
+            let tree = qr::col_etree(upper.view(), None, &mut etree, MemStack::new(&mut scratch));
+            (counts, fill) = bounded_column_counts(&upper, tree.into_inner(), base, ctl)?;
+        }
         let t_cnt = t0.elapsed().as_secs_f64() - t_amd;
         check_stop(ctl)?;
         // Use the actual ordered column lengths. At 64 scalar FLOPs per entry
         // (about 32 multiply/subtract pairs), use dense frontal updates.
-        let factor_flops: f64 = counts.iter().map(|&c| (c as f64).powi(2)).sum();
+        let mut factor_flops: f64 = counts.iter().map(|&c| (c as f64).powi(2)).sum();
+        // On geometric/PDE/multiscale LP graphs, greedy AMD can suffer severe
+        // separator drift and create huge dense root cliques (`flops/fill >= 300`,
+        // `flops >= 5e9`). Try deterministic Multilevel Nested Dissection (MLND)
+        // and adopt it strictly when it reduces factorization FLOPs by >= 10%
+        // without excessive fill growth.
+        if n >= 2_000
+            && nz <= 10_000_000
+            && sum(base, bytes(nz, 64)) <= ctl.max_bytes / 2
+            && factor_flops >= 5.0e9
+            && factor_flops >= 300.0 * fill as f64
+            && !ctl.is_stopped()
+            && let Ok((mut nd_perm, mut nd_inv)) = mlnd_order_interruptible(pattern, ordering, ctl)
+        {
+            let deferred_nd = if let Some((n_kept, row_has_slack)) = aug_guard {
+                repair_zero_slack_dual_order(
+                    pattern,
+                    n_kept,
+                    row_has_slack,
+                    &mut nd_perm,
+                    &mut nd_inv,
+                    ctl,
+                )
+            } else {
+                Ok(0)
+            };
+            if let Ok(n_def) = deferred_nd
+                && let Ok((nd_upper, nd_dest)) = permuted_upper(pattern, &nd_inv, ctl)
+            {
+                let mut nd_etree = vec![0usize; n];
+                let nd_cnt_res = {
+                    let nd_tree = qr::col_etree(
+                        nd_upper.view(),
+                        None,
+                        &mut nd_etree,
+                        MemStack::new(&mut scratch),
+                    );
+                    bounded_column_counts(&nd_upper, nd_tree.into_inner(), base, ctl)
+                };
+                if let Ok((nd_counts, nd_fill)) = nd_cnt_res {
+                    let nd_flops: f64 = nd_counts.iter().map(|&c| (c as f64).powi(2)).sum();
+                    let adopt = nd_flops < 0.90 * factor_flops && nd_fill <= fill + fill / 4;
+                    if ipm_profile_enabled() {
+                        eprintln!(
+                            "    [MLND] amd_flops={factor_flops:.2e} (fill={fill}) vs nd_flops={nd_flops:.2e} (fill={nd_fill}, def={n_def}) -> {}",
+                            if adopt { "ADOPTED" } else { "KEPT_AMD" }
+                        );
+                    }
+                    if adopt {
+                        permutation = nd_perm;
+                        upper = nd_upper;
+                        dest = nd_dest;
+                        etree = nd_etree;
+                        counts = nd_counts;
+                        fill = nd_fill;
+                        factor_flops = nd_flops;
+                    }
+                }
+            }
+        }
+        let tree = qr::col_etree(upper.view(), None, &mut etree, MemStack::new(&mut scratch));
         if let Some(limit) = flops_cutoff
             && factor_flops > limit
         {
@@ -9684,6 +10908,207 @@ mod tests {
             assert!(
                 err <= 1e-12,
                 "parallel residual with zero-row dust failed at threads={threads}: err={err:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn hopcroft_karp_konig_vertex_separator_is_valid_and_minimal() {
+        // Construct an asymmetric bipartite cut graph: 10 vertices on side 0 all
+        // connecting only to 3 hub vertices on side 1, plus an isolated vertex
+        // on each side. Minimum vertex cover size is 3 (all 3 hubs on side 1).
+        let n = 15usize;
+        let mut adj = vec![Vec::<u32>::new(); n];
+        for u in 0..10 {
+            for v in 10..13 {
+                adj[u].push(v as u32);
+                adj[v].push(u as u32);
+            }
+        }
+        // Internal edges inside side 0 (0..10 + 13) and side 1 (10..13 + 14).
+        adj[0].push(13);
+        adj[13].push(0);
+        adj[10].push(14);
+        adj[14].push(10);
+        let mut xadj = vec![0usize];
+        let mut adjncy = Vec::new();
+        for nbrs in &adj {
+            adjncy.extend_from_slice(nbrs);
+            xadj.push(adjncy.len());
+        }
+        let g = NdGraph {
+            nv: n,
+            vwgt: vec![1u32; n],
+            xadj,
+            adjncy: adjncy.clone(),
+            adjwgt: vec![1u32; adjncy.len()],
+        };
+        let mut part = vec![0u8; n];
+        for v in [10usize, 11, 12, 14] {
+            part[v] = 1;
+        }
+        let sep = g.edge_cut_to_vertex_sep(&part);
+        let sep_cnt = sep.iter().filter(|&&p| p == 2).count();
+        assert_eq!(sep_cnt, 3, "exact Konig cover must select the 3 hubs");
+        // Verify separator invariant: zero edges connect part 0 and part 1.
+        for u in 0..n {
+            for &v in &g.adjncy[g.xadj[u]..g.xadj[u + 1]] {
+                assert!(
+                    !((sep[u] == 0 && sep[v as usize] == 1)
+                        || (sep[u] == 1 && sep[v as usize] == 0)),
+                    "direct edge between side 0 and side 1 across separator: ({u}, {v})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mlnd_order_is_deterministic_bijection_and_reduces_3d_grid_flops() {
+        // Build a 16x16x16 3D 27-point finite-element stencil (4096 nodes) +
+        // 1 isolated node + 1 dense border node connected to 400 grid vertices.
+        // On 3D FEM meshes greedy AMD suffers severe separator drift while MLND
+        // cuts clean planar separators and cuts factorization FLOPs.
+        let side = 16usize;
+        let grid_n = side * side * side;
+        let n = grid_n + 2;
+        let iso = grid_n;
+        let dense = grid_n + 1;
+        let mut cols = vec![Vec::<usize>::new(); n];
+        for z in 0..side {
+            for y in 0..side {
+                for x in 0..side {
+                    let u = (z * side + y) * side + x;
+                    for dz in -1isize..=1 {
+                        for dy in -1isize..=1 {
+                            for dx in -1isize..=1 {
+                                let (nx, ny, nz) =
+                                    (x as isize + dx, y as isize + dy, z as isize + dz);
+                                if nx >= 0
+                                    && nx < side as isize
+                                    && ny >= 0
+                                    && ny < side as isize
+                                    && nz >= 0
+                                    && nz < side as isize
+                                {
+                                    let v =
+                                        ((nz as usize) * side + ny as usize) * side + nx as usize;
+                                    if v > u {
+                                        cols[u].push(v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if u < 400 {
+                        cols[u].push(dense);
+                    }
+                }
+            }
+        }
+        let mut ptr = vec![0usize];
+        let mut row = Vec::new();
+        for (j, nbrs) in cols.iter_mut().enumerate() {
+            row.push(j);
+            nbrs.sort_unstable();
+            nbrs.dedup();
+            row.extend(nbrs.iter().copied());
+            ptr.push(row.len());
+        }
+        let pat = Pattern { dim: n, ptr, row };
+
+        let ctl1 = Control {
+            threads: 1,
+            ..Default::default()
+        };
+        let ctl4 = Control {
+            threads: 4,
+            ..Default::default()
+        };
+        let (perm1, inv1) = mlnd_order_interruptible(&pat, amd::Control::default(), &ctl1).unwrap();
+        let (perm4, inv4) = mlnd_order_interruptible(&pat, amd::Control::default(), &ctl4).unwrap();
+        assert_eq!(
+            perm1, perm4,
+            "MLND permutation must be deterministic across threads"
+        );
+        assert_eq!(inv1, inv4);
+        assert_eq!(perm1.len(), n);
+        // Bijection check + isolated first, dense last.
+        let mut seen = vec![false; n];
+        for (pos, &orig) in perm1.iter().enumerate() {
+            assert!(!seen[orig], "duplicate vertex {orig} in MLND permutation");
+            seen[orig] = true;
+            assert_eq!(inv1[orig], pos);
+        }
+        assert_eq!(perm1[0], iso, "isolated vertex should be ordered first");
+        assert_eq!(perm1[n - 1], dense, "dense vertex should be ordered last");
+
+        // Compare symbolic factorization FLOPs of AMD vs MLND on the 3D grid.
+        let mut scratch = MemBuffer::new(SparsePlan::analysis_scratch(n, pat.row.len()));
+        let (_, amd_inv) = amd_order_interruptible(
+            &pat,
+            amd::Control::default(),
+            MemStack::new(&mut scratch),
+            &ctl1,
+        )
+        .unwrap();
+        let eval_flops = |inv: &[usize], scratch: &mut MemBuffer| -> f64 {
+            let (upper, _) = permuted_upper(&pat, inv, &ctl1).unwrap();
+            let mut etree = vec![0usize; n];
+            let tree = qr::col_etree(upper.view(), None, &mut etree, MemStack::new(scratch));
+            let (counts, _) = bounded_column_counts(&upper, tree.into_inner(), 0, &ctl1).unwrap();
+            counts.iter().map(|&c| (c as f64).powi(2)).sum()
+        };
+        let amd_flops = eval_flops(&amd_inv, &mut scratch);
+        let nd_flops = eval_flops(&inv1, &mut scratch);
+        assert!(
+            nd_flops < amd_flops,
+            "MLND should beat AMD on 3D grid: nd={nd_flops:.2e} amd={amd_flops:.2e}"
+        );
+    }
+
+    #[test]
+    fn supernodal_multi_rhs_solve_matches_single_rhs_bit_exact() {
+        // Build a dense-enough SPD matrix so `SparsePlan` selects `Supernodal`
+        // and verify `NumericFactor::solve` for `cols = 2, 3, 4` matches
+        // repeated `cols = 1` solves bit-for-bit.
+        let n = 160usize;
+        let mut ptr = vec![0usize];
+        let mut row = Vec::new();
+        for j in 0..n {
+            row.extend(j..n);
+            ptr.push(row.len());
+        }
+        let pat = Pattern { dim: n, ptr, row };
+        let ctl = Control {
+            threads: 1,
+            ..Default::default()
+        };
+        let plan = SparsePlan::analyze(&pat, 0, false, Default::default(), 4, &ctl).unwrap();
+        assert!(matches!(plan.symbolic, PlannedCholesky::Supernodal(_)));
+        let (mut factor, dest) = plan.allocate(&ctl).unwrap();
+        factor.values.fill(0.01);
+        for (j, &p) in pat.ptr[..n].iter().enumerate() {
+            factor.values[dest[p]] = 40.0 + (j % 7) as f64;
+        }
+        factor.factorize(0).unwrap();
+
+        for cols in [2usize, 3, 4] {
+            let mut rhs_multi = vec![0.0; n * cols];
+            let mut expected = vec![0.0; n * cols];
+            for c in 0..cols {
+                for i in 0..n {
+                    let v = ((i * 13 + c * 7 + 1) % 23) as f64 - 11.0;
+                    rhs_multi[c * n + i] = v;
+                    expected[c * n + i] = v;
+                }
+                factor
+                    .numeric
+                    .solve(&mut expected[c * n..(c + 1) * n], n, 1);
+            }
+            factor.numeric.solve(&mut rhs_multi, n, cols);
+            assert_eq!(
+                rhs_multi, expected,
+                "multi-RHS supernodal solve cols={cols} must match single-RHS bit-for-bit"
             );
         }
     }

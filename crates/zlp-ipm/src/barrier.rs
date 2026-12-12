@@ -834,32 +834,41 @@ fn starting_point(
         }
     };
     // Cap the global Mehrotra positivity shifts so a single huge bound or
-    // outlier one-sided reduced cost does not inflate every binary variable,
-    // while preserving exact Mehrotra shifts on moderate problems and lifting
-    // any still-violated component individually.
+    // outlier one-sided reduced cost does not inflate every unrelated variable,
+    // while lifting each individually violated component by Mehrotra's exact
+    // `1.0 + 0.5 * (-raw)` floor so `s_k / (s_k - raw_s) >= 1/3` and
+    // `z_k / (z_k - raw_z) >= 1/3` on step 0 (avoiding tiny 0.003–0.02 blocked
+    // steps on large-scale or dualized LPs while staying bit-identical on
+    // moderate problems where `raw_min >= -2.0`).
     const MAX_GLOBAL_SHIFT: f64 = 4.0;
-    let primal_shift = (1.0 - 1.5 * min_zero(&p.sl).min(min_zero(&p.su))).min(MAX_GLOBAL_SHIFT);
-    let dual_shift = (1.0 - 1.5 * min_zero(&p.zl).min(min_zero(&p.zu))).min(MAX_GLOBAL_SHIFT);
+    const MAX_BAL_SHIFT: f64 = 1e3;
+    let raw_p_min = min_zero(&p.sl).min(min_zero(&p.su));
+    let raw_d_min = min_zero(&p.zl).min(min_zero(&p.zu));
+    let primal_shift = (1.0 - 1.5 * raw_p_min).min(MAX_GLOBAL_SHIFT);
+    let dual_shift = (1.0 - 1.5 * raw_d_min).min(MAX_GLOBAL_SHIFT);
     let shift_primal = |v: &mut [f64]| {
         if let Some(w) = par_workers(v.len(), threads) {
             let chunk = vec_chunk(v.len(), w);
             v.par_chunks_mut(chunk).for_each(|c| {
                 for x in c {
                     let raw = *x;
-                    *x = (raw + primal_shift).max(1.0 + (-raw).clamp(0.0, 1e2) * 0.5);
+                    *x = (raw + primal_shift).max(1.0 + (-raw).max(0.0) * 0.5);
                 }
             });
         } else {
             for x in v {
                 let raw = *x;
-                *x = (raw + primal_shift).max(1.0 + (-raw).clamp(0.0, 1e2) * 0.5);
+                *x = (raw + primal_shift).max(1.0 + (-raw).max(0.0) * 0.5);
             }
         }
     };
     shift_primal(&mut p.sl);
     shift_primal(&mut p.su);
-    // Scale dual shift inversely for columns with huge finite slacks (> 1e3)
-    // so `s_j * z_j` stays O(1) without breaking `zl - zu = reduced` on boxes.
+    // Dampen the small global dual shift gently (`1 / sqrt(s_max) >= 1e-3`) for
+    // columns with huge finite slacks (> 1e3) so `s_j * z_j` stays moderate
+    // without crushing the opposite bound's dual slack or squaring `H = z/s`
+    // condition number on iteration 0. Always lift violated one-sided reduced
+    // costs (`raw < 0`) to `1.0 + 0.5 * (-raw)` so step 0 is never blocked.
     let dual_scale_for = |j: usize| -> f64 {
         let mut s_max = 1.0_f64;
         if f.lower[j].is_finite() {
@@ -869,7 +878,7 @@ fn starting_point(
             s_max = s_max.max(f.upper[j] - p.x[j]);
         }
         if s_max > 1e3 {
-            (1.0 / s_max).max(1e-6)
+            (1.0 / s_max.sqrt()).max(1e-3)
         } else {
             1.0
         }
@@ -881,14 +890,24 @@ fn starting_point(
                 .zip(idx.par_chunks(chunk))
                 .for_each(|(zc, ic)| {
                     for (zv, &j) in zc.iter_mut().zip(ic) {
+                        let raw = *zv;
                         let d = dual_shift * dual_scale_for(j);
-                        *zv = (*zv + d).max(d);
+                        *zv = if raw < 0.0 {
+                            (raw + d).max(1.0 + (-raw) * 0.5)
+                        } else {
+                            (raw + d).max(d)
+                        };
                     }
                 });
         } else {
             for (zv, &j) in z.iter_mut().zip(idx) {
+                let raw = *zv;
                 let d = dual_shift * dual_scale_for(j);
-                *zv = (*zv + d).max(d);
+                *zv = if raw < 0.0 {
+                    (raw + d).max(1.0 + (-raw) * 0.5)
+                } else {
+                    (raw + d).max(d)
+                };
             }
         }
     };
@@ -897,8 +916,8 @@ fn starting_point(
     let sum_s = 1.0 + sum_slice(&p.sl) + sum_slice(&p.su);
     let sum_z = 1.0 + sum_slice(&p.zl) + sum_slice(&p.zu);
     let products = 1.0 + dot_par(&p.sl, &p.zl, threads) + dot_par(&p.su, &p.zu, threads);
-    let bal_s = (0.5 * products / sum_z).min(MAX_GLOBAL_SHIFT);
-    let bal_z = (0.5 * products / sum_s).min(MAX_GLOBAL_SHIFT);
+    let bal_s = (0.5 * products / sum_z).min(MAX_BAL_SHIFT);
+    let bal_z = (0.5 * products / sum_s).min(MAX_BAL_SHIFT);
     let add_const = |v: &mut [f64], delta: f64| {
         if let Some(w) = par_workers(v.len(), threads) {
             let chunk = vec_chunk(v.len(), w);
@@ -4827,5 +4846,120 @@ mod tests {
             }
             assert_eq!(got, expected);
         }
+    }
+
+    /// Regression test for large-cost one-sided (dualized-style) and large-bound
+    /// boxed LPs: `starting_point` must lift individually violated slacks by
+    /// Mehrotra's `1 + 0.5 * |raw|` floor without clamping to 4.0, keep `dual_scale_for`
+    /// gentle (`>= 1e-3`) on large boxes, and converge cleanly in few iterations.
+    #[test]
+    fn starting_point_handles_large_dualized_costs_and_large_boxes() {
+        // Part A: Dualized-like one-sided LP (`x >= 0`, `u = +inf`) with large
+        // negative costs `c = [-5000, -3000, 10, 20]` and equality constraints
+        // `x0 + x2 = 100`, `x1 + x3 = 200`.
+        let start = [0usize, 1, 2, 3, 4];
+        let row = [0u32, 1, 0, 1];
+        let value = [1.0, 1.0, 1.0, 1.0];
+        let b = [100.0, 200.0];
+        let c = [-5000.0, -3000.0, 10.0, 20.0];
+        let lower = [0.0; 4];
+        let upper = [f64::INFINITY; 4];
+        let f = Form {
+            structural: Csc {
+                rows: 2,
+                cols: 4,
+                start: &start,
+                row: &row,
+                value: &value,
+            },
+            logical_row: &[],
+            b: &b,
+            c: &c,
+            lower: &lower,
+            upper: &upper,
+            offset: 0.0,
+        };
+        let opts = IpmOptions {
+            run_crossover: false,
+            ..Default::default()
+        };
+        let ctl = Control::default();
+        let mut kkt = crate::kkt::analyze_kkt(f, &opts.kkt, &ctl).unwrap();
+        let bounds = Bounds::new(f);
+        let mut p = Interior {
+            x: vec![0.0; 4],
+            y: vec![0.0; 2],
+            sl: vec![1.0; 4],
+            zl: vec![1.0; 4],
+            su: Vec::new(),
+            zu: Vec::new(),
+        };
+        let mut work = StepWork::new(f, &bounds, &p, &ctl);
+        let mut rb = vec![0.0; 2];
+        let id = vec![1.0; 4];
+        starting_point(f, &bounds, &mut p, &mut work, &mut rb, &id, &mut *kkt, &ctl).unwrap();
+        // Violated dual slack (~ -2505) must be lifted far above the old 4.0 clamp.
+        assert!(
+            p.zl[0] > 500.0 && p.zl[1] > 500.0,
+            "violated dual slacks must not be clamped to 4.0: zl={:?}",
+            p.zl
+        );
+        let exit = run_barrier(f, &mut *kkt, &opts, &ctl);
+        assert_eq!(exit.status, BarrierStatus::OptimalInterior);
+        assert!(
+            exit.iterations <= 16,
+            "expected fast convergence on large-cost one-sided LP, got {} iters",
+            exit.iterations
+        );
+        // Optimum: x0 = 100, x1 = 200, obj = -1_100_000.
+        assert!((exit.primal_obj - (-1_100_000.0)).abs() <= 1e-3);
+
+        // Part B: Boxed LP with large upper bound `5e5` (`Linf`/`L1`-style):
+        // `dual_scale_for` must keep `z_min >= 1e-3` so `H = z/s` is not
+        // crushed to `1e-12` on iteration 0.
+        let ub_big = [5e5, 5e5, 10.0, 10.0];
+        let c_box = [1.0, 0.5, 2.0, 3.0];
+        let b_box = [10.0, 5.0];
+        let f_box = Form {
+            c: &c_box,
+            b: &b_box,
+            upper: &ub_big,
+            ..f
+        };
+        let mut kkt_b = crate::kkt::analyze_kkt(f_box, &opts.kkt, &ctl).unwrap();
+        let bounds_b = Bounds::new(f_box);
+        let mut pb = Interior {
+            x: vec![0.0; 4],
+            y: vec![0.0; 2],
+            sl: vec![1.0; 4],
+            zl: vec![1.0; 4],
+            su: vec![1.0; 4],
+            zu: vec![1.0; 4],
+        };
+        let mut work_b = StepWork::new(f_box, &bounds_b, &pb, &ctl);
+        starting_point(
+            f_box,
+            &bounds_b,
+            &mut pb,
+            &mut work_b,
+            &mut rb,
+            &id,
+            &mut *kkt_b,
+            &ctl,
+        )
+        .unwrap();
+        let z_min = pb
+            .zl
+            .iter()
+            .chain(&pb.zu)
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            z_min >= 1e-3,
+            "sqrt dual scaling must keep z_min >= 1e-3 on 5e5 box, got {z_min:e}"
+        );
+        let exit_b = run_barrier(f_box, &mut *kkt_b, &opts, &ctl);
+        assert_eq!(exit_b.status, BarrierStatus::OptimalInterior);
+        assert!(exit_b.iterations <= 16);
     }
 }
