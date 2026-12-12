@@ -5914,27 +5914,75 @@ impl NewtonSystem for AugmentedKkt<'_> {
 
 /// The correction doubles as the candidate iterate, so a rejected step
 /// leaves the last accepted output intact without saving a second copy.
+/// Precomputed row/column 1-norms of `A` supply the Arioli–Demmel–Duff (1989)
+/// normwise fallback scale for exact-zero equations without per-solve overhead.
 struct Refinement {
+    /// Primal residual scratch (`n`).
     ex: Vec<f64>,
+    /// Dual residual scratch (`m`).
     ey: Vec<f64>,
+    /// Candidate primal iterate (`n`).
     cx: Vec<f64>,
+    /// Candidate dual iterate (`m`).
     cy: Vec<f64>,
+    /// Componentwise dual denominator scratch (`m`).
     row_scale: Vec<f64>,
+    /// Matrix row 1-norms `||A_{i,:}||_1` including logical slacks (`m`).
+    row_l1: Vec<f64>,
+    /// Matrix column 1-norms `||A_{:,j}||_1` for structural columns (`a.cols`).
+    col_l1: Vec<f64>,
 }
 impl Refinement {
     fn new(f: Form<'_>) -> Self {
-        let (n, m) = (f.num_vars(), f.num_rows());
+        let (n, m, a) = (f.num_vars(), f.num_rows(), f.structural);
+        let mut row_l1 = vec![0.0; m];
+        let mut col_l1 = vec![0.0; a.cols];
+        for j in 0..a.cols {
+            let mut c_sum = 0.0_f64;
+            for p in a.start[j]..a.start[j + 1] {
+                let v = a.value[p].abs();
+                c_sum += v;
+                row_l1[a.row[p] as usize] += v;
+            }
+            col_l1[j] = c_sum;
+        }
+        for &r in f.logical_row {
+            row_l1[r as usize] += 1.0;
+        }
         Self {
             ex: vec![0.0; n],
             ey: vec![0.0; m],
             cx: vec![0.0; n],
             cy: vec![0.0; m],
             row_scale: vec![0.0; m],
+            row_l1,
+            col_l1,
         }
     }
 }
 
-/// Componentwise backward error of both blocks, including all dense columns.
+/// Arioli–Demmel–Duff (1989) threshold below which an equation's componentwise
+/// scale `|b_i| + (|M| |x|)_i` represents pure floating-point dust on an
+/// exact-zero component; such equations use the row/column normwise backward
+/// error `|r_i| / norm_scale` so `1e-32 / 1e-32 = 1.0` noise cannot abort
+/// iterative refinement or make refinement depend on SpMV summation order.
+const ZERO_SCALE_TAU: f64 = 100.0 * f64::EPSILON;
+
+#[inline]
+fn backward_error(r: f64, scale: f64, norm_scale: f64) -> f64 {
+    if !r.is_finite() || !scale.is_finite() || !norm_scale.is_finite() {
+        f64::INFINITY
+    } else if scale == 0.0 {
+        r.abs()
+    } else if scale > ZERO_SCALE_TAU * norm_scale {
+        r.abs() / scale
+    } else {
+        r.abs() / norm_scale
+    }
+}
+
+/// Componentwise backward error of both blocks (with Arioli–Demmel–Duff
+/// normwise fallback on machine-noise zero equations), including all dense columns.
 #[allow(clippy::too_many_arguments)]
 fn residual(
     f: Form<'_>,
@@ -5947,17 +5995,30 @@ fn residual(
     ex: &mut [f64],
     ey: &mut [f64],
     sy: &mut [f64],
+    row_l1: &[f64],
+    col_l1: &[f64],
     ctl: &Control<'_>,
 ) -> Result<f64, KktError> {
-    let relative = |r: f64, scale: f64| {
-        if !r.is_finite() || !scale.is_finite() {
-            f64::INFINITY
-        } else if scale == 0.0 {
-            r.abs()
-        } else {
-            r.abs() / scale
+    let mut dx_inf = 0.0_f64;
+    for &v in dx {
+        let a = v.abs();
+        if !a.is_finite() {
+            return Ok(f64::INFINITY);
         }
-    };
+        if a > dx_inf {
+            dx_inf = a;
+        }
+    }
+    let mut dy_inf = 0.0_f64;
+    for &v in dy {
+        let a = v.abs();
+        if !a.is_finite() {
+            return Ok(f64::INFINITY);
+        }
+        if a > dy_inf {
+            dy_inf = a;
+        }
+    }
     for i in 0..ry.len() {
         ey[i] = (-reg.dual).mul_add(dy[i], ry[i]);
         sy[i] = ry[i].abs() + (reg.dual * dy[i]).abs();
@@ -5975,7 +6036,8 @@ fn residual(
             }
             let j = base + off;
             let mut r = diag[j].mul_add(dx[j], rx[j]);
-            let mut scale = rx[j].abs() + (diag[j] * dx[j]).abs();
+            let base_scale = rx[j].abs() + (diag[j] * dx[j]).abs();
+            let mut scale = base_scale;
             for p in a.start[j]..a.start[j + 1] {
                 let (i, v) = (a.row[p] as usize, a.value[p]);
                 r = (-v).mul_add(dy[i], r);
@@ -5984,7 +6046,8 @@ fn residual(
                 sy_dst[i] += (v * dx[j]).abs();
             }
             *ex_j = r;
-            loc_worst = loc_worst.max(relative(r, scale));
+            let norm_scale = base_scale + col_l1[j] * dy_inf;
+            loc_worst = loc_worst.max(backward_error(r, scale, norm_scale));
         }
         Ok(loc_worst)
     };
@@ -6019,14 +6082,18 @@ fn residual(
     for (k, &row_idx) in f.logical_row.iter().enumerate() {
         let (j, i) = (a.cols + k, row_idx as usize);
         let r = diag[j].mul_add(dx[j], rx[j]) - dy[i];
-        let scale = rx[j].abs() + (diag[j] * dx[j]).abs() + dy[i].abs();
+        let base_scale = rx[j].abs() + (diag[j] * dx[j]).abs();
+        let scale = base_scale + dy[i].abs();
+        let norm_scale = base_scale + dy_inf;
         ey[i] -= dx[j];
         sy[i] += dx[j].abs();
         ex[j] = r;
-        worst = worst.max(relative(r, scale));
+        worst = worst.max(backward_error(r, scale, norm_scale));
     }
-    for (&r, &scale) in ey.iter().zip(sy.iter()) {
-        worst = worst.max(relative(r, scale));
+    let reg_dy_inf = reg.dual * dy_inf;
+    for i in 0..m {
+        let norm_scale = ry[i].abs() + reg_dy_inf + row_l1[i] * dx_inf;
+        worst = worst.max(backward_error(ey[i], sy[i], norm_scale));
     }
     Ok(worst)
 }
@@ -6053,8 +6120,12 @@ fn refine(
         cx,
         cy,
         row_scale,
+        row_l1,
+        col_l1,
     } = work;
-    let mut error = residual(f, diag, reg, rx, ry, dx, dy, ex, ey, row_scale, ctl)?;
+    let mut error = residual(
+        f, diag, reg, rx, ry, dx, dy, ex, ey, row_scale, row_l1, col_l1, ctl,
+    )?;
     let mut steps = 0;
     while error > opt.refinement_tol && steps < opt.max_refinement_steps {
         check_stop(ctl)?;
@@ -6065,7 +6136,9 @@ fn refine(
         for (c, &y) in cy.iter_mut().zip(dy.iter()) {
             *c += y;
         }
-        let next = residual(f, diag, reg, rx, ry, cx, cy, ex, ey, row_scale, ctl)?;
+        let next = residual(
+            f, diag, reg, rx, ry, cx, cy, ex, ey, row_scale, row_l1, col_l1, ctl,
+        )?;
         steps += 1;
         if next >= error {
             break;
@@ -9240,5 +9313,378 @@ mod tests {
             "expected accurate augmented solve, got residual={:e}",
             sstats.max_residual
         );
+    }
+
+    #[test]
+    fn refinement_ignores_machine_noise_on_zero_components_without_masking_real_errors() {
+        // 4 rows, 4 structural cols:
+        // - row 0 & col 0: active O(1) block
+        // - row 1 & col 1: coupled zero-RHS block carrying 1e-32 / 1e-43 roundoff dust
+        //   (pure |r|/scale == 1.0, which previously aborted refinement on ns1687037)
+        // - row 2: null row (row_l1 == 0) to verify inconsistent null rows are never masked
+        // - row 3 & col 3: active variable with huge diag = 1e14 and dx = 1e-14
+        let p = Problem::new(
+            4,
+            &[
+                vec![(0, 2.0)],
+                vec![(1, 1.5)],
+                vec![(0, 0.5), (1, 0.5)],
+                vec![(3, 1.0)],
+            ],
+            vec![],
+        );
+        let f = p.form();
+        let ctl = Control::default();
+        let reg = Reg {
+            primal: 1e-12,
+            dual: 1e-10,
+        };
+        let opt = KktOptions {
+            max_refinement_steps: 2,
+            refinement_tol: 1e-12,
+            ..Default::default()
+        };
+        let diag = [1.0, 1.0, 1.0, 1e14];
+        let mut work = Refinement::new(f);
+
+        // 1. Exact on active rows/cols, but row 1 and col 1 carry 1e-32 / 1e-43 dust
+        //    so pure componentwise |r| / scale == 1.0. Arioli-Demmel-Duff fallback
+        //    must recognize this as machine-noise and accept without allocation.
+        let rx = [1.0, 0.0, 0.5, 0.0];
+        let ry = [2.0, 0.0, 0.0, 0.0];
+        // Solve row 0 & cols 0, 2 exactly:
+        //   dy0 = (2.0 + 2.0*1.0 + 0.5*0.5) / (4.0 + 0.25 + 1e-10)
+        //   dx0 = 2.0 * dy0 - 1.0, dx2 = 0.5 * dy0 - 0.5
+        let dy0 = (2.0 + 2.0 * 1.0 + 0.5 * 0.5) / (4.25 + reg.dual);
+        let dx0 = 2.0 * dy0 - 1.0;
+        let dx2 = 0.5 * dy0 - 0.5;
+        let mut dx = [dx0, 1.79e-43, dx2, 0.0];
+        let dy = [dy0, 8.96e-44, 0.0, 0.0];
+        // Ensure pure componentwise error on row 1 would have been ~1.0.
+        let raw_r1 = (ry[1] - reg.dual * dy[1] - 1.5 * dx[1] - 0.5 * dx[2]).abs();
+        assert!(raw_r1 > 0.0);
+        // Zero out dx[2]'s contribution to row 1 by testing a decoupled zero row:
+        let p_decoupled = Problem::new(
+            4,
+            &[vec![(0, 2.0)], vec![(1, 1.5)], vec![], vec![(3, 1.0)]],
+            vec![],
+        );
+        let fd = p_decoupled.form();
+        let mut work_d = Refinement::new(fd);
+        let dy0_d = (2.0 + 2.0 * 1.0) / (4.0 + reg.dual);
+        let dx0_d = 2.0 * dy0_d - 1.0;
+        let (res, allocs) = allocations::count(|| {
+            refine(
+                fd,
+                &diag,
+                reg,
+                &opt,
+                &[1.0, 0.0, 0.0, 0.0],
+                &[2.0, 0.0, 0.0, 0.0],
+                &mut [0.0; 4],
+                &mut [0.0; 4],
+                &ctl,
+                &mut work_d,
+                |_, _, out_x, out_y| {
+                    out_x.copy_from_slice(&[dx0_d, 1.793_752e-43, 0.0, 0.0]);
+                    out_y.copy_from_slice(&[dy0_d, 8.968_310e-44, 0.0, 0.0]);
+                    Ok(())
+                },
+            )
+        });
+        let stats = res.unwrap();
+        assert_eq!(allocs, 0);
+        assert!(
+            stats.max_residual <= 1e-12,
+            "zero-component dust must not fail refine, got {:e}",
+            stats.max_residual
+        );
+
+        // 2. Inconsistent null row (row 2 has row_l1 == 0) must still be rejected even
+        //    when another row has huge RHS 1e15.
+        let huge_dy0 = (1e15 + 2.0) / (4.0 + reg.dual);
+        let huge_dx0 = 2.0 * huge_dy0 - 1.0;
+        let null_row_err = residual(
+            fd,
+            &diag,
+            Reg {
+                primal: 0.0,
+                dual: 0.0,
+            },
+            &[1.0, 0.0, 0.0, 0.0],
+            &[1e15, 0.0, 1.0, 0.0],
+            &[huge_dx0, 0.0, 0.0, 0.0],
+            &[huge_dy0, 0.0, 0.0, 0.0],
+            &mut work_d.ex,
+            &mut work_d.ey,
+            &mut work_d.row_scale,
+            &work_d.row_l1,
+            &work_d.col_l1,
+            &ctl,
+        )
+        .unwrap();
+        assert!(
+            (null_row_err - 1.0).abs() <= 1e-12,
+            "null row error must remain 1.0, got {null_row_err:e}"
+        );
+
+        // 3. Active variable with huge diag[3] = 1e14 and dx[3] = 1e-14 (diag*dx = 1.0)
+        //    must still catch a real 1e-6 residual.
+        let active_err = residual(
+            f,
+            &diag,
+            reg,
+            &[1.0, 0.0, 0.5, 0.0],
+            &[2.0, 0.0, 0.0, 0.0],
+            &[dx0, 0.0, dx2, 1e-14],
+            &[dy0, 0.0, 0.0, 1.0 - 1e-6],
+            &mut work.ex,
+            &mut work.ey,
+            &mut work.row_scale,
+            &work.row_l1,
+            &work.col_l1,
+            &ctl,
+        )
+        .unwrap();
+        assert!(
+            active_err >= 1e-7,
+            "huge diag active variable error must not be masked, got {active_err:e}"
+        );
+
+        // 4. Nonfinite solution entries must report INFINITY.
+        dx[0] = f64::NAN;
+        let nan_err = residual(
+            f,
+            &diag,
+            reg,
+            &rx,
+            &ry,
+            &dx,
+            &dy,
+            &mut work.ex,
+            &mut work.ey,
+            &mut work.row_scale,
+            &work.row_l1,
+            &work.col_l1,
+            &ctl,
+        )
+        .unwrap();
+        assert!(!nan_err.is_finite());
+    }
+
+    #[test]
+    fn parallel_supernodal_ldlt_and_refine_match_1t_across_thread_counts() {
+        // Part A: Sparse augmented-like indefinite matrix with many narrow descendants
+        // feeding into a wide dense root separator (`width >= 96`, `use_stripe_par = true`).
+        // Verify SupernodalEtree LDL^T produces bit-close factors and solves across
+        // 1, 4, 8, 14, and 16 threads.
+        let n_sep = 96usize;
+        let n_leaves = 480usize;
+        let n = n_leaves + n_sep;
+        let primal = n_leaves;
+        let mut pattern = Pattern {
+            dim: n,
+            ptr: vec![0],
+            row: Vec::new(),
+        };
+        for j in 0..n_leaves {
+            pattern.row.push(j);
+            let s0 = n_leaves + (j % n_sep);
+            let s1 = n_leaves + ((j * 7 + 13) % n_sep);
+            let s2 = n_leaves + ((j * 17 + 29) % n_sep);
+            let mut sep = [s0, s1, s2];
+            sep.sort_unstable();
+            let mut prev = j;
+            for r in sep {
+                if r != prev {
+                    pattern.row.push(r);
+                    prev = r;
+                }
+            }
+            pattern.ptr.push(pattern.row.len());
+        }
+        for j in n_leaves..n {
+            pattern.row.extend(j..n);
+            pattern.ptr.push(pattern.row.len());
+        }
+        let fill_values = |f: &mut SparseFactor, dest: &[usize]| {
+            f.values.fill(0.05);
+            for (j, &p) in pattern.ptr[..n].iter().enumerate() {
+                f.values[dest[p]] = if j < primal { -12.0 } else { 128.0 };
+            }
+        };
+        let rhs: Vec<f64> = (0..n)
+            .map(|i| {
+                if i % 5 == 0 {
+                    0.0
+                } else {
+                    ((i * 11 + 3) % 19) as f64 - 9.0
+                }
+            })
+            .collect();
+
+        let seq_ctl = Control {
+            threads: 1,
+            ..Default::default()
+        };
+        let plan_seq =
+            SparsePlan::analyze(&pattern, 0, true, Default::default(), 1, &seq_ctl).unwrap();
+        let (mut f_seq, dest_seq) = plan_seq.allocate(&seq_ctl).unwrap();
+        fill_values(&mut f_seq, &dest_seq);
+        f_seq.factorize(primal).unwrap();
+        for (v, &i) in f_seq.rhs.iter_mut().zip(&f_seq.permutation) {
+            *v = rhs[i];
+        }
+        f_seq.numeric.solve(&mut f_seq.rhs, n, 1);
+        let mut x_seq = vec![0.0; n];
+        for (&v, &i) in f_seq.rhs.iter().zip(&f_seq.permutation) {
+            x_seq[i] = v;
+        }
+
+        for &threads in &[4usize, 8, 14, 16] {
+            let workers = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let par_ctl = Control {
+                threads,
+                ..Default::default()
+            };
+            let (fac_par, x_par) = workers.install(|| {
+                let plan_par =
+                    SparsePlan::analyze(&pattern, 0, true, Default::default(), 1, &par_ctl)
+                        .unwrap();
+                let (mut f_par, dest_par) = plan_par.allocate(&par_ctl).unwrap();
+                fill_values(&mut f_par, &dest_par);
+                // Force full thread count into SupernodalEtree to exercise stripe_par
+                // at every requested thread count (including 14 and 16).
+                f_par.numeric.threads = threads;
+                f_par.factorize(primal).unwrap();
+                for (v, &i) in f_par.rhs.iter_mut().zip(&f_par.permutation) {
+                    *v = rhs[i];
+                }
+                f_par.numeric.solve(&mut f_par.rhs, n, 1);
+                let mut x = vec![0.0; n];
+                for (&v, &i) in f_par.rhs.iter().zip(&f_par.permutation) {
+                    x[i] = v;
+                }
+                (f_par.numeric.factor, x)
+            });
+            for (k, (&a, &b)) in f_seq.numeric.factor.iter().zip(&fac_par).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-11 * (1.0 + a.abs()),
+                    "etree LDLT factor mismatch at threads={threads} idx={k}: seq={a} par={b}"
+                );
+            }
+            for (i, (&a, &b)) in x_seq.iter().zip(&x_par).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-10 * (1.0 + a.abs()),
+                    "etree LDLT solve mismatch at threads={threads} i={i}: seq={a} par={b}"
+                );
+            }
+        }
+
+        // Part B: Parallel SpMV residual (`nnz > PARALLEL_SPMV_NNZ`, `row_tasks > 1`)
+        // with exact-zero rows carrying 1e-32 roundoff dust must stay <= 1e-12 across
+        // 1, 4, 8, 14, and 16 threads despite chunk-summation reordering.
+        let m = 400usize;
+        let cols = 2600usize;
+        let mut columns = Vec::with_capacity(cols);
+        for j in 0..cols {
+            let mut col = Vec::with_capacity(44);
+            let parity = j & 1;
+            let half = m / 2;
+            let base = (j * 13) % half;
+            for k in 0..44 {
+                let row_idx = (((base + k) % half) * 2) + parity;
+                col.push((row_idx as u32, if (j + k) % 3 == 0 { -1.0 } else { 1.0 }));
+            }
+            col.sort_unstable_by_key(|&(r, _)| r);
+            col.dedup_by_key(|&mut (r, _)| r);
+            columns.push(col);
+        }
+        let p = Problem::new(m, &columns, vec![]);
+        let f = p.form();
+        assert!(f.structural.row.len() >= PARALLEL_SPMV_NNZ);
+        let diag = vec![1.0; cols];
+        let reg = Reg {
+            primal: 1e-12,
+            dual: 1e-10,
+        };
+        let dx: Vec<f64> = (0..cols)
+            .map(|j| {
+                if j % 2 == 0 {
+                    1.0 + (j % 7) as f64 * 0.1
+                } else {
+                    1.23e-32 * if j % 4 == 1 { 1.0 } else { -1.0 }
+                }
+            })
+            .collect();
+        let dy: Vec<f64> = (0..m)
+            .map(|i| {
+                if i % 2 == 0 {
+                    0.5 - (i % 5) as f64 * 0.1
+                } else {
+                    2.46e-32 * if i % 4 == 1 { 1.0 } else { -1.0 }
+                }
+            })
+            .collect();
+        // Construct exact RHS for even (active) equations and exact 0.0 for odd (zero) equations.
+        let mut rx = vec![0.0; cols];
+        let mut ry = vec![0.0; m];
+        for j in 0..cols {
+            if j % 2 == 0 {
+                let mut at_y = 0.0;
+                for idx in f.structural.start[j]..f.structural.start[j + 1] {
+                    let i = f.structural.row[idx] as usize;
+                    let v = f.structural.value[idx];
+                    at_y += v * dy[i];
+                    ry[i] += v * dx[j];
+                }
+                rx[j] = at_y - diag[j] * dx[j];
+            }
+        }
+        for i in (0..m).step_by(2) {
+            ry[i] += reg.dual * dy[i];
+        }
+        for &threads in &[1usize, 4, 8, 14, 16] {
+            let workers = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let ctl = Control {
+                threads,
+                ..Default::default()
+            };
+            let err = workers.install(|| {
+                if threads >= 4 {
+                    assert!(
+                        spmv_row_tasks(m, cols, f.structural.row.len(), threads) > 1,
+                        "expected parallel residual SpMV at threads={threads}"
+                    );
+                }
+                let mut work = Refinement::new(f);
+                residual(
+                    f,
+                    &diag,
+                    reg,
+                    &rx,
+                    &ry,
+                    &dx,
+                    &dy,
+                    &mut work.ex,
+                    &mut work.ey,
+                    &mut work.row_scale,
+                    &work.row_l1,
+                    &work.col_l1,
+                    &ctl,
+                )
+                .unwrap()
+            });
+            assert!(
+                err <= 1e-12,
+                "parallel residual with zero-row dust failed at threads={threads}: err={err:e}"
+            );
+        }
     }
 }
