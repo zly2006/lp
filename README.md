@@ -150,9 +150,9 @@ Evaluated on homogeneous dual-socket x86\_64 nodes with strict single-node isola
     <tr>
       <td><strong><code>zlp</code> (ours)</strong></td>
       <td align="right"><strong>234 / 240 (0 Bad)</strong></td>
-      <td align="right"><strong>3.63 s</strong></td>
-      <td align="right"><strong>1.66 s</strong></td>
-      <td align="right"><strong>1.17×</strong></td>
+      <td align="right"><strong>3.71 s</strong></td>
+      <td align="right"><strong>1.71 s</strong></td>
+      <td align="right"><strong>1.20×</strong></td>
     </tr>
     <tr>
       <td><code>HiGHS IPX</code></td>
@@ -185,10 +185,10 @@ Evaluated on homogeneous dual-socket x86\_64 nodes with strict single-node isola
     </tr>
     <tr>
       <td><strong><code>zlp</code> (ours)</strong></td>
-      <td align="right"><strong>238 / 240 (0 Bad)</strong></td>
-      <td align="right"><strong>2.39 s</strong></td>
-      <td align="right"><strong>1.15 s</strong></td>
-      <td align="right"><strong>1.25×</strong></td>
+      <td align="right"><strong>239 / 240 (0 Bad)</strong></td>
+      <td align="right"><strong>2.16 s</strong></td>
+      <td align="right"><strong>1.08 s</strong></td>
+      <td align="right"><strong>1.13×</strong></td>
     </tr>
     <tr>
       <td><code>HiGHS IPX</code></td>
