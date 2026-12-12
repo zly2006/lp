@@ -12,3 +12,4 @@
 
 ## 3. Git Conventions
 - Keep history clean and linear on `main` (group related changes into cohesive, well-scoped commits rather than fragmented WIP commits).
+- Always create commits with standard `git commit` (never low-level `git commit-tree`).
