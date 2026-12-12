@@ -7,13 +7,8 @@ license.workspace = true
 repository.workspace = true
 description = "Interior-point barrier, KKT factorization, and crossover LP engine"
 
-[features]
-default = []
-mem-telemetry = ["zlp-telemetry/mem-telemetry"]
-
 [dependencies]
 zlp-simplex.workspace = true
-zlp-telemetry.workspace = true
 faer.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true

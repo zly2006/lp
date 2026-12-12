@@ -388,17 +388,12 @@ fn main() {
     }
 
     #[cfg(feature = "mem-telemetry")]
-    zlp_telemetry::reset_global_locality();
-    #[cfg(feature = "mem-telemetry")]
     let pmu_guard = zlp_telemetry::HwPmuGuard::start();
 
     let outcome = solve_model(&orig, &opts);
     let total_secs = t_total.elapsed().as_secs_f64();
     #[cfg(feature = "mem-telemetry")]
-    let mem_telemetry = zlp_telemetry::MemoryTelemetry {
-        locality: zlp_telemetry::global_locality_snapshot(),
-        pmu: pmu_guard.finish(),
-    };
+    let pmu_snapshot = pmu_guard.finish();
     #[cfg(feature = "flamegraph")]
     if let (Some(svg_path), Some(guard)) = (flamegraph_path.as_ref(), flame_guard)
         && let Ok(report) = guard.report().build()
@@ -455,7 +450,7 @@ fn main() {
         p.update_secs,
     );
     #[cfg(feature = "mem-telemetry")]
-    if let Some(line) = mem_telemetry.format_summary() {
+    if let Some(line) = pmu_snapshot.and_then(|s| s.format_summary()) {
         println!("{line}");
     }
 }

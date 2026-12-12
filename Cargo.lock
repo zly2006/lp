@@ -1776,7 +1776,6 @@ dependencies = [
  "rustc-hash",
  "serde",
  "zlp-simplex",
- "zlp-telemetry",
 ]
 
 [[package]]
@@ -1796,7 +1795,6 @@ dependencies = [
  "thiserror 2.0.21",
  "zlp-io",
  "zlp-pass",
- "zlp-telemetry",
 ]
 
 [[package]]

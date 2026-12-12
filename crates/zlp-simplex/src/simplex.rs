@@ -2121,7 +2121,6 @@ fn solve_attempt_inner(
 
     let mut consecutive_drift_rejects = 0usize;
     let mut loop_steps = 0usize;
-    let mut locality_sampler = zlp_telemetry::LocalitySampler::new();
     while iterations < opts.max_iter {
         if stop.is_stopped() {
             status = LpStatus::TimeLimit;
@@ -2993,14 +2992,6 @@ fn solve_attempt_inner(
         }
         // New nonbasic variable (the leaving basic variable) gets dual = -theta_dual.
         work_dual[col_in_nb] = -theta_dual;
-        locality_sampler.maybe_sample(
-            iterations as u64,
-            &[
-                zlp_telemetry::SliceSpan::of(&work_bounds),
-                zlp_telemetry::SliceSpan::of(&work_dual),
-            ],
-            &alphar.index[..alphar.count],
-        );
 
         // 6c. Update primal values for the pivot step.
         let out_bound = if dual_row.move_dir == -1 {
@@ -3118,8 +3109,6 @@ fn solve_attempt_inner(
             drift.correct(&mut dual_rhs, row, exact, iterations);
         }
     }
-
-    zlp_telemetry::record_locality(locality_sampler.snapshot());
 
     // Reconstruct unscaled primal solution, certify primal & dual residuals, and export duals.
     let (mut result, dual) = finalize_simplex_solution(
@@ -5928,50 +5917,5 @@ mod tests {
         ));
         assert!(base.iter().all(|&j| orig_cost[j] == 0.0));
         assert!(base.iter().any(|&j| j < 3));
-    }
-
-    #[cfg(not(feature = "mem-telemetry"))]
-    #[test]
-    fn telemetry_sampler_is_zero_sized_by_default() {
-        assert_eq!(std::mem::size_of::<zlp_telemetry::LocalitySampler>(), 0);
-        assert_eq!(std::mem::size_of::<zlp_telemetry::SliceSpan>(), 0);
-    }
-
-    #[cfg(feature = "mem-telemetry")]
-    #[test]
-    fn dual_simplex_records_cold_path_locality_telemetry() {
-        // Simple 2-row, 3-column LP requiring at least one dual pivot (step 0 triggers sampling).
-        // min  x0 + 2*x1 + 3*x2
-        // s.t. x0 + x1      >= 2
-        //           x1 + x2 >= 3
-        //      x >= 0
-        let lp = LpModel {
-            name: "telemetry_smoke".into(),
-            num_row: 2,
-            num_col: 3,
-            a_start: vec![0, 1, 3, 4],
-            a_index: vec![0, 0, 1, 1],
-            a_value: vec![1.0, 1.0, 1.0, 1.0],
-            col_cost: vec![1.0, 2.0, 3.0],
-            col_lb: vec![0.0; 3],
-            col_ub: vec![INF; 3],
-            row_lb: vec![2.0, 3.0],
-            row_ub: vec![INF; 2],
-            obj_offset: 0.0,
-            col_is_int: vec![false; 3],
-        };
-        zlp_telemetry::reset_global_locality();
-        let res = solve_lp(&lp, &DualSimplexOptions::default());
-        assert_eq!(res.status, LpStatus::Optimal);
-        assert!(res.iterations >= 1);
-        let snap = zlp_telemetry::global_locality_snapshot();
-        assert!(
-            snap.ws_pages > 0,
-            "expected nonzero working-set pages, got {snap:?}"
-        );
-        assert!(
-            snap.samples > 0,
-            "expected nonzero sampled lookups on pivot 0, got {snap:?}"
-        );
     }
 }

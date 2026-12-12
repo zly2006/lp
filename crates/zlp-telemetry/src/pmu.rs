@@ -20,6 +20,8 @@
 
 //! Safe hardware PMU counter capture backed by `perf-event2` on Linux.
 
+use std::fmt::Write as _;
+
 /// Aggregated hardware PMU counter deltas over a profiled region.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HwPmuSnapshot {
@@ -27,25 +29,21 @@ pub struct HwPmuSnapshot {
     pub instructions: Option<u64>,
     /// Unhalted user-space CPU cycles, if supported and readable.
     pub cycles: Option<u64>,
-    /// Data TLB load misses, if supported and readable.
-    pub dtlb_load_misses: Option<u64>,
+    /// L1 data-cache read misses, if supported and readable.
+    pub l1d_load_misses: Option<u64>,
     /// Last-level cache load misses (with hardware cache-miss fallback), if readable.
     pub llc_load_misses: Option<u64>,
+    /// Data TLB load misses, if supported and readable.
+    pub dtlb_load_misses: Option<u64>,
+    /// Branch mispredictions, if supported and readable.
+    pub branch_misses: Option<u64>,
 }
 
 impl HwPmuSnapshot {
-    /// Data TLB load misses per thousand retired instructions (MPKI).
-    pub fn dtlb_mpki(&self) -> Option<f64> {
+    #[inline]
+    fn mpki(&self, misses: Option<u64>) -> Option<f64> {
         let insns = self.instructions.filter(|&v| v > 0)?;
-        let misses = self.dtlb_load_misses?;
-        Some((misses as f64) * 1000.0 / (insns as f64))
-    }
-
-    /// Last-level cache misses per thousand retired instructions (MPKI).
-    pub fn llc_mpki(&self) -> Option<f64> {
-        let insns = self.instructions.filter(|&v| v > 0)?;
-        let misses = self.llc_load_misses?;
-        Some((misses as f64) * 1000.0 / (insns as f64))
+        Some((misses? as f64) * 1000.0 / (insns as f64))
     }
 
     /// Retired instructions per unhalted CPU cycle (IPC).
@@ -55,12 +53,57 @@ impl HwPmuSnapshot {
         Some((insns as f64) / (cycles as f64))
     }
 
+    /// L1 data-cache load misses per thousand retired instructions (MPKI).
+    pub fn l1d_mpki(&self) -> Option<f64> {
+        self.mpki(self.l1d_load_misses)
+    }
+
+    /// Last-level cache misses per thousand retired instructions (MPKI).
+    pub fn llc_mpki(&self) -> Option<f64> {
+        self.mpki(self.llc_load_misses)
+    }
+
+    /// Data TLB load misses per thousand retired instructions (MPKI).
+    pub fn dtlb_mpki(&self) -> Option<f64> {
+        self.mpki(self.dtlb_load_misses)
+    }
+
+    /// Branch mispredictions per thousand retired instructions (MPKI).
+    pub fn branch_mpki(&self) -> Option<f64> {
+        self.mpki(self.branch_misses)
+    }
+
     /// Returns `true` when no hardware counters produced a valid reading.
     pub fn is_empty(&self) -> bool {
         self.instructions.is_none()
             && self.cycles.is_none()
-            && self.dtlb_load_misses.is_none()
+            && self.l1d_load_misses.is_none()
             && self.llc_load_misses.is_none()
+            && self.dtlb_load_misses.is_none()
+            && self.branch_misses.is_none()
+    }
+
+    /// Format a concise single-line CLI summary, or `None` if no ratios are available.
+    pub fn format_summary(&self) -> Option<String> {
+        let mut out = String::new();
+        let fields = [
+            ("IPC", self.ipc()),
+            ("L1d_MPKI", self.l1d_mpki()),
+            ("LLC_MPKI", self.llc_mpki()),
+            ("dTLB_MPKI", self.dtlb_mpki()),
+            ("br_MPKI", self.branch_mpki()),
+        ];
+        for (label, val) in fields {
+            if let Some(v) = val {
+                if out.is_empty() {
+                    out.push_str("PMU: ");
+                } else {
+                    out.push(' ');
+                }
+                let _ = write!(out, "{label}={v:.2}");
+            }
+        }
+        if out.is_empty() { None } else { Some(out) }
     }
 }
 
@@ -92,17 +135,21 @@ mod platform {
         instructions: Option<Counter>,
         /// Unhalted CPU cycles counter.
         cycles: Option<Counter>,
-        /// Data TLB read-miss counter.
-        dtlb_load_misses: Option<Counter>,
+        /// L1 data-cache read-miss counter.
+        l1d_load_misses: Option<Counter>,
         /// Last-level cache read-miss counter (falling back to generic cache misses).
         llc_load_misses: Option<Counter>,
+        /// Data TLB read-miss counter.
+        dtlb_load_misses: Option<Counter>,
+        /// Branch misprediction counter.
+        branch_misses: Option<Counter>,
     }
 
     impl HwPmuGuard {
         /// Start hardware PMU counting for the current thread and future child threads.
         pub fn start() -> Self {
-            let dtlb = Cache {
-                which: CacheId::DTLB,
+            let l1d = Cache {
+                which: CacheId::L1D,
                 operation: CacheOp::READ,
                 result: CacheResult::MISS,
             };
@@ -111,13 +158,20 @@ mod platform {
                 operation: CacheOp::READ,
                 result: CacheResult::MISS,
             };
+            let dtlb = Cache {
+                which: CacheId::DTLB,
+                operation: CacheOp::READ,
+                result: CacheResult::MISS,
+            };
             Self {
                 instructions: open_counter(Hardware::INSTRUCTIONS),
                 cycles: open_counter(Hardware::CPU_CYCLES),
-                dtlb_load_misses: open_counter(dtlb),
+                l1d_load_misses: open_counter(l1d),
                 // Some CPUs (e.g. AMD Zen 5) return ENOENT for HW_CACHE_LL;
                 // fall back to generic hardware cache misses.
                 llc_load_misses: open_counter(llc).or_else(|| open_counter(Hardware::CACHE_MISSES)),
+                dtlb_load_misses: open_counter(dtlb),
+                branch_misses: open_counter(Hardware::BRANCH_MISSES),
             }
         }
 
@@ -126,8 +180,10 @@ mod platform {
             let snap = HwPmuSnapshot {
                 instructions: self.instructions.as_mut().and_then(|c| c.read().ok()),
                 cycles: self.cycles.as_mut().and_then(|c| c.read().ok()),
-                dtlb_load_misses: self.dtlb_load_misses.as_mut().and_then(|c| c.read().ok()),
+                l1d_load_misses: self.l1d_load_misses.as_mut().and_then(|c| c.read().ok()),
                 llc_load_misses: self.llc_load_misses.as_mut().and_then(|c| c.read().ok()),
+                dtlb_load_misses: self.dtlb_load_misses.as_mut().and_then(|c| c.read().ok()),
+                branch_misses: self.branch_misses.as_mut().and_then(|c| c.read().ok()),
             };
             if snap.is_empty() { None } else { Some(snap) }
         }
@@ -172,15 +228,35 @@ mod tests {
         }
         std::hint::black_box(acc);
         if let Some(snap) = guard.finish() {
-            if let Some(mpki) = snap.dtlb_mpki() {
-                assert!(mpki >= 0.0 && mpki.is_finite());
-            }
-            if let Some(mpki) = snap.llc_mpki() {
-                assert!(mpki >= 0.0 && mpki.is_finite());
-            }
-            if let Some(ipc) = snap.ipc() {
-                assert!(ipc >= 0.0 && ipc.is_finite());
+            for v in [
+                snap.ipc(),
+                snap.l1d_mpki(),
+                snap.llc_mpki(),
+                snap.dtlb_mpki(),
+                snap.branch_mpki(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                assert!(v >= 0.0 && v.is_finite());
             }
         }
+    }
+
+    #[test]
+    fn pmu_summary_formats_available_fields_only() {
+        let snap = HwPmuSnapshot {
+            instructions: Some(1_000_000),
+            cycles: Some(500_000),
+            l1d_load_misses: Some(12_500),
+            llc_load_misses: None,
+            dtlb_load_misses: Some(420),
+            branch_misses: Some(3_100),
+        };
+        assert_eq!(
+            snap.format_summary().as_deref(),
+            Some("PMU: IPC=2.00 L1d_MPKI=12.50 dTLB_MPKI=0.42 br_MPKI=3.10")
+        );
+        assert!(HwPmuSnapshot::default().format_summary().is_none());
     }
 }

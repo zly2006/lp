@@ -2088,16 +2088,6 @@ fn solve_model_controlled(
     cancel: Option<&AtomicBool>,
     max_bytes: Option<usize>,
 ) -> SolveOutcome {
-    zlp_telemetry::record_working_set(&[
-        zlp_telemetry::SliceSpan::of(&orig.a_start),
-        zlp_telemetry::SliceSpan::of(&orig.a_index),
-        zlp_telemetry::SliceSpan::of(&orig.a_value),
-        zlp_telemetry::SliceSpan::of(&orig.col_lb),
-        zlp_telemetry::SliceSpan::of(&orig.col_ub),
-        zlp_telemetry::SliceSpan::of(&orig.col_cost),
-        zlp_telemetry::SliceSpan::of(&orig.row_lb),
-        zlp_telemetry::SliceSpan::of(&orig.row_ub),
-    ]);
     let build_outcome = |result: SolveResult,
                          row_dual: Option<Vec<f64>>,
                          presolve_stats,

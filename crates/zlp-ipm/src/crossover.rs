@@ -44,7 +44,6 @@ use zlp_simplex::simplex::{
     DualSimplexOptions, LpStatus, SimplexMethod, consistent_pivot, solve_dual_from_basis,
 };
 use zlp_simplex::vector::{Bounds, SparseVec};
-use zlp_telemetry::{LocalitySampler, SliceSpan, record_locality};
 
 const PIVOT_ZERO_TOL: f64 = 1e-5;
 const RETRY_PIVOT_TOL: f64 = 1e-8;
@@ -2337,7 +2336,6 @@ impl Crossover {
         // wide dense ratio-test scans and price updates.
         let mut z_nb: Vec<f64> = self.nonbase.iter().map(|&k| self.z[k]).collect();
         let mut signs_nb: Vec<u8> = self.nonbase.iter().map(|&k| signs[k]).collect();
-        let mut locality = LocalitySampler::new();
         let sync_z_nb_to_z = |nonbase: &[usize], z_nb: &[f64], z: &mut [f64]| {
             for (&k, &v) in nonbase.iter().zip(z_nb.iter()) {
                 z[k] = v;
@@ -2355,7 +2353,6 @@ impl Crossover {
                 (PUSH_PIVOT_LEVELS[pivot_level], pending.len(), Vec::new());
             for (step_idx, (p, j)) in pending.into_iter().enumerate() {
                 if (step_idx & 63) == 0 && (ctl.is_stopped() || push_ctl.is_stopped()) {
-                    record_locality(locality.snapshot());
                     sync_z_nb_to_z(&self.nonbase, &z_nb, &mut self.z);
                     if prof {
                         eprintln!(
@@ -2405,16 +2402,6 @@ impl Crossover {
                     &self.row.index[..self.row.count],
                     &self.row.array,
                     &self.nonbase,
-                );
-                locality.maybe_sample(
-                    n_steps as u64,
-                    &[
-                        SliceSpan::of(&z_nb),
-                        SliceSpan::of(&signs_nb),
-                        SliceSpan::of(row_arr),
-                        SliceSpan::of(nonbase),
-                    ],
-                    row_idx,
                 );
                 let (desired, direction) = (self.z[j], self.z[j].signum());
                 let (mut limit, mut blocked, mut row_max) = (desired.abs(), false, 0.0_f64);
@@ -2613,7 +2600,6 @@ impl Crossover {
             }
             pending = deferred;
         }
-        record_locality(locality.snapshot());
         sync_z_nb_to_z(&self.nonbase, &z_nb, &mut self.z);
         if prof {
             eprintln!(
@@ -3063,7 +3049,6 @@ impl Crossover {
             mut total_passes,
         ) = (0usize, 0usize, 0usize, 0usize, 0usize);
         let (mut sum_pf, mut sum_dir) = (0usize, 0usize);
-        let mut locality = LocalitySampler::new();
         loop {
             total_passes += 1;
             let (pivot_tol, updates_before, lu_before, count) = (
@@ -3076,12 +3061,8 @@ impl Crossover {
             let (mut deferred, mut locked_deferred) = (Vec::new(), Vec::new());
             for (step_idx, j) in pending.into_iter().enumerate() {
                 if (step_idx & 63) == 0 {
-                    if ctl.is_stopped() {
-                        record_locality(locality.snapshot());
-                    }
                     check_control(ctl)?;
                     if push_ctl.is_stopped() {
-                        record_locality(locality.snapshot());
                         if xo_profile() {
                             eprintln!(
                                 "crossover primal_push: budget exhausted; snapping remaining nonbasics"
@@ -3104,28 +3085,6 @@ impl Crossover {
                     }
                 }
                 sum_dir += self.direction.count;
-                if locality.should_sample(total_calls as u64) {
-                    const SAMPLE_CAP: usize = 64;
-                    let support = &self.direction.index[..self.direction.count];
-                    let mut idx_buf = [0usize; SAMPLE_CAP];
-                    let n_pick = support.len().min(SAMPLE_CAP);
-                    for (i, slot) in idx_buf[..n_pick].iter_mut().enumerate() {
-                        let pos = if support.len() <= SAMPLE_CAP {
-                            i
-                        } else {
-                            (i * support.len()) / SAMPLE_CAP
-                        };
-                        *slot = self.base[support[pos]];
-                    }
-                    locality.sample_indices(
-                        &[
-                            SliceSpan::of(&self.bounds),
-                            SliceSpan::of(&self.x),
-                            SliceSpan::of(&self.z),
-                        ],
-                        &idx_buf[..n_pick],
-                    );
-                }
             }
             if let Some(t0) = t_pass {
                 eprintln!(
@@ -3165,7 +3124,6 @@ impl Crossover {
                 sum_dir as f64 / total_calls.max(1) as f64,
             );
         }
-        record_locality(locality.snapshot());
         // Keep the basis. Warm simplex reconstructs the basic values from
         // these nonbasic sides before repairing any primal infeasibility.
         check_control(ctl)?;
@@ -8042,31 +8000,10 @@ mod tests {
         assert_eq!(interior_nonbasics, 0);
     }
 
-    /// Verify `Bounds` cache-line packing layout and zero-cost `LocalitySampler` wiring.
+    /// Verify `Bounds` cache-line packing layout invariants.
     #[test]
-    fn bounds_packing_and_telemetry_hook_invariants() {
+    fn bounds_packing_layout_invariants() {
         assert_eq!(std::mem::size_of::<Bounds>(), 16);
         assert_eq!(std::mem::align_of::<Bounds>(), 8);
-        #[cfg(not(feature = "mem-telemetry"))]
-        assert_eq!(std::mem::size_of::<LocalitySampler>(), 0);
-
-        let mut sampler = LocalitySampler::with_sample_mask(0);
-        let bounds = vec![Bounds::new(0.0, 1.0); 32];
-        let x = vec![0.5_f64; 32];
-        let z = vec![0.0_f64; 32];
-        sampler.maybe_sample(
-            0,
-            &[SliceSpan::of(&bounds), SliceSpan::of(&x), SliceSpan::of(&z)],
-            &[0, 5, 17, 31],
-        );
-        #[cfg(feature = "mem-telemetry")]
-        {
-            let snap = sampler.snapshot();
-            assert_eq!(snap.samples, 4);
-            assert!(snap.ws_pages >= 1);
-            assert!(snap.pages_per_lookup > 0.0);
-        }
-        #[cfg(not(feature = "mem-telemetry"))]
-        assert!(sampler.snapshot().is_empty());
     }
 }

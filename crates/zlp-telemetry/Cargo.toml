@@ -5,7 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Opt-in developer memory-locality, TLB, and hardware PMU performance telemetry"
+description = "Opt-in developer hardware PMU performance telemetry"
 
 [features]
 default = []

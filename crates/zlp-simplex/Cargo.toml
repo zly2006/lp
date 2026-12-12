@@ -10,7 +10,6 @@ description = "Dual/primal simplex, incremental simplex, sparse LU factorization
 [dependencies]
 zlp-io.workspace = true
 zlp-pass.workspace = true
-zlp-telemetry.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
 fixedbitset = "0.5"
@@ -18,10 +17,6 @@ gemm = { version = "0.19", default-features = false, features = ["std"] }
 nohash-hasher = "0.2"
 smallvec = "1"
 thiserror = "2"
-
-[features]
-default = []
-mem-telemetry = ["zlp-telemetry/mem-telemetry"]
 
 [lints]
 workspace = true
