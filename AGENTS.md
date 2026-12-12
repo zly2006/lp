@@ -7,6 +7,7 @@
 
 ## 2. Build, Formatting & Testing
 - Run `cargo fmt --all -- --check`, `cargo clippy --workspace --profile dev-rel --tests -- -D warnings`, and `RUSTFLAGS="-D warnings" cargo test --workspace --profile dev-rel` before committing or pushing.
+- Keep local workstation runs strictly to compilation, unit tests, and quick smoke checks finishing within 15 seconds; run all A/B performance benchmarks and longer solver experiments on a dedicated benchmark server.
 - Preserve informative comments and use `///` doc comments on public and internal items/fields rather than plain `//`.
 - Keep all internal solver algorithm transitions (Simplex, IPM Barrier, Crossover, Presolve) 100% deterministic; never use wall-clock elapsed time as an internal state-machine trigger outside explicit user time-limit / Step-0 trial deadlines.
 
