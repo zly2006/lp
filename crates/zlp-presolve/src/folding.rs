@@ -19,10 +19,10 @@
 // SOFTWARE.
 
 use super::{INF_THRESH, Instant, exact_product, expired, splitmix64};
-use crate::mps::LpModel;
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
 use std::hash::Hash;
+use zlp_core::LpModel;
 
 /// Fast non-cryptographic hash map for folding partition refinement.
 type FastHashMap<K, V> = FxHashMap<K, V>;

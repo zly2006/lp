@@ -23,16 +23,16 @@
 
 //! Interior-point LP driver with original-unit verification and simplex recovery.
 
-pub use zlp_simplex::ipm_api as api;
+pub mod api;
 pub mod barrier;
 pub mod crossover;
-pub use zlp_simplex::ipm_form as form;
+pub mod form;
 pub mod kkt;
 
 use api::{BarrierStatus, BasicSolution, KktError, Tolerances};
 pub use api::{Cancel, Control, IpmOptions};
 use std::time::{Duration, Instant};
-use zlp_simplex::mps::LpModel;
+use zlp_core::LpModel;
 use zlp_simplex::primal::solve_primal_with_dual;
 use zlp_simplex::simplex::{
     self, DualSimplexOptions, LpStatus, SimplexMethod, SolveResult, StallBailoutOptions,
@@ -1474,7 +1474,7 @@ mod tests {
     #[test]
     fn real_mps_fixtures_match_dual_in_original_units_without_fallback() {
         for input in [SMALL_LP, AFIRO] {
-            let lp = LpModel::from_mps_reader(input.as_bytes()).unwrap();
+            let lp = zlp_io::read_reader(input.as_bytes()).unwrap();
             for formulation in [KktFormulation::NormalEquations, KktFormulation::Augmented] {
                 assert_crossover(&lp, formulation);
             }

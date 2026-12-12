@@ -9,18 +9,18 @@
 - **Hardware-Calibrated Step-0 Strict Roofline Routing & Bounded Dual Simplex Trial**:
   - Built-in CPU-Z-style host micro-benchmark (`zlp --calibrate --save`, `< 1.5s`) measures dual-scale dense Cholesky (`64×64` & `512×512`) GFLOP/s, `1536×1536` multi-thread scaling $\gamma$, streaming DRAM bandwidth, `64 MiB` dependent random-gather latency, sparse SpMV throughput, and Dual Simplex pivot rate, calibrating the Step-0 Roofline v2 model (with supernode saturation, front-width-aware scaling, pre-trial dualization pricing, and online hyper-sparse Simplex micro-probing) to any x86\_64 or ARM64 host.
   - Allocates a bounded Dual Simplex trial budget with **Asymmetric Bailout** to IPM+Crossover, plus Step-0 KKT-gated **exact LP dualization** for tall models ($m \ge 2n$) across both single-thread and multi-thread concurrent portfolio paths.
-- **Pure-LP Presolve & Lossless Symmetry Folding**:
+- **Core LP Foundation & Certificates (`crates/zlp-core`)**:
+  - Canonical CSC `LpModel`, cache-aligned 16-byte `Bounds`, zero-allocation nested `Cancel<'a>` / `Control<'a>` tokens, bit-exact $2^k$ geometric/Ruiz equilibration scaling, and compensated `ProductSum` original-unit KKT certificate verification.
+- **Pure-LP Presolve & Lossless Symmetry Folding (`crates/zlp-presolve`, `crates/zlp-pass`)**:
   - Deterministic LLVM-style `PassManager` (`crates/zlp-pass`) with cooldown gating and per-pass telemetry.
   - Lossless pure-LP orbit identification and **flat-CSR multiset-hash symmetry folding**, plus RAM/time-bounded dependent-equation elimination and exact dual postsolve restoration.
-- **Bit-Exact $2^k$ Equilibration Scaling with Plateau Early-Stop**:
-  - Power-of-two geometric/Ruiz equilibration (zero mantissa rounding error) with dynamic-range plateau early stopping.
 - **Dual & Primal Revised Simplex (`crates/zlp-simplex`)**:
   - Two-level lazy Dual Steepest Edge (DSE) pricing, hypersparse FTRAN/BTRAN, scale-invariant Forrest–Tomlin LU update budgets, and two-step compensated iterative refinement for strict original-unit dual optimality certificates.
 - **Supernodal IPM & Equilibrated Crossover (`crates/zlp-ipm`)**:
-  - Mehrotra predictor-corrector with Gondzio multiple centrality corrections, Normal Equations (with dense-column Woodbury splitting, lower-triangle Gram, and L1-cached column-major assembly) and Augmented $LDL^\top$ KKT formulations powered by `faer` + `rayon`, with automatic `NormalEquations -> Augmented` fallback on unconverged numerical errors.
-  - Equilibrated crash/push crossover with two-sided condition-number guards, one-shot `SUPPORT_PRICING_TOL` repricing, and warm simplex cleanup.
+  - Mehrotra predictor-corrector with flop/NNZ-scaled Gondzio multiple centrality corrections, Normal Equations (with dense-column Woodbury splitting, lower-triangle Gram, and L1-cached column-major assembly) and Augmented $LDL^\top$ KKT formulations with blocked 2×2 Bunch–Kaufman pivoting and deterministic Multilevel Nested Dissection (MLND) ordering powered by `faer` + `rayon`.
+  - Equilibrated crash/push crossover with parallel wide CSC `dual_push`, Higham–Relton `InverseSearch` basis repair, two-sided condition-number guards, and warm simplex cleanup.
 - **Fast MPS Model I/O (`crates/zlp-io`)**:
-  - Supports standard `.mps` and gzip-compressed `.mps.gz` formats with `fmix64`-finalized fast hash lookup, inline `$` comment support, and canonical CSC deduplication.
+  - Pure `.mps` and gzip-compressed `.mps.gz` parser producing `zlp_core::LpModel` with `fmix64`-finalized fast hash lookup and inline `$` comment support.
 
 ## Building & Testing
 

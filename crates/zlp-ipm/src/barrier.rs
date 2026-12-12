@@ -3411,8 +3411,8 @@ mod tests {
     use crate::test_oracle::DenseOracleNewton;
     use std::sync::atomic::AtomicBool;
     use std::time::Instant;
+    use zlp_core::LpModel;
     use zlp_simplex::dual_row::INF;
-    use zlp_simplex::mps::LpModel;
     use zlp_simplex::simplex::{self, DualSimplexOptions, LpStatus};
 
     fn check_certificate(f: Form<'_>, candidate: &[f64], tol: f64, primal: bool) -> bool {

@@ -239,9 +239,9 @@ impl PresolvePassManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dual_row::INF;
-    use crate::mps::LpModel;
-    use crate::presolve::presolve_with_config;
+    use crate::presolve_with_config;
+    use zlp_core::INF;
+    use zlp_core::LpModel;
 
     fn make_lp(
         num_row: usize,

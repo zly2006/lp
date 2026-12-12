@@ -25,9 +25,7 @@
 use crate::dual_row::{INF, NONBASIC_MOVE_FREE};
 use crate::factor::{LuFactor, copy_solve_rhs};
 use crate::incremental::{BasisSnapshot as WarmBasis, certifies_infeasibility};
-use crate::ipm_form::ProductSum;
 use crate::matrix::{PrimalRow, SparseMatrix};
-use crate::mps::LpModel;
 #[cfg(test)]
 use crate::simplex::valid_vertex_basis;
 use crate::simplex::{
@@ -42,6 +40,8 @@ use crate::vector::{Bounds, SparseVec, TINY};
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
+use zlp_core::LpModel;
+use zlp_core::ProductSum;
 
 const BOUND_SHIFT_FACTORS: [f64; 4] = [1.0, 10.0, 100.0, 200.0];
 const MAX_DEVEX_WEIGHT: f64 = 1e12;
@@ -106,11 +106,11 @@ enum PrimalStart<'a> {
     Vertex {
         basis: &'a mut WarmBasis,
         unscaled_restart: bool,
-        cancel: crate::ipm_api::Cancel<'a>,
+        cancel: zlp_core::Cancel<'a>,
     },
 }
 
-fn stopped(opts: &DualSimplexOptions, cancel: crate::ipm_api::Cancel<'_>) -> bool {
+fn stopped(opts: &DualSimplexOptions, cancel: zlp_core::Cancel<'_>) -> bool {
     opts.deadline.is_some_and(|end| Instant::now() >= end) || cancel.is_cancelled()
 }
 
@@ -121,7 +121,7 @@ pub fn solve_primal_from_basis<'a>(
     lp: &LpModel,
     basis: &mut WarmBasis,
     opts: &DualSimplexOptions,
-    cancel: impl Into<crate::ipm_api::Cancel<'a>>,
+    cancel: impl Into<zlp_core::Cancel<'a>>,
 ) -> (SolveResult, Option<Vec<f64>>) {
     let cancel = cancel.into();
     // Both methods solve empty models analytically, retaining the supplied
@@ -189,9 +189,7 @@ fn primal_attempt(
     let t_setup = Instant::now();
     let tls_cancel = crate::simplex::current_cancel_flag();
     let (unscaled_restart, warm, cancel) = match start {
-        PrimalStart::Cold { unscaled_restart } => {
-            (unscaled_restart, None, crate::ipm_api::Cancel::NONE)
-        }
+        PrimalStart::Cold { unscaled_restart } => (unscaled_restart, None, zlp_core::Cancel::NONE),
         PrimalStart::Vertex {
             unscaled_restart,
             basis,
@@ -3354,7 +3352,7 @@ mod tests {
                 assert_eq!(result.col_value[n - 1], 7.0);
                 let y = y.unwrap();
                 assert_eq!(y, expected_y);
-                crate::ipm_form::verify_primal_dual(
+                zlp_core::verify_primal_dual(
                     &lp,
                     &result.col_value,
                     &y,
@@ -3655,7 +3653,7 @@ mod tests {
             let dual_obj =
                 lp.obj_offset + lp.row_lb[0] * y[0] + lp.row_ub[1] * y[1] + lp.col_ub[2] * rc[2];
             assert_eq!((dual_obj, result.objective), (4.0, 4.0));
-            crate::ipm_form::verify_primal_dual(
+            zlp_core::verify_primal_dual(
                 &lp,
                 &result.col_value,
                 &y,

@@ -19,7 +19,7 @@
 // SOFTWARE.
 
 use crate::dual_row::INF;
-use crate::mps::LpModel;
+use zlp_core::LpModel;
 
 #[derive(Clone, Copy)]
 pub(super) struct CertMatrix<'a> {

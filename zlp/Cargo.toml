@@ -16,7 +16,9 @@ name = "zlp"
 path = "src/main.rs"
 
 [dependencies]
+zlp-core.workspace = true
 zlp-io.workspace = true
+zlp-presolve.workspace = true
 zlp-telemetry.workspace = true
 zlp-simplex.workspace = true
 zlp-ipm.workspace = true

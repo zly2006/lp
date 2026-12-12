@@ -32,7 +32,7 @@ use std::sync::{
 };
 use std::thread;
 use std::time::{Duration, Instant};
-use zlp_io::mps::LpModel;
+use zlp_core::LpModel;
 use zlp_ipm::{
     Cancel, Control, IpmOptions, IpmReport,
     api::{BarrierStatus, KktError, KktFormulation, Tolerances},
@@ -42,10 +42,8 @@ use zlp_ipm::{
     solve_ipm_with_probed, solve_ipm_with_simplex_budget, solve_simplex_with_dual,
     solve_simplex_with_stall_policy,
 };
+use zlp_presolve::{PresolveResult, PresolveStats, PresolveStatus, presolve_with_deadline};
 use zlp_simplex::dualize::DualizedLp;
-use zlp_simplex::presolve::{
-    PresolveResult, PresolveStats, PresolveStatus, presolve_with_deadline,
-};
 use zlp_simplex::simplex::{
     DualSimplexOptions, LpStatus, SimplexMethod, SolveResult, StallBailoutOptions, with_cancel_flag,
 };
@@ -2618,7 +2616,7 @@ mod tests {
 
     #[test]
     fn auto_recovers_verified_simplex_solution_after_runtime_ipm_memory_refusal() {
-        let lp = LpModel::from_mps_reader(MAX_BOX.as_bytes()).unwrap();
+        let lp = zlp_io::read_reader(MAX_BOX.as_bytes()).unwrap();
         let opts = DualSimplexOptions::default();
         let mut plan = plan_for_shape(lp.num_row, lp.num_col, 0, Control::default().max_bytes);
         plan.use_ipm = true;
@@ -2651,7 +2649,7 @@ mod tests {
     fn reduced_memory_refusal_stops_explicit_ipm_and_routes_auto_to_simplex() {
         // Presolve removes the fixed column and leaves a nonempty triangle.
         let mps = b"ROWS\n N OBJ\n L A\n L B\n L C\nCOLUMNS\n X OBJ 1\n U OBJ -1 A 1\n U C 1\n V OBJ -1 A 1\n V B 1\n W OBJ -1 B 1\n W C 1\nRHS\n R A 1.5 B 1.5\n R C 1.5\nBOUNDS\n FX B X 2\n UP B U 1\n UP B V 1\n UP B W 1\nENDATA\n";
-        let lp = LpModel::from_mps_reader(mps.as_slice()).unwrap();
+        let lp = zlp_io::read_reader(mps.as_slice()).unwrap();
         let pre = crate::presolve::presolve(&lp);
         assert_eq!(pre.status, PresolveStatus::Reduced);
         assert!(pre.reduced_model.num_col < lp.num_col);
@@ -2754,7 +2752,7 @@ mod tests {
 
     #[test]
     fn max_box_mps_solves_to_ten_with_and_without_presolve() {
-        let (model, sign) = LpModel::from_mps_reader_with_sense(MAX_BOX.as_bytes()).unwrap();
+        let (model, sign) = zlp_io::read_reader_with_sense(MAX_BOX.as_bytes()).unwrap();
         for (orig, obj_sign) in [(&model, sign)] {
             for enable_presolve in [false, true] {
                 for method in [
@@ -2781,7 +2779,7 @@ mod tests {
     #[test]
     fn max_objective_is_restored_after_reduced_postsolve() {
         let input = b"OBJSENSE MAX\nROWS\n N OBJ\n L A\n L B\n L C\nCOLUMNS\n X OBJ 1 A 1\n X C 1\n Y OBJ 1 A 1\n Y B 1\n Z OBJ 1 B 1\n Z C 1\nRHS\n R OBJ -3 A 1.5\n R B 1.5 C 1.5\nBOUNDS\n UP B X 1\n UP B Y 1\n UP B Z 1\nENDATA\n";
-        let (model, sign) = LpModel::from_mps_reader_with_sense(input.as_slice()).unwrap();
+        let (model, sign) = zlp_io::read_reader_with_sense(input.as_slice()).unwrap();
         assert_eq!(
             crate::presolve::presolve(&model).status,
             PresolveStatus::Reduced
@@ -2818,7 +2816,7 @@ mod tests {
             (forcing, LpStatus::Optimal),
             (tiny_forcing.as_str(), LpStatus::Optimal),
         ] {
-            let lp = LpModel::from_mps_reader(input.as_bytes()).unwrap();
+            let lp = zlp_io::read_reader(input.as_bytes()).unwrap();
             for (method, simplex) in [
                 (Method::Auto, SimplexMethod::Auto),
                 (Method::Ipm, SimplexMethod::Auto),
@@ -2849,7 +2847,7 @@ mod tests {
 
     #[test]
     fn rejection_reports_measured_errors_and_the_unsupported_side() {
-        let lp = LpModel::from_mps_reader(
+        let lp = zlp_io::read_reader(
             b"ROWS\n N OBJ\n L R\nCOLUMNS\n X OBJ 2 R 1\nRHS\n B R 1\nENDATA\n".as_slice(),
         )
         .unwrap();
@@ -2945,7 +2943,7 @@ mod tests {
         // The independent triangle survives presolve. Its valid multipliers
         // alone cannot certify the ten units lost in the eliminated block.
         let mps = b"ROWS\n N OBJ\n L TINY\n L A\n L B\n L C\nCOLUMNS\n X OBJ -1e14 TINY 1\n Y OBJ -1e14 TINY 1\n U OBJ -1 A 1\n U C 1\n V OBJ -1 A 1\n V B 1\n W OBJ -1 B 1\n W C 1\nRHS\n R TINY 1e-13 A 1.5\n R B 1.5 C 1.5\nBOUNDS\n UP B U 1\n UP B V 1\n UP B W 1\nENDATA\n";
-        let lp = LpModel::from_mps_reader(mps.as_slice()).unwrap();
+        let lp = zlp_io::read_reader(mps.as_slice()).unwrap();
         assert_eq!(
             crate::presolve::presolve(&lp).status,
             PresolveStatus::Reduced
@@ -2983,7 +2981,7 @@ mod tests {
         let input = format!(
             "ROWS\n N OBJ\n G BAD\n{extra}COLUMNS\n X OBJ 1 BAD 1e10\n{columns}RHS\n R BAD 10000000500\n{rhs}BOUNDS\n UP B X 1\n{bounds}ENDATA\n"
         );
-        LpModel::from_mps_reader(input.as_bytes()).unwrap()
+        zlp_io::read_reader(input.as_bytes()).unwrap()
     }
 
     #[test]
@@ -3014,7 +3012,7 @@ mod tests {
 
     #[test]
     fn invalid_postsolve_objective_or_missing_witness_triggers_original_solve() {
-        let (model, _) = LpModel::from_mps_reader_with_sense(MAX_BOX.as_bytes()).unwrap();
+        let (model, _) = zlp_io::read_reader_with_sense(MAX_BOX.as_bytes()).unwrap();
         let pre = crate::presolve::presolve(&model);
         for (obj, dual) in [(f64::NAN, Some(vec![])), (-10.0, None), (0.0, Some(vec![]))] {
             let mut res = terminal_result(LpStatus::Optimal);
@@ -3084,7 +3082,7 @@ mod tests {
 
     #[test]
     fn new_methods_respect_immediate_deadline_with_and_without_presolve() {
-        let (model, _) = LpModel::from_mps_reader_with_sense(MAX_BOX.as_bytes()).unwrap();
+        let (model, _) = zlp_io::read_reader_with_sense(MAX_BOX.as_bytes()).unwrap();
         for method in [Method::Auto, Method::Ipm, Method::Concurrent] {
             for enable_presolve in [false, true] {
                 let opts = DualSimplexOptions {
@@ -3340,7 +3338,7 @@ mod tests {
     fn version_metadata_and_cmip_library_apis_work_end_to_end() {
         assert!(crate::VERSION_LINE.starts_with("zlp "));
         assert!(!crate::GIT_SHA.is_empty());
-        let (lp, _) = LpModel::from_mps_reader_with_sense(MAX_BOX.as_bytes()).unwrap();
+        let (lp, _) = zlp_io::read_reader_with_sense(MAX_BOX.as_bytes()).unwrap();
 
         let opts = SolveOptions {
             method: Method::Auto,

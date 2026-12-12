@@ -27,19 +27,22 @@ use crate::dual_rhs::{DualDevex, DualRhs};
 use crate::dual_row::{DualRow, INF, NONBASIC_MOVE_FREE};
 use crate::factor::{LuFactor, copy_solve_rhs};
 use crate::incremental::{BasisSnapshot, certifies_infeasibility, certifies_primal_ray};
-use crate::ipm_form::ProductSum;
 use crate::matrix::SparseMatrix;
-use crate::mps::LpModel;
 use crate::primal::{
     PrimalPricing, alternate_entering, crash_start_basis, crash_start_basis_zero_cost,
     restore_logical_basis,
 };
-use crate::scaling::Scaling;
 use crate::vector::{Bounds, SparseVec};
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+use zlp_core::LpModel;
+use zlp_core::ProductSum;
+use zlp_core::Scaling;
+pub(crate) use zlp_core::cert::{
+    CERTIFICATE_TOL, original_primal_certificate, scaled_certificate_tol,
+};
 
 thread_local! {
     static SIMPLEX_CANCEL_FLAG: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
@@ -224,16 +227,13 @@ pub(crate) fn prepare_scaled_model(orig: &LpModel, enable_scaling: bool) -> Scal
 /// Amortized deadline + cooperative cancellation check for simplex pivot loops.
 pub(crate) struct StopCheck<'a> {
     deadline: Option<Instant>,
-    cancel: crate::ipm_api::Cancel<'a>,
+    cancel: zlp_core::Cancel<'a>,
     tls_cancel: Option<Arc<AtomicBool>>,
     countdown: u32,
 }
 
 impl<'a> StopCheck<'a> {
-    pub(crate) fn new(
-        deadline: Option<Instant>,
-        cancel: impl Into<crate::ipm_api::Cancel<'a>>,
-    ) -> Self {
+    pub(crate) fn new(deadline: Option<Instant>, cancel: impl Into<zlp_core::Cancel<'a>>) -> Self {
         Self {
             deadline,
             cancel: cancel.into(),
@@ -1238,23 +1238,6 @@ impl Default for DualSimplexOptions {
     }
 }
 
-pub(crate) const CERTIFICATE_TOL: f64 = 1e-8;
-/// Relative floating-point tolerance for huge-scale models (`||x||`, `||Ax||`,
-/// `||c||`, `||A^T y||` >> 1e4). For any term with `scale <= 1e4`,
-/// `scaled_certificate_tol(1e-8, scale) == 1e-8` identically, preserving strict
-/// absolute accuracy on normal-scale models while avoiding impossible sub-ULP
-/// absolute checks on `1e7`–`1e12` scale models.
-pub(crate) const CERTIFICATE_REL_TOL: f64 = 1e-12;
-
-#[inline]
-pub(crate) fn scaled_certificate_tol(base_tol: f64, scale: f64) -> f64 {
-    if !base_tol.is_finite() || base_tol <= 0.0 {
-        return base_tol;
-    }
-    let rel = (base_tol * 1e-4).min(CERTIFICATE_REL_TOL);
-    base_tol.max(rel * scale)
-}
-
 impl DualSimplexOptions {
     pub(crate) fn for_unscaled_retry(&self) -> Self {
         Self {
@@ -1306,7 +1289,7 @@ pub(crate) fn check_warm_start_entry(
     lp: &LpModel,
     basis: &BasisSnapshot,
     opts: &DualSimplexOptions,
-    cancel: crate::ipm_api::Cancel<'_>,
+    cancel: zlp_core::Cancel<'_>,
     start: Instant,
 ) -> Option<SolveResult> {
     let stopped = opts.deadline.is_some_and(|end| start >= end) || cancel.is_cancelled();
@@ -1348,7 +1331,7 @@ pub fn solve_dual_from_basis<'a>(
     lp: &LpModel,
     basis: &mut BasisSnapshot,
     opts: &DualSimplexOptions,
-    cancel: impl Into<crate::ipm_api::Cancel<'a>>,
+    cancel: impl Into<zlp_core::Cancel<'a>>,
 ) -> (SolveResult, Option<Vec<f64>>) {
     let cancel = cancel.into();
     let start = Instant::now();
@@ -1381,7 +1364,7 @@ pub fn solve_dual_from_basis<'a>(
 
 struct WarmStart<'a> {
     basis: &'a mut BasisSnapshot,
-    cancel: crate::ipm_api::Cancel<'a>,
+    cancel: zlp_core::Cancel<'a>,
 }
 
 /// Validate that `basis` is a consistent vertex partition for `lp`.
@@ -2126,7 +2109,7 @@ fn solve_attempt_inner(
     let mut stop = StopCheck::new(
         opts.deadline,
         warm.as_ref()
-            .map_or(crate::ipm_api::Cancel::NONE, |start| start.cancel),
+            .map_or(zlp_core::Cancel::NONE, |start| start.cancel),
     );
 
     let mut consecutive_drift_rejects = 0usize;
@@ -3392,68 +3375,6 @@ pub(crate) fn original_primal_residual(
         }
     }
     residual
-}
-
-/// Terminal primal certificate in original units using per-column and per-row
-/// scale-aware tolerances (`scaled_certificate_tol`), returning both the raw
-/// maximum absolute residual (for diagnostics) and whether every bound/row passed.
-pub(crate) fn original_primal_certificate(lp: &LpModel, x: &[f64], base_tol: f64) -> (f64, bool) {
-    let mut activity = vec![0.0; lp.num_row];
-    let mut row_abs_sum = vec![0.0; lp.num_row];
-    let mut exact = vec![ProductSum::default(); lp.num_row];
-    let mut residual = 0.0_f64;
-    let mut ok = true;
-    for (c, &value) in x.iter().enumerate() {
-        if !value.is_finite() {
-            return (f64::INFINITY, false);
-        }
-        let col_err = (lp.col_lb[c] - value).max(value - lp.col_ub[c]).max(0.0);
-        residual = residual.max(col_err);
-        if col_err > scaled_certificate_tol(base_tol, value.abs()) {
-            ok = false;
-        }
-        if value != 0.0 {
-            for k in lp.a_start[c]..lp.a_start[c + 1] {
-                let r = lp.a_index[k];
-                let prod = lp.a_value[k] * value;
-                activity[r] += prod;
-                row_abs_sum[r] += prod.abs();
-                exact[r].add_product(lp.a_value[k], value);
-            }
-        }
-    }
-    for (r, &v) in activity.iter().enumerate() {
-        if !v.is_finite() {
-            return (f64::INFINITY, false);
-        }
-        let exact_v = exact[r].value();
-        let act_err = (lp.row_lb[r] - v).max(v - lp.row_ub[r]).max(0.0);
-        let exact_err = exact[r].bound_violation(lp.row_lb[r], lp.row_ub[r]);
-        let bound_scale = if exact_v < lp.row_lb[r] {
-            lp.row_lb[r].abs()
-        } else if exact_v > lp.row_ub[r] {
-            lp.row_ub[r].abs()
-        } else {
-            0.0
-        };
-        let row_scale = exact_v.abs().max(if bound_scale < 0.5 * INF {
-            bound_scale
-        } else {
-            0.0
-        });
-        // Allow bounded cancellation noise (capped at 1e-6) on large-term rows
-        // (e.g. balance rows with ~1e8 terms cancelling to 0), without ever
-        // accepting O(1) catastrophic cancellation errors.
-        let cancel_tol =
-            scaled_certificate_tol(base_tol, row_abs_sum[r]).min(1e-6_f64.max(base_tol));
-        let row_tol = scaled_certificate_tol(base_tol, row_scale).max(cancel_tol);
-        residual = residual.max(act_err);
-        if !exact_err.is_finite() || exact_err > row_tol {
-            residual = residual.max(exact_err);
-            ok = false;
-        }
-    }
-    (residual, ok)
 }
 
 fn structural_reduced_cost_and_scale(

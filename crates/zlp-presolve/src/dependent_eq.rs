@@ -82,7 +82,7 @@ impl Presolver {
             .saturating_mul(160)
             .saturating_add(eq_nnz.saturating_mul(48));
         let mem_budget =
-            crate::ipm_api::host_memory_budget_bytes() / if overdetermined { 16 } else { 64 };
+            zlp_core::host_memory_budget_bytes() / if overdetermined { 16 } else { 64 };
         if est_bytes > mem_budget {
             return (LoopOutcome::Continue, false);
         }
@@ -115,8 +115,9 @@ impl Presolver {
         }
         a_start.resize(size_new + 1, a_index.len());
 
-        let matrix =
-            crate::matrix::SparseMatrix::from_csc(size_new, size_new, a_start, a_index, a_value);
+        let matrix = zlp_simplex::matrix::SparseMatrix::from_csc(
+            size_new, size_new, a_start, a_index, a_value,
+        );
         let mut base_index: Vec<usize> = (0..size_new).collect();
         let mut nonbase_index: Vec<usize> = (size_new..2 * size_new).collect();
         let mut inverse_nonbase = vec![-1i32; 2 * size_new];
@@ -124,7 +125,7 @@ impl Presolver {
             inverse_nonbase[size_new + r] = r as i32;
         }
 
-        let mut factor = crate::factor::LuFactor::new(size_new);
+        let mut factor = zlp_simplex::factor::LuFactor::new(size_new);
         // Strictly overdetermined systems guarantee rank deficiency (e.g. L1_sixm
         // eliminates 720k+ dependent rows), so allow the full presolve deadline;
         // cap only speculative non-overdetermined LU runs at 500 ms.

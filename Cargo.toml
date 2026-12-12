@@ -1,10 +1,12 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/zlp-core",
     "crates/zlp-io",
     "crates/zlp-pass",
     "crates/zlp-telemetry",
     "crates/zlp-simplex",
+    "crates/zlp-presolve",
     "crates/zlp-ipm",
     "zlp",
 ]
@@ -17,15 +19,19 @@ license = "MIT"
 repository = "https://github.com/zly2006/lp"
 
 [workspace.dependencies]
+zlp-core = { path = "crates/zlp-core" }
 zlp-io = { path = "crates/zlp-io" }
 zlp-pass = { path = "crates/zlp-pass" }
 zlp-telemetry = { path = "crates/zlp-telemetry" }
 zlp-simplex = { path = "crates/zlp-simplex" }
+zlp-presolve = { path = "crates/zlp-presolve" }
 zlp-ipm = { path = "crates/zlp-ipm" }
 faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg", "rayon"] }
+nohash-hasher = "0.2"
 rayon = "1.12.0"
 rustc-hash = "2.1.4"
 serde = { version = "1.0", features = ["derive"] }
+smallvec = "1"
 
 [workspace.lints.clippy]
 # Numerical LP solver kernels favor explicit index loops, `% N == 0`,

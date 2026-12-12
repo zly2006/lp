@@ -126,7 +126,7 @@ impl SparseMatrix {
         assert_eq!(a_index.len(), a_value.len());
         assert_eq!(a_start[num_col], a_index.len());
 
-        zlp_io::canonicalize_csc(num_row, num_col, &mut a_start, &mut a_index, &mut a_value)
+        zlp_core::canonicalize_csc(num_row, num_col, &mut a_start, &mut a_index, &mut a_value)
             .expect("invalid CSC matrix");
 
         let mut a_index_u32 = Vec::with_capacity(a_index.len());

@@ -5,9 +5,10 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "LP model representation and MPS I/O (.mps, .mps.gz)"
+description = "MPS LP file parser (.mps, .mps.gz)"
 
 [dependencies]
+zlp-core.workspace = true
 fast-float2 = "0.2"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 memchr = "2"

@@ -34,8 +34,6 @@ use crate::dual_rhs::DualRhs;
 use crate::dual_row::{DualRow, INF, NONBASIC_MOVE_FREE};
 use crate::factor::LuFactor;
 use crate::matrix::SparseMatrix;
-use crate::mps::LpModel;
-use crate::scaling::Scaling;
 use crate::simplex::{
     DseDrift, DualStall, PrimalStep, ReinversionWork, ScaledModel, align_nonbasics,
     apply_dse_weights, column_dot, compute_dual_with_btran, copy_sparse, dual_infeasibility,
@@ -43,6 +41,8 @@ use crate::simplex::{
     xorshift64,
 };
 use crate::vector::{Bounds as VarBounds, SparseVec, TINY};
+use zlp_core::LpModel;
+use zlp_core::Scaling;
 
 const LARGE_SPARSE_ROWS: usize = 5000;
 
@@ -56,13 +56,7 @@ pub enum IncLpStatus {
     NumericalError,
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct BasisSnapshot {
-    pub num_row: usize,
-    pub base_index: Vec<usize>,
-    pub nonbase_index: Vec<usize>,
-    pub nonbasic_move: Vec<i8>,
-}
+pub use zlp_core::BasisSnapshot;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct IncSolveResult {
@@ -4498,7 +4492,7 @@ BOUNDS
  LI BND1      X3                  0.0
 ENDATA
 ";
-        let model = LpModel::from_mps_reader(mps.as_bytes()).expect("MPS parse failed");
+        let model = zlp_io::read_reader(mps.as_bytes()).expect("MPS parse failed");
         assert_eq!(model.num_col, 4);
         // X0: INTORG with NO explicit BOUNDS entry -> binary [0, 1]
         assert!(model.col_is_int[0]);

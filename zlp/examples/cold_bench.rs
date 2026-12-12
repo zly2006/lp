@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 
 use zlp::dual_row::INF;
 use zlp::incremental::{IncLpStatus, IncrementalDualSimplex};
-use zlp::mps::LpModel;
 use zlp::simplex::{DualSimplexOptions, SimplexMethod, solve_lp};
+use zlp::{LpModel, mps};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -46,7 +46,7 @@ fn main() {
     let max_iter: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(200_000);
 
     let t0 = Instant::now();
-    let lp = LpModel::from_mps_file(path).expect("load mps");
+    let lp = mps::read_file(path).expect("load mps");
     eprintln!(
         "loaded {path}: rows={} cols={} nnz={} in {:.2}s",
         lp.num_row,

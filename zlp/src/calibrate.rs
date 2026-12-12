@@ -31,7 +31,7 @@ use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use zlp_io::mps::LpModel;
+use zlp_core::LpModel;
 use zlp_simplex::simplex::{DualSimplexOptions, SimplexMethod, solve_lp};
 
 /// Reference x86_64 server baseline (Intel Xeon Gold 6230R @ 2.10 GHz).

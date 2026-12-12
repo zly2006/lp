@@ -91,7 +91,7 @@ fn solve_and_check_at(
     model: &LpModel,
     exact_original: Option<&[f64]>,
 ) -> (f64, f64) {
-    use crate::incremental::{IncLpStatus, IncrementalDualSimplex};
+    use zlp_simplex::incremental::{IncLpStatus, IncrementalDualSimplex};
     let (mut x, y) = if result.status == PresolveStatus::EmptyOptimal {
         (Vec::new(), Vec::new())
     } else {
@@ -392,7 +392,7 @@ BOUNDS
  UP BND Z 3
 ENDATA
 ";
-    let (model, sense) = LpModel::from_mps_reader_with_sense(std::io::Cursor::new(mps)).unwrap();
+    let (model, sense) = zlp_io::read_reader_with_sense(std::io::Cursor::new(mps)).unwrap();
     assert_eq!(sense, -1.0);
     let result = presolve(&model);
     assert!(result.stats.aggregations > 0);
@@ -475,7 +475,7 @@ fn synthetic_kkt_covers_bound_forcing_parallel_and_aggregation_chains() {
 fn real_mps_primal_and_dual_postsolve() {
     let root = std::path::PathBuf::from(std::env::var_os("ZLP_PRESOLVE_MPS_DIR").unwrap());
     for name in ["afiro", "adlittle", "blending", "smalllp", "standata"] {
-        let model = LpModel::from_mps_file(root.join(format!("{name}.mps"))).unwrap();
+        let model = zlp_io::read_file(root.join(format!("{name}.mps"))).unwrap();
         let result = presolve(&model);
         let (primal, dual) = solve_and_check(&result, &model);
         eprintln!(
@@ -718,13 +718,13 @@ fn verify_lift(
 ) -> (Vec<f64>, Vec<f64>) {
     let primal = pre.postsolve.recover_primal(x);
     let (rows, cols) = pre.postsolve.recover_dual(&pre.reduced_model, x, y);
-    let tol = crate::ipm_api::Tolerances {
+    let tol = zlp_core::Tolerances {
         primal_tol: 1e-8,
         dual_tol: 1e-8,
         gap_tol: 1e-8,
     };
     let (objective, p, d) =
-        crate::ipm_form::verify_primal_dual(model, &primal, &rows, &cols, obj, &tol).unwrap();
+        zlp_core::verify_primal_dual(model, &primal, &rows, &cols, obj, &tol).unwrap();
     assert!(p <= 1e-8 && d <= 1e-8 && (objective - obj).abs() <= 1e-8);
     (rows, cols)
 }
@@ -750,7 +750,7 @@ fn postsolve_projects_free_column_division_remainder() {
     assert_eq!(z, [0., 0.]);
     let x = pre.postsolve.recover_primal(&[]);
     let (_, _, residual) =
-        crate::ipm_form::verify_primal_dual(&lp, &x, &y, &z, cost, &Default::default()).unwrap();
+        zlp_core::verify_primal_dual(&lp, &x, &y, &z, cost, &Default::default()).unwrap();
     assert_eq!(residual, noise.abs());
 }
 
@@ -773,13 +773,12 @@ fn redundant_singleton_keeps_a_tiny_price_on_the_column() {
         .unwrap();
     let x = [1e-10];
     let obj = lp.col_cost[0] * x[0];
-    let tol = crate::ipm_api::Tolerances {
+    let tol = zlp_core::Tolerances {
         primal_tol: 1e-8,
         dual_tol: 1e-8,
         gap_tol: 1e-8,
     };
-    crate::ipm_form::verify_primal_dual(&pre.reduced_model, &x, &[], &lp.col_cost, obj, &tol)
-        .unwrap();
+    zlp_core::verify_primal_dual(&pre.reduced_model, &x, &[], &lp.col_cost, obj, &tol).unwrap();
     assert_eq!(
         verify_lift(&lp, &pre, &x, &[], obj),
         (vec![0.], lp.col_cost)
@@ -1757,7 +1756,7 @@ BOUNDS
  UP BND Q 4
 ENDATA
 ";
-    let (mut lp, sense) = LpModel::from_mps_reader_with_sense(std::io::Cursor::new(mps)).unwrap();
+    let (mut lp, sense) = zlp_io::read_reader_with_sense(std::io::Cursor::new(mps)).unwrap();
     assert_eq!(sense, -1.0);
     for (obj, expected_y) in [(18.0, -1.5), (-6.0, 1.5)] {
         let mut worker = Presolver::from_model(&lp, None).unwrap();
@@ -1995,12 +1994,12 @@ fn affine_inverse_does_not_amplify_a_reduced_bound_excursion() {
         .finalize(PresolveStatus::Reduced, Instant::now())
         .unwrap();
     let reduced_x = [-8.6e-10, 0.0];
-    let tol = crate::ipm_api::Tolerances {
+    let tol = zlp_core::Tolerances {
         primal_tol: 1e-8,
         dual_tol: 1e-8,
         gap_tol: 1e-8,
     };
-    crate::ipm_form::verify_primal_dual(&pre.reduced_model, &reduced_x, &[], &[0.0; 2], 0.0, &tol)
+    zlp_core::verify_primal_dual(&pre.reduced_model, &reduced_x, &[], &[0.0; 2], 0.0, &tol)
         .unwrap();
     assert_eq!(pre.postsolve.recover_primal(&reduced_x), [0.0; 3]);
     verify_lift(&model, &pre, &reduced_x, &[], 0.0);

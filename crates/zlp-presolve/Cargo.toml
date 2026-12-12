@@ -1,0 +1,22 @@
+[package]
+name = "zlp-presolve"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "LP presolve passes, pass manager, and primal-dual postsolve restoration"
+
+[dependencies]
+zlp-core.workspace = true
+zlp-pass.workspace = true
+zlp-simplex.workspace = true
+nohash-hasher.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+zlp-io.workspace = true
+
+[lints]
+workspace = true

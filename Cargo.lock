@@ -1749,10 +1749,20 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "zlp-core",
  "zlp-io",
  "zlp-ipm",
+ "zlp-presolve",
  "zlp-simplex",
  "zlp-telemetry",
+]
+
+[[package]]
+name = "zlp-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "smallvec",
 ]
 
 [[package]]
@@ -1763,6 +1773,7 @@ dependencies = [
  "flate2",
  "memchr",
  "rustc-hash",
+ "zlp-core",
 ]
 
 [[package]]
@@ -1775,12 +1786,29 @@ dependencies = [
  "rayon",
  "rustc-hash",
  "serde",
+ "thiserror 2.0.21",
+ "zlp-core",
+ "zlp-io",
+ "zlp-presolve",
  "zlp-simplex",
 ]
 
 [[package]]
 name = "zlp-pass"
 version = "0.1.0"
+
+[[package]]
+name = "zlp-presolve"
+version = "0.1.0"
+dependencies = [
+ "nohash-hasher",
+ "rustc-hash",
+ "serde",
+ "zlp-core",
+ "zlp-io",
+ "zlp-pass",
+ "zlp-simplex",
+]
 
 [[package]]
 name = "zlp-simplex"
@@ -1792,9 +1820,8 @@ dependencies = [
  "rustc-hash",
  "serde",
  "smallvec",
- "thiserror 2.0.21",
+ "zlp-core",
  "zlp-io",
- "zlp-pass",
 ]
 
 [[package]]

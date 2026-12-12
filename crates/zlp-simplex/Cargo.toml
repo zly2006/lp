@@ -5,18 +5,19 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Dual/primal simplex, incremental simplex, sparse LU factorization, scaling, and LP presolve"
+description = "Dual/primal simplex, incremental simplex, dualization, and sparse Markowitz LU factorization"
 
 [dependencies]
-zlp-io.workspace = true
-zlp-pass.workspace = true
+zlp-core.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
 fixedbitset = "0.5"
 gemm = { version = "0.19", default-features = false, features = ["std"] }
-nohash-hasher = "0.2"
-smallvec = "1"
-thiserror = "2"
+nohash-hasher.workspace = true
+smallvec.workspace = true
+
+[dev-dependencies]
+zlp-io.workspace = true
 
 [lints]
 workspace = true

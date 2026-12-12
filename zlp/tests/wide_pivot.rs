@@ -19,8 +19,8 @@
 // SOFTWARE.
 
 //! Run with cargo test -p zlp --profile dev-rel --test wide_pivot -- --ignored --nocapture
+use zlp::LpModel;
 use zlp::dual_row::INF;
-use zlp::mps::LpModel;
 use zlp::simplex::{DualSimplexOptions, LpStatus, SimplexMethod, solve_lp};
 
 fn wide_lp(m: usize, n: usize) -> LpModel {

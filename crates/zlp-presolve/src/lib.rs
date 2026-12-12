@@ -35,10 +35,6 @@ pub use pass_manager::{
     PresolvePassManager,
 };
 
-use crate::dual_row::INF;
-use crate::ipm_form::ProductSum;
-use crate::mps::LpModel;
-use crate::vector::Bounds;
 use parallel::ParallelAxis;
 #[cfg(test)]
 use postsolve::supported_row_prices;
@@ -47,6 +43,10 @@ pub use postsolve::{PostsolveData, original_solution_metrics, verify_postsolve};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
+use zlp_core::Bounds;
+use zlp_core::INF;
+use zlp_core::LpModel;
+use zlp_core::ProductSum;
 
 fn expired(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|end| Instant::now() >= end)

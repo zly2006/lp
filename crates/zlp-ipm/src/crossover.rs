@@ -36,13 +36,13 @@ use std::time::Instant;
 use super::api::{BasicSolution, Control, CrossoverSeed, Tolerances};
 use rayon::prelude::*;
 use rustc_hash::FxHasher;
+use zlp_core::BasisSnapshot;
+use zlp_core::LpModel;
+use zlp_core::Scaling;
 use zlp_simplex::dual_row::{INF, NONBASIC_MOVE_FREE};
 use zlp_simplex::factor::{LuFactor, copy_solve_rhs};
-use zlp_simplex::incremental::BasisSnapshot;
 use zlp_simplex::matrix::SparseMatrix;
-use zlp_simplex::mps::LpModel;
 use zlp_simplex::primal::solve_primal_from_basis;
-use zlp_simplex::scaling::Scaling;
 use zlp_simplex::simplex::{
     DualSimplexOptions, LpStatus, SimplexMethod, consistent_pivot, solve_dual_from_basis,
 };
@@ -1922,7 +1922,7 @@ impl Crossover {
     /// that face. Its auxiliary objective is constant. Only the subsequent
     /// full-model crossover and original-cost certificate can accept a result.
     fn solve_restricted_face(&mut self, lp: &LpModel, tol: &Tolerances, ctl: &Control<'_>) -> bool {
-        use zlp_simplex::presolve::{PresolveStatus, presolve_with_deadline};
+        use zlp_presolve::{PresolveStatus, presolve_with_deadline};
         let (n, m) = (lp.num_col, lp.num_row);
         let workspace = self
             .x

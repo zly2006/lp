@@ -33,11 +33,11 @@
 //! and the primal row duals from the dual's primal variables (`y = y_D`), which are
 //! subsequently verified independently in original coordinates.
 
-use crate::dual_row::INF;
-use crate::mps::LpModel;
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use zlp_core::INF;
+use zlp_core::LpModel;
 
 const INF_THRESH: f64 = INF * 0.5;
 const MAX_SAFE_SHIFT: f64 = 1e8;
@@ -85,7 +85,7 @@ impl DualizedLp {
     /// flag (`crate::simplex::with_cancel_flag`) becomes `true`.
     pub fn build_with_cancel<'a>(
         lp: &LpModel,
-        cancel: impl Into<crate::ipm_api::Cancel<'a>>,
+        cancel: impl Into<zlp_core::Cancel<'a>>,
     ) -> Option<Self> {
         let cancel = cancel.into();
         let tls_cancel = crate::simplex::current_cancel_flag();

@@ -20,8 +20,7 @@
 
 //! Power-of-two Ruiz and geometric equilibration for LP matrices.
 
-use crate::dual_row::INF;
-use crate::mps::LpModel;
+use crate::model::{INF, LpModel};
 
 /// A row and a column together can shift a coefficient by at most 40 bits.
 const MAX_FACTOR: f64 = (1_u64 << 20) as f64;

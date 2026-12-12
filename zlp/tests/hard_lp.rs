@@ -19,9 +19,9 @@
 // SOFTWARE.
 
 use std::path::PathBuf;
+use zlp::LpModel;
 use zlp::dual_row::INF;
 use zlp::incremental::{IncLpStatus, IncrementalDualSimplex};
-use zlp::mps::LpModel;
 use zlp::presolve::{PresolveStatus, presolve};
 use zlp::simplex::{DualSimplexOptions, LpStatus, solve_lp};
 
@@ -83,7 +83,7 @@ fn hard_netlib_phase_transition() {
         ("greenbea", -72_555_248.130_f64),
         ("pilot87", 301.710_347_33),
     ] {
-        let model = LpModel::from_mps_file(dataset.join(format!("{name}.mps"))).unwrap();
+        let model = zlp::mps::read_file(dataset.join(format!("{name}.mps"))).unwrap();
         let reduced = presolve(&model);
         assert!(matches!(reduced.status, PresolveStatus::Reduced));
         let result = solve_lp(&reduced.reduced_model, &DualSimplexOptions::default());
@@ -112,7 +112,7 @@ fn incremental_hard_netlib_phase_transition() {
         ("greenbea", -72_555_248.130_f64),
         ("pilot87", 301.710_347_33),
     ] {
-        let model = LpModel::from_mps_file(dataset.join(format!("{name}.mps"))).unwrap();
+        let model = zlp::mps::read_file(dataset.join(format!("{name}.mps"))).unwrap();
         let reduced = presolve(&model);
         assert!(matches!(reduced.status, PresolveStatus::Reduced));
 
@@ -149,7 +149,7 @@ fn triangular_primal_matches_dual_on_testeasy_relaxations() {
     let dataset =
         PathBuf::from(std::env::var_os("ZLP_TESTEASY_DIR").expect("set ZLP_TESTEASY_DIR"));
     for name in ["air03", "mod010", "dcmulti", "fiber"] {
-        let model = LpModel::from_mps_file(dataset.join(format!("{name}.mps"))).unwrap();
+        let model = zlp::mps::read_file(dataset.join(format!("{name}.mps"))).unwrap();
         let solve = |method| {
             let opts = DualSimplexOptions {
                 method,

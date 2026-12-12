@@ -25,10 +25,9 @@
 
 use crate::vector::{Bounds, SparseVec};
 
-pub use zlp_io::INF;
+pub use zlp_core::{INF, NONBASIC_MOVE_FREE};
 /// `nonbasic_move` code for a free nonbasic variable (`-INF < x < +INF`),
 /// which is eligible to enter the basis in either direction (`|alpha_move| > pivot_tol`).
-pub const NONBASIC_MOVE_FREE: i8 = 2;
 
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]

@@ -23,7 +23,6 @@ use std::path::PathBuf;
 use std::process;
 use std::time::{Duration, Instant};
 use zlp::calibrate::{self, HardwareProfile, set_active_hw_profile};
-use zlp::mps::LpModel;
 use zlp::simplex::SimplexMethod;
 use zlp::solver::{
     Method, SolveOptions, iteration_limit, parse_deadline, parse_threads, solve_model,
@@ -365,7 +364,7 @@ fn main() {
     opts.simplex.max_iter = iteration_limit(max_iter, time_limit);
 
     let t_read = Instant::now();
-    let (orig, obj_sign) = LpModel::from_mps_file_with_sense(&mps_path)
+    let (orig, obj_sign) = zlp_io::read_file_with_sense(&mps_path)
         .unwrap_or_else(|e| die(format!("Error reading {mps_path}: {e}")));
     let read_secs = t_read.elapsed().as_secs_f64();
 

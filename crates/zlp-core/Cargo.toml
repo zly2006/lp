@@ -1,0 +1,15 @@
+[package]
+name = "zlp-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core LP model, bounds, cooperative cancellation/control, scaling, and solution certificates"
+
+[dependencies]
+serde.workspace = true
+smallvec.workspace = true
+
+[lints]
+workspace = true

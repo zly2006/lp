@@ -21,9 +21,9 @@
 use super::{
     COST_TOL, PriceRounding, TightenedSides, folding, has_lb, has_ub, pivot_price, residual_sum,
 };
-use crate::ipm_form::{ProductSum, supported_price};
-use crate::mps::LpModel;
 use std::sync::Arc;
+use zlp_core::LpModel;
+use zlp_core::{ProductSum, supported_price};
 
 #[derive(Clone, Debug)]
 pub(super) enum PostsolveOp {
@@ -401,7 +401,7 @@ impl PostsolveData {
         }
         // Only project after all substitutions and folding have been undone.
         // A tiny intermediate price can still be amplified by the next pivot.
-        let dual_tol = crate::ipm_api::Tolerances::default().dual_tol;
+        let dual_tol = zlp_core::Tolerances::default().dual_tol;
         for (price, &(lower, upper)) in z.iter_mut().zip(&self.original_col_sides) {
             *price = supported_price(*price, lower, upper, dual_tol);
         }
