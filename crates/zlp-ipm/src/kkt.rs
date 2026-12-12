@@ -2890,6 +2890,295 @@ fn nvk_inc(slot: &mut i32, delta: i32) {
     *slot -= delta;
 }
 
+/// Guard static-ordering quasi-definite `LDL^T` against premature elimination of
+/// zero-slack dual rows (`dual_diag_base[r] == 0`, diagonal purely `+reg.dual`).
+///
+/// When AMD defers dense primal columns to the end of `perm`, a zero-slack dual
+/// row whose sparse primal support is empty (or already structurally saturated by
+/// earlier zero-slack dual rows, `k > p` by Hall's theorem) is eliminated with an
+/// `O(reg.dual)` pivot (`1e-14..1e-10`), injecting `O(1/reg.dual)` pivot growth
+/// into `L` and `D` and destroying solve accuracy on every barrier iteration.
+///
+/// Walks `perm` in elimination order maintaining a prefix bipartite matching
+/// between seen primal columns (`0..n_kept`) and zero-slack dual rows
+/// (`n_kept..dim`). Any zero-slack dual row that cannot be matched to earlier
+/// primal columns is deferred immediately after its last incident primal column,
+/// eliminating structural `O(reg.dual)` pivots while adding zero clique fill-in
+/// among its primal neighbors.
+fn repair_zero_slack_dual_order(
+    pattern: &Pattern,
+    n_kept: usize,
+    row_has_slack: &[bool],
+    perm: &mut [usize],
+    inv: &mut [usize],
+    ctl: &Control<'_>,
+) -> Result<usize, KktError> {
+    let dim = pattern.dim;
+    let m = dim.saturating_sub(n_kept);
+    debug_assert_eq!(row_has_slack.len(), m);
+    debug_assert_eq!(perm.len(), dim);
+    debug_assert_eq!(inv.len(), dim);
+    if m == 0 || n_kept == 0 || row_has_slack.iter().all(|&has| has) {
+        return Ok(0);
+    }
+
+    // Build CSR adjacency only for zero-slack dual rows -> kept primal columns.
+    let mut row_ptr = vec![0usize; m + 1];
+    for k in 0..n_kept {
+        for &entry in &pattern.row[pattern.ptr[k] + 1..pattern.ptr[k + 1]] {
+            let r = entry - n_kept;
+            if !row_has_slack[r] {
+                row_ptr[r + 1] += 1;
+            }
+        }
+    }
+    for r in 0..m {
+        row_ptr[r + 1] += row_ptr[r];
+    }
+    let total_nnz = row_ptr[m];
+    let mut row_cols = vec![0u32; total_nnz];
+    let mut cursor = row_ptr[..m].to_vec();
+    for k in 0..n_kept {
+        let ku = k as u32;
+        for &entry in &pattern.row[pattern.ptr[k] + 1..pattern.ptr[k + 1]] {
+            let r = entry - n_kept;
+            if !row_has_slack[r] {
+                row_cols[cursor[r]] = ku;
+                cursor[r] += 1;
+            }
+        }
+    }
+
+    const MAX_AUG_VISITS: usize = 512;
+    let mut primal_seen = vec![false; n_kept];
+    let mut match_primal = vec![u32::MAX; n_kept];
+    let mut match_row = vec![u32::MAX; m];
+    let mut visit_stamp = vec![0u32; n_kept];
+    let mut parent_row = vec![u32::MAX; n_kept];
+    let mut queue: Vec<u32> = Vec::new();
+    let mut stamp = 0u32;
+
+    let mut deferred = Vec::new();
+
+    for (pos, &orig) in perm.iter().enumerate() {
+        if (pos & 1023) == 0 {
+            check_stop(ctl)?;
+        }
+        if orig < n_kept {
+            primal_seen[orig] = true;
+            continue;
+        }
+        let r = orig - n_kept;
+        if row_has_slack[r] {
+            continue;
+        }
+        let nbrs = &row_cols[row_ptr[r]..row_ptr[r + 1]];
+        // Fast path: directly match any seen, unmatched primal neighbor.
+        let mut matched = false;
+        for &ku in nbrs {
+            let k = ku as usize;
+            if primal_seen[k] && match_primal[k] == u32::MAX {
+                match_primal[k] = r as u32;
+                match_row[r] = ku;
+                matched = true;
+                break;
+            }
+        }
+        if !matched && !nbrs.is_empty() {
+            // Bounded shortest-augmenting-path BFS over seen primal columns.
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                visit_stamp.fill(0);
+                stamp = 1;
+            }
+            queue.clear();
+            queue.push(r as u32);
+            let mut q_head = 0usize;
+            let mut visited = 0usize;
+            let mut found_k = None;
+            while q_head < queue.len() && visited < MAX_AUG_VISITS {
+                let cur_r = queue[q_head] as usize;
+                q_head += 1;
+                for &ku in &row_cols[row_ptr[cur_r]..row_ptr[cur_r + 1]] {
+                    let k = ku as usize;
+                    if !primal_seen[k] || visit_stamp[k] == stamp {
+                        continue;
+                    }
+                    visit_stamp[k] = stamp;
+                    parent_row[k] = cur_r as u32;
+                    visited += 1;
+                    let owner = match_primal[k];
+                    if owner == u32::MAX {
+                        found_k = Some(k);
+                        break;
+                    }
+                    queue.push(owner);
+                    if visited >= MAX_AUG_VISITS {
+                        break;
+                    }
+                }
+                if found_k.is_some() {
+                    break;
+                }
+            }
+            if let Some(mut k) = found_k {
+                loop {
+                    let pr = parent_row[k] as usize;
+                    let prev_k = match_row[pr];
+                    match_primal[k] = pr as u32;
+                    match_row[pr] = k as u32;
+                    if pr == r {
+                        break;
+                    }
+                    k = prev_k as usize;
+                }
+                matched = true;
+            }
+        }
+        if !matched {
+            deferred.push(orig);
+        }
+    }
+
+    if deferred.is_empty() {
+        return Ok(0);
+    }
+
+    // Pass 2: only defer zero-slack rows that can actually claim a distinct
+    // later primal column in the full bipartite graph. Pick the earliest
+    // unmatched primal column (`min inv[k]`) so deferred rows move the shortest
+    // possible distance in the elimination tree rather than being dragged into
+    // a dense root clique. In structurally overdetermined systems (e.g. an
+    // m >> n star with 100k rows and 1 column), rows without a matching primal
+    // column stay in place so O(m) stars never blow up into O(m^2) cliques.
+    let mut deferred_mask = vec![false; dim];
+    // `(orig_dual_vertex, claimed_primal_col)`
+    let mut really_deferred: Vec<(usize, usize)> = Vec::new();
+    for (idx, &orig) in deferred.iter().enumerate() {
+        if (idx & 1023) == 0 {
+            check_stop(ctl)?;
+        }
+        let r = orig - n_kept;
+        let nbrs = &row_cols[row_ptr[r]..row_ptr[r + 1]];
+        let mut best_direct: Option<(usize, usize)> = None;
+        for &ku in nbrs {
+            let k = ku as usize;
+            if match_primal[k] == u32::MAX {
+                let pos_k = inv[k];
+                if best_direct.is_none_or(|(best_pos, _)| pos_k < best_pos) {
+                    best_direct = Some((pos_k, k));
+                }
+            }
+        }
+        let claimed = if let Some((_, k)) = best_direct {
+            match_primal[k] = r as u32;
+            match_row[r] = k as u32;
+            Some(k)
+        } else if !nbrs.is_empty() {
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                visit_stamp.fill(0);
+                stamp = 1;
+            }
+            queue.clear();
+            queue.push(r as u32);
+            let mut q_head = 0usize;
+            let mut visited = 0usize;
+            let mut found_k = None;
+            while q_head < queue.len() && visited < MAX_AUG_VISITS {
+                let cur_r = queue[q_head] as usize;
+                q_head += 1;
+                for &ku in &row_cols[row_ptr[cur_r]..row_ptr[cur_r + 1]] {
+                    let k = ku as usize;
+                    if visit_stamp[k] == stamp {
+                        continue;
+                    }
+                    visit_stamp[k] = stamp;
+                    parent_row[k] = cur_r as u32;
+                    visited += 1;
+                    let owner = match_primal[k];
+                    if owner == u32::MAX {
+                        found_k = Some(k);
+                        break;
+                    }
+                    queue.push(owner);
+                    if visited >= MAX_AUG_VISITS {
+                        break;
+                    }
+                }
+                if found_k.is_some() {
+                    break;
+                }
+            }
+            if let Some(k_free) = found_k {
+                let mut k = k_free;
+                loop {
+                    let pr = parent_row[k] as usize;
+                    let prev_k = match_row[pr];
+                    match_primal[k] = pr as u32;
+                    match_row[pr] = k as u32;
+                    if pr == r {
+                        break;
+                    }
+                    k = prev_k as usize;
+                }
+                Some(k_free)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(k_claimed) = claimed {
+            // Only move if the claimed primal column actually sits later than `orig`.
+            if inv[k_claimed] > inv[orig] {
+                deferred_mask[orig] = true;
+                really_deferred.push((orig, k_claimed));
+            }
+        }
+    }
+
+    if really_deferred.is_empty() {
+        return Ok(0);
+    }
+
+    // Rebuild kept_order preserving original AMD order for all non-deferred vertices.
+    let mut kept_order = Vec::with_capacity(dim - really_deferred.len());
+    let mut kept_pos = vec![0usize; n_kept];
+    for &orig in perm.iter() {
+        if !deferred_mask[orig] {
+            let idx = kept_order.len();
+            if orig < n_kept {
+                kept_pos[orig] = idx;
+            }
+            kept_order.push(orig);
+        }
+    }
+    let mut placements: Vec<(usize, usize, usize)> = Vec::with_capacity(really_deferred.len());
+    for (ord, &(orig, k_claimed)) in really_deferred.iter().enumerate() {
+        placements.push((kept_pos[k_claimed], ord, orig));
+    }
+    placements.sort_unstable();
+
+    let mut out = 0usize;
+    let mut p_idx = 0usize;
+    for (idx, &orig) in kept_order.iter().enumerate() {
+        perm[out] = orig;
+        inv[orig] = out;
+        out += 1;
+        while p_idx < placements.len() && placements[p_idx].0 == idx {
+            let def_orig = placements[p_idx].2;
+            perm[out] = def_orig;
+            inv[def_orig] = out;
+            out += 1;
+            p_idx += 1;
+        }
+    }
+    debug_assert_eq!(out, dim);
+    debug_assert_eq!(p_idx, placements.len());
+    Ok(really_deferred.len())
+}
+
 impl SparsePlan {
     fn base_bytes(n: usize, nz: usize, extra: usize) -> usize {
         sum(extra, sum(bytes(n.saturating_add(1), 160), bytes(nz, 96)))
@@ -2970,6 +3259,7 @@ impl SparsePlan {
         }
     }
 
+    #[cfg(test)]
     fn analyze(
         pattern: &Pattern,
         extra: usize,
@@ -2978,7 +3268,27 @@ impl SparsePlan {
         rhs_cols: usize,
         ctl: &Control<'_>,
     ) -> Result<Self, KktError> {
-        Self::analyze_bounded(pattern, extra, ldlt, ordering, rhs_cols, None, ctl)
+        Self::analyze_inner(pattern, extra, ldlt, ordering, rhs_cols, None, None, ctl)
+    }
+
+    fn analyze_augmented(
+        pattern: &Pattern,
+        extra: usize,
+        ordering: amd::Control,
+        n_kept: usize,
+        row_has_slack: &[bool],
+        ctl: &Control<'_>,
+    ) -> Result<Self, KktError> {
+        Self::analyze_inner(
+            pattern,
+            extra,
+            true,
+            ordering,
+            1,
+            None,
+            Some((n_kept, row_has_slack)),
+            ctl,
+        )
     }
 
     fn analyze_bounded(
@@ -2988,6 +3298,29 @@ impl SparsePlan {
         ordering: amd::Control,
         rhs_cols: usize,
         flops_cutoff: Option<f64>,
+        ctl: &Control<'_>,
+    ) -> Result<Self, KktError> {
+        Self::analyze_inner(
+            pattern,
+            extra,
+            ldlt,
+            ordering,
+            rhs_cols,
+            flops_cutoff,
+            None,
+            ctl,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn analyze_inner(
+        pattern: &Pattern,
+        extra: usize,
+        ldlt: bool,
+        ordering: amd::Control,
+        rhs_cols: usize,
+        flops_cutoff: Option<f64>,
+        aug_guard: Option<(usize, &[bool])>,
         ctl: &Control<'_>,
     ) -> Result<Self, KktError> {
         let (n, nz) = (pattern.dim, pattern.row.len());
@@ -3000,8 +3333,23 @@ impl SparsePlan {
         let mut scratch =
             MemBuffer::try_new(req).map_err(|_| failed("analysis workspace allocation failed"))?;
         let t0 = Instant::now();
-        let (permutation, inverse) =
+        let (mut permutation, mut inverse) =
             Self::order(pattern, ordering, MemStack::new(&mut scratch), ctl)?;
+        if let Some((n_kept, row_has_slack)) = aug_guard {
+            let deferred = repair_zero_slack_dual_order(
+                pattern,
+                n_kept,
+                row_has_slack,
+                &mut permutation,
+                &mut inverse,
+                ctl,
+            )?;
+            if ipm_profile_enabled() && deferred > 0 {
+                eprintln!(
+                    "    [AUG order] deferred {deferred} premature zero-slack dual rows after their primal support"
+                );
+            }
+        }
         let t_amd = t0.elapsed().as_secs_f64();
         check_stop(ctl)?;
         let (upper, mut dest) = permuted_upper(pattern, &inverse, ctl)?;
@@ -5362,7 +5710,21 @@ impl<'a> AugmentedKkt<'a> {
             // not lumped into a giant dense root clique.
             ordering.dense = (2.0 * (n_kept as f64 / dim as f64).sqrt()).clamp(1.5, 3.0);
         }
-        let mut sparse = SparsePlan::analyze(&pattern, common_bytes(f), true, ordering, 1, ctl)?;
+        let mut row_has_slack = vec![false; m];
+        for &(_, r, _) in &elim_single {
+            row_has_slack[r as usize] = true;
+        }
+        for &r in f.logical_row {
+            row_has_slack[r as usize] = true;
+        }
+        let mut sparse = SparsePlan::analyze_augmented(
+            &pattern,
+            common_bytes(f),
+            ordering,
+            n_kept,
+            &row_has_slack,
+            ctl,
+        )?;
         // Account for per-refactor Schur elimination of degree-0/1 columns.
         let n_elim = elim_empty.len() + elim_single.len() + f.logical_row.len();
         sparse.work += 3.0 * n_elim as f64;
@@ -8733,6 +9095,150 @@ mod tests {
         assert!(
             dt < Duration::from_millis(250),
             "mid-AMD cancel took {dt:?} on 170k-node graph"
+        );
+    }
+
+    #[test]
+    fn repair_zero_slack_dual_order_defers_saturated_equality_row() {
+        // Primal columns: 0, 1 (sparse), 2, 3 (deferred dense tail).
+        // Dual rows (indices 4..8):
+        //   r0 (4, zero-slack): touches {0, 2}
+        //   r1 (5, zero-slack): touches {0, 3} -> shares only sparse col 0 with r0!
+        //   r2 (6, slacked):    touches {2, 3} -> has slack, must NOT be deferred
+        //   r3 (7, zero-slack): touches {1}    -> matched directly to col 1
+        // Initial AMD-like order puts sparse cols {0, 1} first, then dual rows {4, 5, 6, 7},
+        // then dense primal cols {2, 3} last. Without repair, r1 (5) is eliminated before
+        // dense col 3 after r0 already saturated col 0, giving an O(reg.dual) pivot.
+        let n_kept = 4;
+        let dim = 8;
+        let cols: [Vec<usize>; 8] = [
+            vec![0, 4, 5],
+            vec![1, 7],
+            vec![2, 4, 6],
+            vec![3, 5, 6],
+            vec![4],
+            vec![5],
+            vec![6],
+            vec![7],
+        ];
+        let mut ptr = vec![0usize];
+        let mut row = Vec::new();
+        for c in &cols {
+            row.extend_from_slice(c);
+            ptr.push(row.len());
+        }
+        let pattern = Pattern { dim, ptr, row };
+        let row_has_slack = [false, false, true, false];
+        let mut perm = vec![0, 1, 4, 5, 6, 7, 2, 3];
+        let mut inv = vec![0; dim];
+        for (pos, &orig) in perm.iter().enumerate() {
+            inv[orig] = pos;
+        }
+        let deferred = repair_zero_slack_dual_order(
+            &pattern,
+            n_kept,
+            &row_has_slack,
+            &mut perm,
+            &mut inv,
+            &Control::default(),
+        )
+        .unwrap();
+        assert_eq!(deferred, 1);
+        for i in 0..dim {
+            assert_eq!(perm[inv[i]], i);
+            assert_eq!(inv[perm[i]], i);
+        }
+        // Row r1 (vertex 5) must be placed strictly after its dense primal neighbor 3.
+        assert!(inv[5] > inv[3], "perm={perm:?} inv={inv:?}");
+        // Matched zero-slack rows (4, 7) and slacked row (6) remain ahead of dense tail.
+        assert!(inv[4] < inv[2]);
+        assert!(inv[6] < inv[2]);
+        assert!(inv[7] < inv[2]);
+    }
+
+    #[test]
+    fn augmented_kkt_dense_primal_equality_rows_avoid_reg_pivot_growth() {
+        // Construct an augmented system where m > 1.5 * n_kept triggers aggressive
+        // AMD dense deferral of primal columns `0..4`, while two zero-slack equality
+        // rows share a single sparse column and depend on the dense columns.
+        // Without prefix-matching repair, LDL^T hits an O(reg.dual) pivot and loses
+        // ~10 digits even with H = I.
+        let n_dense = 4usize;
+        let n_sparse = 12usize;
+        let n_cols = n_dense + n_sparse;
+        let m = 40usize; // m > 1.5 * n_cols triggers ordering.dense scaling
+        let mut start = vec![0usize];
+        let mut row = Vec::new();
+        let mut value = Vec::new();
+        // 4 dense primal columns touching all 40 rows.
+        for j in 0..n_dense {
+            for r in 0..m {
+                row.push(r as u32);
+                value.push(1.0 + 0.1 * ((j + r) % 7) as f64);
+            }
+            start.push(row.len());
+        }
+        // Sparse columns: col 4 touches rows 0 and 1 (creating k=2 > p=1 with
+        // dense cols 0..4), remaining sparse cols touch rows 2..m.
+        row.extend_from_slice(&[0, 1]);
+        value.extend_from_slice(&[1.0, 1.0]);
+        start.push(row.len());
+        for s in 1..n_sparse {
+            let r0 = (2 + (s - 1) * 3) % m;
+            let r1 = (r0 + 1) % m;
+            let r2 = (r0 + 2) % m;
+            let mut rs = [r0, r1, r2];
+            rs.sort_unstable();
+            for &r in &rs {
+                row.push(r as u32);
+                value.push(1.0);
+            }
+            start.push(row.len());
+        }
+        // Logical slacks on rows 2..m, leaving rows 0 and 1 as zero-slack equalities.
+        let logical_row: Vec<u32> = (2..m as u32).collect();
+        let n_total = n_cols + logical_row.len();
+        let csc = Csc {
+            rows: m,
+            cols: n_cols,
+            start: &start,
+            row: &row,
+            value: &value,
+        };
+        let b = vec![1.0; m];
+        let c = vec![0.5; n_total];
+        let lower = vec![0.0; n_total];
+        let upper = vec![f64::INFINITY; n_total];
+        let f = Form {
+            structural: csc,
+            logical_row: &logical_row,
+            b: &b,
+            c: &c,
+            lower: &lower,
+            upper: &upper,
+            offset: 0.0,
+        };
+        let ctl = Control::default();
+        let opt = KktOptions::default();
+        let mut kkt = AugmentedKkt::analyze(f, &opt, &ctl).unwrap();
+        let h = vec![1.0; n_total];
+        let reg = Reg {
+            primal: 1e-12,
+            dual: 1e-10,
+        };
+        let fstats = kkt.refactor(&h, reg, &ctl).unwrap();
+        assert_eq!(fstats.pivot_perturbations, 0);
+        let rx: Vec<f64> = (0..n_total)
+            .map(|j| ((j % 11) as f64 - 5.0) * 0.25)
+            .collect();
+        let ry: Vec<f64> = (0..m).map(|i| ((i % 9) as f64 - 4.0) * 0.5).collect();
+        let mut dx = vec![0.0; n_total];
+        let mut dy = vec![0.0; m];
+        let sstats = kkt.solve(&rx, &ry, &mut dx, &mut dy, &ctl).unwrap();
+        assert!(
+            sstats.max_residual <= 1e-12,
+            "expected accurate augmented solve, got residual={:e}",
+            sstats.max_residual
         );
     }
 }
