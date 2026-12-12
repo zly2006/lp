@@ -9,8 +9,8 @@ if [ "$#" -gt 1 ]; then
   echo "Usage: $0 [worktree-path]" >&2
   exit 2
 fi
-main_root="$(cd "$(git rev-parse --path-format=absolute --git-common-dir)/.." && pwd)"
 cd "${1:-$PWD}"
+main_root="$(cd "$(git rev-parse --path-format=absolute --git-common-dir)/.." && pwd)"
 root="$(git rev-parse --show-toplevel)"
 if [ "$root" = "$main_root" ]; then
   echo "ERROR: $root is the main checkout; only worktrees get a seeded target" >&2
