@@ -13,4 +13,5 @@
 ## 3. Git Conventions
 - Keep history clean and linear on `main` (group related changes into cohesive, well-scoped commits rather than fragmented WIP commits).
 - Always create commits with standard `git commit` (never low-level `git commit-tree`).
+- For every change verified by experiments to improve performance or behavior, document the root cause, key design summary, and concise before/after benchmark numbers in the commit message (without violating Section 1 privacy rules) so future agents and contributors can reuse the findings.
 - For parallel worktrees under `.worktrees/`, use `scripts/worktree_add.sh` (or `scripts/target_seed.sh`) to give each worktree its own CoW-seeded `target/` instead of creating extra `target_*` directories in the main checkout.
