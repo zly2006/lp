@@ -8,7 +8,8 @@
 
 - **[HiGHS](https://github.com/ERGO-Code/HiGHS)** (MIT License, ERGO-Code / University of Edinburgh):
   - Selected interior-point, KKT factorization, and crossover algorithms in `crates/zlp-ipm` (`barrier.rs`, `kkt.rs`, `crossover.rs`) are Rust ports adapted from HiGHS's **HiPO** and **IPX** engines (including blocked 2×2 Bunch–Kaufman regularization, `theta` damping, flop/nnz-scaled Gondzio MCC budgeting, `InverseSearch` basis repair, and fixed-slack dependency elimination).
-  - Several small unit-test LP fixtures in `crates/zlp-ipm` are derived from HiGHS's MIT-licensed test suite (`check/instances`).
+  - Selected dual simplex BFRT ratio-test and control heuristics in `crates/zlp-simplex` (`dual_row.rs`, `simplex.rs`) are Rust ports adapted from HiGHS's `HEkkDualRow` / `HEkk` / `HFactor`.
+  - Embedded unit-test LP fixtures (`SMALL_LP`, `AFIRO`) in `crates/zlp-ipm/src/lib.rs` are derived from HiGHS's MIT-licensed test suite (`check/instances`).
 - **[SoPlex](https://soplex.zib.de/)**, **[PaPILO](https://github.com/scipopt/papilo)**, and **[COIN-OR Clp](https://github.com/coin-or/Clp)**:
   - Engineering designs from these solvers informed our presolve reductions, postsolve restoration, and simplex numerical stability checks.
 - **[LLVM PassManager](https://llvm.org/docs/NewPassManager.html)**:
