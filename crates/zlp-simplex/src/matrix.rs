@@ -405,6 +405,15 @@ impl SparseMatrix {
         }
     }
 
+    /// Total nonbasic CSR entries across the active rows of `input`.
+    #[inline]
+    pub fn nonbasic_row_work(&self, input: &SparseVec) -> usize {
+        input.index[..input.count]
+            .iter()
+            .map(|&r| self.ar_ncount[r])
+            .sum()
+    }
+
     /// Estimate whether dense scatter + linear compaction is cheaper than
     /// sparse `touch_mark` tracking for `input^T * A_N`.
     #[inline]
