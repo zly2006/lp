@@ -6,6 +6,7 @@ edition = "2024"
 [features]
 default = []
 flamegraph = ["dep:pprof"]
+mem-telemetry = ["zlp-telemetry/mem-telemetry"]
 
 [[bin]]
 name = "zlp"
@@ -13,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 zlp-io = { path = "../crates/zlp-io" }
+zlp-telemetry = { path = "../crates/zlp-telemetry" }
 zlp-simplex = { path = "../crates/zlp-simplex" }
 zlp-ipm = { path = "../crates/zlp-ipm" }
 faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg", "rayon"] }

@@ -1,0 +1,15 @@
+[package]
+name = "zlp-telemetry"
+version = "0.1.0"
+edition = "2024"
+description = "Opt-in developer memory-locality, TLB, and hardware PMU performance telemetry"
+
+[features]
+default = []
+mem-telemetry = ["dep:perf-event2"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+perf-event2 = { version = "0.7.4", optional = true }
+
+[lints]
+workspace = true

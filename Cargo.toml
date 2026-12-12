@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/zlp-io",
     "crates/zlp-pass",
+    "crates/zlp-telemetry",
     "crates/zlp-simplex",
     "crates/zlp-ipm",
     "zlp",
