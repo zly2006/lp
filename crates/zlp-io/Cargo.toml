@@ -4,13 +4,14 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "LP model representation and MPS I/O (.mps, .mps.gz)"
 
 [dependencies]
-fast-float2 = "0.2"
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-memchr = "2"
-rustc-hash = "2"
+fast-float2.workspace = true
+flate2.workspace = true
+memchr.workspace = true
+rustc-hash.workspace = true
 
 [lints]
 workspace = true

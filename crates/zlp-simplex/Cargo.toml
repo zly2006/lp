@@ -4,12 +4,13 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Dual/primal simplex, incremental simplex, sparse LU factorization, scaling, and LP presolve"
 
 [dependencies]
-zlp-io = { path = "../zlp-io" }
-zlp-pass = { path = "../zlp-pass" }
-serde = { version = "1.0.229", features = ["derive"] }
+zlp-io.workspace = true
+zlp-pass.workspace = true
+serde.workspace = true
 
 [lints]
 workspace = true

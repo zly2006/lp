@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Opt-in developer memory-locality, TLB, and hardware PMU performance telemetry"
 
 [features]
@@ -11,7 +12,7 @@ default = []
 mem-telemetry = ["dep:perf-event2"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
-perf-event2 = { version = "0.7.4", optional = true }
+perf-event2 = { workspace = true, optional = true }
 
 [lints]
 workspace = true

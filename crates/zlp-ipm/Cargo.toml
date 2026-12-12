@@ -4,14 +4,15 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Interior-point barrier, KKT factorization, and crossover LP engine"
 
 [dependencies]
-zlp-simplex = { path = "../zlp-simplex" }
-faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg", "rayon"] }
-rayon = "1.12.0"
-serde = { version = "1.0.229", features = ["derive"] }
-crossbeam-queue = "0.3"
+zlp-simplex.workspace = true
+faer.workspace = true
+rayon.workspace = true
+serde.workspace = true
+crossbeam-queue.workspace = true
 
 [lints]
 workspace = true
