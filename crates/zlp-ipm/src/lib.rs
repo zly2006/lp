@@ -15,6 +15,14 @@ use zlp_simplex::simplex::{
     self, DualSimplexOptions, LpStatus, SimplexMethod, SolveResult, StallBailoutOptions,
 };
 
+/// Cap the global Rayon thread pool used by `zlp-ipm` / `faer` to `threads`, preventing
+/// cross-NUMA oversubscription on high-core hosts when `RAYON_NUM_THREADS` is not set.
+pub fn init_rayon_threads(threads: usize) {
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .build_global();
+}
+
 /// The IPM entry point preserves the existing LP result contract.
 /// `MemoryLimit` has no legacy `LpStatus` equivalent: it maps to NumericalError
 /// and is retained here rather than being misreported as a mathematical status.

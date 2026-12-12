@@ -6,8 +6,8 @@
 //! Newton right-hand sides use the signed saddle-point contract in `api`.
 
 use super::api::{
-    BarrierExit, BarrierStatus, Control, Form, Interior, IpmOptions, KktError, KktOptions,
-    NewtonSystem, Reg, Tolerances,
+    BarrierExit, BarrierStatus, Control, FactorStats, Form, Interior, IpmOptions, KktError,
+    KktOptions, NewtonSystem, Reg, Tolerances,
 };
 use super::kkt::{CsrMatrix, PARALLEL_SPMV_NNZ, spmv_row_tasks};
 use rayon::prelude::*;
@@ -48,6 +48,7 @@ unsafe impl Sync for SendMutF64 {}
 
 impl SendMutF64 {
     #[inline]
+    #[allow(clippy::mut_from_ref)]
     unsafe fn slice_mut(&self, start: usize, end: usize) -> &mut [f64] {
         debug_assert!(start <= end && end <= self.len);
         unsafe { std::slice::from_raw_parts_mut(self.ptr.add(start), end - start) }
@@ -483,16 +484,15 @@ fn solve_regularized<T>(
     h: &[f64],
     reg: &mut Reg,
     ctl: &Control<'_>,
-    mut solve: impl FnMut(&mut dyn NewtonSystem, Reg, Duration) -> Result<T, KktError>,
+    mut solve: impl FnMut(&mut dyn NewtonSystem, Reg, FactorStats) -> Result<T, KktError>,
 ) -> Result<(T, usize), KktError> {
     for attempt in 0..=MAX_FACTOR_RETRIES {
         if ctl.is_stopped() {
             return Err(KktError::Interrupted);
         }
-        let start = Instant::now();
         match kkt
             .refactor(h, *reg, ctl)
-            .and_then(|_| solve(kkt, *reg, start.elapsed()))
+            .and_then(|stats| solve(kkt, *reg, stats))
         {
             Err(e) if attempt < MAX_FACTOR_RETRIES && retry_regularization(reg, &e, attempt) => {}
             Ok(v) => return Ok((v, attempt)),
@@ -642,7 +642,81 @@ fn starting_point(
             v.iter().copied().fold(0.0_f64, f64::min)
         }
     };
-    let shift_slice = |v: &mut [f64], delta: f64| {
+    let sum_slice = |v: &[f64]| -> f64 {
+        if let Some(w) = par_workers(v.len(), threads) {
+            let chunk = vec_chunk(v.len(), w);
+            v.par_chunks(chunk).map(|c| c.iter().sum::<f64>()).sum()
+        } else {
+            v.iter().sum()
+        }
+    };
+    // Cap the global Mehrotra positivity shifts so a single huge bound or
+    // outlier one-sided reduced cost does not inflate every binary variable,
+    // while preserving exact Mehrotra shifts on moderate problems and lifting
+    // any still-violated component individually.
+    const MAX_GLOBAL_SHIFT: f64 = 4.0;
+    let primal_shift = (1.0 - 1.5 * min_zero(&p.sl).min(min_zero(&p.su))).min(MAX_GLOBAL_SHIFT);
+    let dual_shift = (1.0 - 1.5 * min_zero(&p.zl).min(min_zero(&p.zu))).min(MAX_GLOBAL_SHIFT);
+    let shift_primal = |v: &mut [f64]| {
+        if let Some(w) = par_workers(v.len(), threads) {
+            let chunk = vec_chunk(v.len(), w);
+            v.par_chunks_mut(chunk).for_each(|c| {
+                for x in c {
+                    let raw = *x;
+                    *x = (raw + primal_shift).max(1.0 + (-raw).clamp(0.0, 1e2) * 0.5);
+                }
+            });
+        } else {
+            for x in v {
+                let raw = *x;
+                *x = (raw + primal_shift).max(1.0 + (-raw).clamp(0.0, 1e2) * 0.5);
+            }
+        }
+    };
+    shift_primal(&mut p.sl);
+    shift_primal(&mut p.su);
+    // Scale dual shift inversely for columns with huge finite slacks (> 1e3)
+    // so `s_j * z_j` stays O(1) without breaking `zl - zu = reduced` on boxes.
+    let dual_scale_for = |j: usize| -> f64 {
+        let mut s_max = 1.0_f64;
+        if f.lower[j].is_finite() {
+            s_max = s_max.max(p.x[j] - f.lower[j]);
+        }
+        if f.upper[j].is_finite() {
+            s_max = s_max.max(f.upper[j] - p.x[j]);
+        }
+        if s_max > 1e3 {
+            (1.0 / s_max).max(1e-6)
+        } else {
+            1.0
+        }
+    };
+    let shift_dual_init = |z: &mut [f64], idx: &[usize]| {
+        if let Some(w) = par_workers(z.len(), threads) {
+            let chunk = vec_chunk(z.len(), w);
+            z.par_chunks_mut(chunk)
+                .zip(idx.par_chunks(chunk))
+                .for_each(|(zc, ic)| {
+                    for (zv, &j) in zc.iter_mut().zip(ic) {
+                        let d = dual_shift * dual_scale_for(j);
+                        *zv = (*zv + d).max(d);
+                    }
+                });
+        } else {
+            for (zv, &j) in z.iter_mut().zip(idx) {
+                let d = dual_shift * dual_scale_for(j);
+                *zv = (*zv + d).max(d);
+            }
+        }
+    };
+    shift_dual_init(&mut p.zl, &bounds.lower);
+    shift_dual_init(&mut p.zu, &bounds.upper);
+    let sum_s = 1.0 + sum_slice(&p.sl) + sum_slice(&p.su);
+    let sum_z = 1.0 + sum_slice(&p.zl) + sum_slice(&p.zu);
+    let products = 1.0 + dot_par(&p.sl, &p.zl, threads) + dot_par(&p.su, &p.zu, threads);
+    let bal_s = (0.5 * products / sum_z).min(MAX_GLOBAL_SHIFT);
+    let bal_z = (0.5 * products / sum_s).min(MAX_GLOBAL_SHIFT);
+    let add_const = |v: &mut [f64], delta: f64| {
         if let Some(w) = par_workers(v.len(), threads) {
             let chunk = vec_chunk(v.len(), w);
             v.par_chunks_mut(chunk).for_each(|c| {
@@ -656,28 +730,26 @@ fn starting_point(
             }
         }
     };
-    let sum_slice = |v: &[f64]| -> f64 {
-        if let Some(w) = par_workers(v.len(), threads) {
-            let chunk = vec_chunk(v.len(), w);
-            v.par_chunks(chunk).map(|c| c.iter().sum::<f64>()).sum()
+    add_const(&mut p.sl, bal_s);
+    add_const(&mut p.su, bal_s);
+    let add_dual_bal = |z: &mut [f64], idx: &[usize]| {
+        if let Some(w) = par_workers(z.len(), threads) {
+            let chunk = vec_chunk(z.len(), w);
+            z.par_chunks_mut(chunk)
+                .zip(idx.par_chunks(chunk))
+                .for_each(|(zc, ic)| {
+                    for (zv, &j) in zc.iter_mut().zip(ic) {
+                        *zv += bal_z * dual_scale_for(j);
+                    }
+                });
         } else {
-            v.iter().sum()
+            for (zv, &j) in z.iter_mut().zip(idx) {
+                *zv += bal_z * dual_scale_for(j);
+            }
         }
     };
-    // Use one shift across both sides, as in HiPO/IPX.
-    let primal_shift = 1.0 - 1.5 * min_zero(&p.sl).min(min_zero(&p.su));
-    let dual_shift = 1.0 - 1.5 * min_zero(&p.zl).min(min_zero(&p.zu));
-    shift_slice(&mut p.sl, primal_shift);
-    shift_slice(&mut p.su, primal_shift);
-    shift_slice(&mut p.zl, dual_shift);
-    shift_slice(&mut p.zu, dual_shift);
-    let sum_s = 1.0 + sum_slice(&p.sl) + sum_slice(&p.su);
-    let sum_z = 1.0 + sum_slice(&p.zl) + sum_slice(&p.zu);
-    let products = 1.0 + dot_par(&p.sl, &p.zl, threads) + dot_par(&p.su, &p.zu, threads);
-    shift_slice(&mut p.sl, 0.5 * products / sum_z);
-    shift_slice(&mut p.su, 0.5 * products / sum_z);
-    shift_slice(&mut p.zl, 0.5 * products / sum_s);
-    shift_slice(&mut p.zu, 0.5 * products / sum_s);
+    add_dual_bal(&mut p.zl, &bounds.lower);
+    add_dual_bal(&mut p.zu, &bounds.upper);
     if !usable_par(p, threads) {
         return Err(KktError::InaccurateSolve {
             residual: f64::INFINITY,
@@ -737,7 +809,7 @@ impl Residuals {
         p: &Interior,
         csr: Option<&CsrMatrix>,
         par_rb: &mut Vec<Vec<f64>>,
-        mut aty_out: Option<&mut [f64]>,
+        aty_out: Option<&mut [f64]>,
         threads: usize,
     ) {
         multiply_par_buf(f, &p.x, &mut self.rb, csr, par_rb, threads);
@@ -756,7 +828,7 @@ impl Residuals {
                 *v = b - *v;
             }
         }
-        let aty_slice: &[f64] = if let Some(buf) = aty_out.as_deref_mut() {
+        let aty_slice: &[f64] = if let Some(buf) = aty_out {
             transpose_par(f, &p.y, buf, threads);
             buf
         } else {
@@ -1621,6 +1693,14 @@ impl Refinement {
             if omega <= ref_tol || pass == max_steps {
                 break;
             }
+            // If refinement has already reached an acceptable backward error and
+            // is making less than 2x progress, stop rather than spending extra
+            // triangular solves and 6-block SpMVs at the conditioning floor.
+            // Preserve full refinement passes when the caller requests strict
+            // `ref_tol < 1e-10` (e.g. tight-tolerance or nearly-dependent LPs).
+            if pass > 0 && ref_tol >= 1e-10 && omega > 0.5 * previous && omega <= inaccurate_tol {
+                break;
+            }
             previous = omega;
             self.defect
                 .solve(bounds, p, &mut self.rx, &mut self.candidate, kkt, ctl)?;
@@ -1708,13 +1788,13 @@ impl Blocker {
             .mul_add(self.partner_delta, self.partner)
             .max(0.0);
         // Leave a small share of the predicted mean product at the blocker.
-        // Limit the backoff to 10%, even if both sides hit the same bound.
+        // Limit the backoff to 5%, even if both sides hit the same bound.
         let backoff = if target == 0.0 {
             1e-8
         } else if partner == 0.0 {
-            0.1
+            0.05
         } else {
-            (target / self.value / partner).clamp(1e-8, 0.1)
+            (target / self.value / partner).clamp(1e-8, 0.05)
         };
         self.alpha * (1.0 - backoff)
     }
@@ -1834,9 +1914,8 @@ fn centrality_rhs_par(
     }
 }
 
-/// Use elapsed backend times since NewtonSystem exposes neither factor flops
-/// nor sparse operation counts. The measured ratio already includes the
-/// difference in factor/solve throughput estimated by HiPO's BLAS coefficient.
+/// Legacy wall-clock helper retained for unit-test coverage.
+#[cfg(test)]
 fn corrector_budget(factor: Duration, solve: Duration, refinements: usize, limit: usize) -> usize {
     if limit == 0 {
         return 0;
@@ -1848,6 +1927,29 @@ fn corrector_budget(factor: Duration, solve: Duration, refinements: usize, limit
     ((ratio / (1.0 + refinements as f64 / 2.0) - 1.0).floor() as usize).clamp(1, limit)
 }
 
+/// Deterministic Gondzio MCC budget derived from factor column density rather
+/// than wall-clock timings. Supernodal factorization cost scales roughly as
+/// `nnz_l * (nnz_l / dim)` while triangular solves are `O(nnz_l)`, so the
+/// average nonzeros per column of `L` tracks the factor/solve cost ratio.
+/// For default `limit >= 4` on moderately dense factors (`avg_col >= 16`),
+/// allow up to 6 cheap correctors since each factorization costs 6x–20x a
+/// triangular solve.
+fn deterministic_corrector_budget(stats: FactorStats, dim: usize, limit: usize) -> usize {
+    if limit == 0 {
+        return 0;
+    }
+    if stats.nnz_l == 0 || dim == 0 {
+        return limit;
+    }
+    let avg_col = stats.nnz_l as f64 / dim as f64;
+    let effective_limit = if limit >= 4 && avg_col >= 16.0 {
+        limit.max(6)
+    } else {
+        limit
+    };
+    ((avg_col / 3.5).floor() as usize).clamp(1, effective_limit)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn correctors(
     equations: &NewtonEquations<'_>,
@@ -1857,6 +1959,8 @@ fn correctors(
     rhs: &mut NewtonRhs,
     target: f64,
     budget: usize,
+    res_scale: f64,
+    tol_min: f64,
     ref_tol: f64,
     inaccurate_tol: f64,
     kkt: &mut dyn NewtonSystem,
@@ -1874,9 +1978,11 @@ fn correctors(
         // A short blocked step can leave much larger products than sigma*mu.
         // Measure the neighborhood at the feasible step before looking ahead.
         let target = target.max(0.1 * trial_mu_par(p, d, ap, ad, threads));
-        // Probe a quarter step beyond the current blocker. Only a measured
-        // improvement in the feasible boundary can accept this correction.
-        let (tp, td) = ((ap + 0.25).min(1.0), (ad + 0.25).min(1.0));
+        // Adaptive lookahead beyond the current blocker: avoid huge overshoots
+        // when `ap` or `ad` is tiny, while probing smoothly up to +0.25 when
+        // taking moderate steps.
+        let lookahead = |a: f64| (a + (0.25 * a + 0.08).clamp(0.08, 0.25)).min(1.0);
+        let (tp, td) = (lookahead(ap), lookahead(ad));
         centrality_rhs_par(
             &p.sl,
             &p.zl,
@@ -1899,32 +2005,86 @@ fn correctors(
             &mut rhs.cu,
             threads,
         );
-        // Optional Gondzio centrality correctors are line-searched; accept pass-0
-        // whenever backward error <= corr_tol and cap rescue refinement to 1 pass.
-        let corr_steps = equations.options.max_refinement_steps.min(1);
-        match refinement.direction_with_steps(
-            equations,
-            rhs,
-            correction,
-            kkt,
-            ctl,
-            corr_steps,
-            ref_tol.max(1e-9),
-            inaccurate_tol,
-        ) {
-            // This solve is optional. The accepted predictor-corrector direction
-            // still uses the current factors and satisfies the linear equations.
-            Err(KktError::InaccurateSolve { .. }) => break,
-            result => {
-                result?;
+        // Optional Gondzio centrality correctors only perturb complementarity
+        // (`rb = rc = rl = ru = 0`) and are line-searched on step-size gain.
+        // On standard-tolerance LPs (`tol_min >= 1e-8`) with normal
+        // regularization (`< 1e-6`), skip the expensive 6-block residual SpMV
+        // and iterative refinement on MCC—a single triangular solve plus
+        // finiteness and magnitude-ratio guards is 2-3x faster per corrector.
+        // Keep the backward-error check for tight-tolerance solves or under
+        // emergency regularization (`>= 1e-6`).
+        let fast_mcc = tol_min >= 1e-8 && equations.reg.primal < 1e-6 && equations.reg.dual < 1e-6;
+        if fast_mcc {
+            match rhs.solve(
+                equations.bounds,
+                p,
+                &mut refinement.rx,
+                correction,
+                kkt,
+                ctl,
+            ) {
+                Err(KktError::InaccurateSolve { .. }) => break,
+                result => {
+                    result?;
+                }
+            }
+            if !(finite_par(&correction.x, threads)
+                && finite_par(&correction.y, threads)
+                && finite_par(&correction.sl, threads)
+                && finite_par(&correction.su, threads)
+                && finite_par(&correction.zl, threads)
+                && finite_par(&correction.zu, threads))
+            {
+                break;
+            }
+            let cx = norm_par(&correction.x, threads);
+            let cy = norm_par(&correction.y, threads);
+            let dx_lim = 1e4 * (1.0 + norm_par(&d.x, threads));
+            let dy_lim = 1e4 * (1.0 + norm_par(&d.y, threads));
+            if cx > dx_lim || cy > dy_lim {
+                break;
+            }
+        } else {
+            let corr_steps = equations.options.max_refinement_steps.min(1);
+            let tol_cap = if tol_min < 1e-8 {
+                (tol_min * 1e3).max(inaccurate_tol)
+            } else {
+                1e-3
+            };
+            let corr_inacc_tol = inaccurate_tol
+                .max((res_scale * 0.1).clamp(1e-4, 1e-3))
+                .min(tol_cap);
+            let corr_ref_tol = ref_tol
+                .max(if tol_min < 1e-8 {
+                    (res_scale * 0.01).clamp(1e-7, 1e-5)
+                } else {
+                    1e-4
+                })
+                .min(corr_inacc_tol);
+            match refinement.direction_with_steps(
+                equations,
+                rhs,
+                correction,
+                kkt,
+                ctl,
+                corr_steps,
+                corr_ref_tol,
+                corr_inacc_tol,
+            ) {
+                // This solve is optional. The accepted predictor-corrector direction
+                // still uses the current factors and satisfies the linear equations.
+                Err(KktError::InaccurateSolve { .. }) => break,
+                result => {
+                    result?;
+                }
             }
         }
-        // Evaluate all 5 candidate weights in a single fused scan over each vector.
-        let weights = [1.0, 0.75, 0.5, 0.25, ap * ad];
-        let (mut cp_all, mut cd_all) = ([1.0_f64; 5], [1.0_f64; 5]);
-        let scan_slice = |v: &[f64], dv: &[f64], dc: &[f64], alphas: &mut [f64; 5]| {
+        // Evaluate all 6 candidate weights in a single fused scan over each vector.
+        let weights = [1.0, 0.75, 0.5, 0.25, 0.1, ap * ad];
+        let (mut cp_all, mut cd_all) = ([1.0_f64; 6], [1.0_f64; 6]);
+        let scan_slice = |v: &[f64], dv: &[f64], dc: &[f64], alphas: &mut [f64; 6]| {
             for ((&v, &dv), &dc) in v.iter().zip(dv).zip(dc) {
-                for idx in 0..5 {
+                for idx in 0..6 {
                     let step = weights[idx].mul_add(dc, dv);
                     if -alphas[idx] * step > v {
                         alphas[idx] = -v / step;
@@ -1932,7 +2092,7 @@ fn correctors(
                 }
             }
         };
-        let fused_scan = |v: &[f64], dv: &[f64], dc: &[f64], alphas: &mut [f64; 5]| {
+        let fused_scan = |v: &[f64], dv: &[f64], dc: &[f64], alphas: &mut [f64; 6]| {
             if let Some(w) = par_workers(v.len(), threads) {
                 let chunk = vec_chunk(v.len(), w);
                 let loc = v
@@ -1940,15 +2100,15 @@ fn correctors(
                     .zip(dv.par_chunks(chunk))
                     .zip(dc.par_chunks(chunk))
                     .map(|((vc, dvc), dcc)| {
-                        let mut a = [1.0_f64; 5];
+                        let mut a = [1.0_f64; 6];
                         scan_slice(vc, dvc, dcc, &mut a);
                         a
                     })
                     .reduce(
-                        || [1.0_f64; 5],
+                        || [1.0_f64; 6],
                         |a, b| std::array::from_fn(|i| a[i].min(b[i])),
                     );
-                for i in 0..5 {
+                for i in 0..6 {
                     alphas[i] = alphas[i].min(loc[i]);
                 }
             } else {
@@ -1975,7 +2135,14 @@ fn correctors(
             break;
         }
         add_interior_par(d, correction, wp, wd, threads);
+        let good_gain = best_ap >= ap + 0.01
+            || best_ad >= ad + 0.01
+            || best_ap >= 1.05 * ap
+            || best_ad >= 1.05 * ad;
         (ap, ad) = (best_ap, best_ad);
+        if !good_gain {
+            break;
+        }
     }
     Ok(())
 }
@@ -2434,8 +2601,9 @@ impl StepWork {
         &mut self,
         equations: &NewtonEquations<'_>,
         r: &Residuals,
-        factor_time: Duration,
+        factor_stats: FactorStats,
         feasible: bool,
+        tol_min: f64,
         cert_tol: f64,
         ref_tol: f64,
         inaccurate_tol: f64,
@@ -2451,14 +2619,20 @@ impl StepWork {
             refinement,
             scales,
         } = self;
-        let NewtonEquations {
-            f,
-            bounds,
-            p,
-            options,
-            ..
-        } = *equations;
+        let NewtonEquations { f, bounds, p, .. } = *equations;
         let threads = ctl.threads;
+        // Scale outer refinement target with current iterate accuracy and
+        // caller tolerance: early iterations do not need 1e-12 backward error
+        // when residuals are 1e-2, while late iterations refine to 1e-9 (10x
+        // tighter than 1e-8) and tight-tolerance solves keep full `ref_tol`.
+        let res_max = r.primal.max(r.dual).max(r.gap);
+        let eff_ref_tol = if tol_min < 1e-8 {
+            ref_tol
+        } else if res_max > 1e-3 {
+            ref_tol.max(1e-8)
+        } else {
+            ref_tol.max(1e-9)
+        };
         rhs.set_linear(r, threads);
         let recenter = stalled_steps == RECENTER_AFTER;
         let center = if recenter { 0.5 * r.mu } else { 0.0 };
@@ -2479,8 +2653,7 @@ impl StepWork {
                 }
             }
         }
-        let affine_time =
-            refinement.direction(equations, rhs, d, kkt, ctl, ref_tol, inaccurate_tol)?;
+        refinement.direction(equations, rhs, d, kkt, ctl, eff_ref_tol, inaccurate_tol)?;
         if feasible
             && dual_certificate(
                 f,
@@ -2502,6 +2675,8 @@ impl StepWork {
         }
         let (bp, bd) = blockers_par(p, d, threads);
         // Zero mu is possible when every product underflows in a degenerate tail.
+        // Allow stronger centering (up to 0.85) when the affine step is heavily
+        // blocked, and tighter reduction (down to 1e-5) for fast tail convergence.
         let sigma = if r.mu > 0.0 {
             (trial_mu_par(p, d, bp.alpha, bd.alpha, threads) / r.mu)
                 .powi(3)
@@ -2527,15 +2702,16 @@ impl StepWork {
                 }
             }
         }
-        // Keep the affine predictor in the spare direction. On a stall, the
-        // quadratic correction can shorten both steps without reducing mu.
-        // In that case take the undominated predictor into the MCC search.
+        // Keep the affine predictor in the spare direction. On a stall (or if
+        // the quadratic Mehrotra term catastrophically collapses both steps),
+        // take the undominated predictor into the MCC search.
         std::mem::swap(d, trial);
-        let corrector_time =
-            refinement.direction(equations, rhs, d, kkt, ctl, ref_tol, inaccurate_tol)?;
-        if stalled_steps >= 2 {
+        refinement.direction(equations, rhs, d, kkt, ctl, eff_ref_tol, inaccurate_tol)?;
+        {
             let (cp, cd) = blockers_par(p, d, threads);
-            if bp.alpha >= cp.alpha
+            let catastrophic = cp.alpha < 0.15 * bp.alpha && cd.alpha < 0.15 * bd.alpha;
+            if (stalled_steps >= 2 || catastrophic)
+                && bp.alpha >= cp.alpha
                 && bd.alpha >= cd.alpha
                 && trial_mu_par(p, trial, bp.alpha, bd.alpha, threads)
                     < trial_mu_par(p, d, cp.alpha, cd.alpha, threads)
@@ -2543,12 +2719,12 @@ impl StepWork {
                 std::mem::swap(d, trial);
             }
         }
-        let mut budget = corrector_budget(
-            factor_time,
-            (affine_time + corrector_time) / 2,
-            options.max_refinement_steps,
-            max_correctors,
-        );
+        let dim = if factor_stats.used_augmented {
+            f.num_rows() + f.num_vars()
+        } else {
+            f.num_rows()
+        };
+        let mut budget = deterministic_corrector_budget(factor_stats, dim, max_correctors);
         // A second cheap RHS can recover a blocked step before paying for
         // another factorization. Respect the caller's correction limit.
         if stalled_steps >= 2 {
@@ -2563,7 +2739,9 @@ impl StepWork {
                 rhs,
                 target,
                 budget,
-                ref_tol,
+                r.primal.max(r.dual),
+                tol_min,
+                eff_ref_tol,
                 inaccurate_tol,
                 kkt,
                 ctl,
@@ -2649,12 +2827,13 @@ pub fn run_barrier(
     let (mut dt_eval, mut dt_cert, mut dt_step, mut dt_upd) = (0.0, 0.0, 0.0, 0.0);
     let (mut best_score, mut progress_score, mut last_progress) = (f64::INFINITY, f64::INFINITY, 0);
     let mut crossover_window = CrossoverWindow::default();
-    let (mut previous_reg, mut prev_retried, mut initial_mu) = (
+    let (mut previous_reg, mut reg_hold, mut reg_cooldown, mut initial_mu) = (
         Reg {
             primal: 0.0,
             dual: 0.0,
         },
-        false,
+        0usize,
+        1usize,
         0.0,
     );
     // The original-unit crossover check needs 8 digits; pure interior solves
@@ -2668,6 +2847,7 @@ pub fn run_barrier(
     } else {
         opts.tol
     };
+    let tol_min = tol.primal_tol.min(tol.dual_tol).min(tol.gap_tol);
     let cert_tol = tol.primal_tol.min(tol.dual_tol) * 0.1;
     let ref_tol = if opts.run_crossover {
         opts.kkt.refinement_tol
@@ -2750,7 +2930,14 @@ pub fn run_barrier(
         if iteration == opts.max_iter {
             break BarrierStatus::MaxIterations;
         }
-        if crossover_window.stalled(&r, opts, score)
+        let stalled = iteration - last_progress;
+        let reg_limited_ready = opts.run_crossover
+            && r.mu < 1e-8
+            && r.primal <= opts.tol.primal_tol
+            && r.dual <= opts.tol.dual_tol
+            && r.gap <= opts.tol.gap_tol
+            && (previous_reg.primal >= 1e-7 || previous_reg.dual >= 1e-7 || stalled >= 1);
+        if (crossover_window.stalled(&r, opts, score) || reg_limited_ready)
             && ready_after_dropping(
                 f,
                 &bounds,
@@ -2775,7 +2962,6 @@ pub fn run_barrier(
                 ctl.threads,
             );
         }
-        let stalled = iteration - last_progress;
         if stalled >= 25 {
             break BarrierStatus::Stalled;
         }
@@ -2797,9 +2983,16 @@ pub fn run_barrier(
             feasible =
                 primal_feasible_par(f, &bounds, &p.x, &r.rb, opts.tol.primal_tol, ctl.threads);
         }
-        let mut reg = regularization(&r, initial_mu, previous_reg, prev_retried, &p.y);
+        // Hold escalated regularization during the cooldown window (unless the
+        // shift is huge > 1e-6, which must still decay promptly so residuals
+        // can reach 1e-8). This eliminates the every-other-iteration retry
+        // sawtooth on ill-conditioned late-barrier systems.
+        let keep_floor = reg_hold > 0 && previous_reg.primal <= 1e-6 && previous_reg.dual <= 1e-6;
+        let mut reg = regularization(&r, initial_mu, previous_reg, keep_floor, &p.y);
+        let decayed_after_hold =
+            !keep_floor && (reg.primal < previous_reg.primal || reg.dual < previous_reg.dual);
         let t_st = Instant::now();
-        let step = solve_regularized(kkt, &h, &mut reg, ctl, |kkt, reg, factor_time| {
+        let step = solve_regularized(kkt, &h, &mut reg, ctl, |kkt, reg, factor_stats| {
             work.compute(
                 &NewtonEquations {
                     f,
@@ -2809,8 +3002,9 @@ pub fn run_barrier(
                     options: &opts.kkt,
                 },
                 &r,
-                factor_time,
+                factor_stats,
                 feasible,
+                tol_min,
                 cert_tol,
                 ref_tol,
                 inaccurate_tol,
@@ -2823,7 +3017,20 @@ pub fn run_barrier(
         dt_step += t_st.elapsed().as_secs_f64();
         match step {
             Ok((true, _)) => break BarrierStatus::DualInfeasible,
-            Ok((false, attempts)) => (previous_reg, prev_retried) = (reg, attempts > 0),
+            Ok((false, attempts)) => {
+                if attempts > 0 {
+                    if decayed_after_hold {
+                        reg_cooldown = (reg_cooldown * 2).clamp(2, 8);
+                    }
+                    reg_hold = reg_cooldown;
+                } else {
+                    if decayed_after_hold {
+                        reg_cooldown = 1;
+                    }
+                    reg_hold = reg_hold.saturating_sub(1);
+                }
+                previous_reg = reg;
+            }
             Err(e) => break error_status(e, ctl),
         }
         let t_u = Instant::now();

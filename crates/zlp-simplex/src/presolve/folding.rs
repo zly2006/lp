@@ -129,24 +129,26 @@ pub(super) fn fold(model: &LpModel, deadline: Option<Instant>) -> Option<FoldedM
     if expired(deadline) {
         return None;
     }
-    let nnz = model.a_value.len();
-    // Skip equitable folding on large dense matrices where refinement
-    // pushes and sorts millions of dense edge signatures before failing.
-    if nnz > 500_000 {
-        let avg_row_deg = nnz / model.num_row.max(1);
-        let avg_col_deg = nnz / model.num_col.max(1);
-        if model.num_row < 2000 || avg_row_deg > 128 || avg_col_deg > 128 {
-            return None;
-        }
-    }
-    // Partition columns first (including exact column degree, which every
-    // equitable partition preserves) so non-symmetric models bail out before
-    // partitioning rows or constructing RowCsr.
+    // Every equitable partition preserves each column's exact degree and exact
+    // incident coefficient multiset. Partition columns first (including the
+    // order-independent 128-bit multiset digest of column values) so asymmetric
+    // dense models bail out in one linear scan before allocating `RowCsr`.
     let max_columns = model.num_col * 3 / 4;
     let columns = Partition::new(
         (0..model.num_col).map(|c| {
+            let beg = model.a_start[c];
+            let end = model.a_start[c + 1];
+            let mut h1 = 0u64;
+            let mut h2 = 0u64;
+            for &v in &model.a_value[beg..end] {
+                let bits = v.to_bits();
+                h1 = h1.wrapping_add(splitmix64(bits));
+                h2 ^= splitmix64(bits.rotate_left(17));
+            }
             (
-                model.a_start[c + 1] - model.a_start[c],
+                end - beg,
+                h1,
+                h2,
                 model.col_lb[c].to_bits(),
                 model.col_ub[c].to_bits(),
                 model.col_cost[c].to_bits(),
@@ -158,19 +160,54 @@ pub(super) fn fold(model: &LpModel, deadline: Option<Instant>) -> Option<FoldedM
     if columns.count() > max_columns {
         return None;
     }
+
+    let row_entries = RowCsr::from_model(model, deadline)?;
     let rows = Partition::new(
-        model
-            .row_lb
-            .iter()
-            .zip(&model.row_ub)
-            .map(|(&lb, &ub)| (lb.to_bits(), ub.to_bits())),
+        (0..model.num_row).map(|r| {
+            let beg = row_entries.start[r];
+            let end = row_entries.start[r + 1];
+            let mut h1 = 0u64;
+            let mut h2 = 0u64;
+            for &v in &row_entries.val[beg..end] {
+                let bits = v.to_bits();
+                h1 = h1.wrapping_add(splitmix64(bits));
+                h2 ^= splitmix64(bits.rotate_left(17));
+            }
+            (
+                end - beg,
+                h1,
+                h2,
+                model.row_lb[r].to_bits(),
+                model.row_ub[r].to_bits(),
+            )
+        }),
         deadline,
     )?;
 
-    let row_entries = RowCsr::from_model(model, deadline)?;
-
     let (rows, columns) = refine(model, &row_entries, rows, columns, max_columns, deadline)?;
     build_folded_model(model, &row_entries, rows, columns, deadline)
+}
+
+#[derive(Clone, Copy)]
+struct NodeSig {
+    len: u32,
+    uniform: bool,
+    first: u64,
+    hash1: u64,
+    hash2: u64,
+}
+
+impl Default for NodeSig {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            len: 0,
+            uniform: true,
+            first: 0,
+            hash1: 0,
+            hash2: 0,
+        }
+    }
 }
 
 fn refine(
@@ -181,6 +218,7 @@ fn refine(
     max_columns: usize,
     deadline: Option<Instant>,
 ) -> Option<(Partition, Partition)> {
+    let num_nodes = model.num_row + model.num_col;
     let mut groups = vec![Vec::new(); rows.count() + columns.count()];
     let mut column_groups = columns.count();
     let mut color = rows.colors;
@@ -190,21 +228,33 @@ fn refine(
             .into_iter()
             .map(|c| c + groups.len() - column_groups),
     );
-    let mut positions = vec![0; color.len()];
+    let mut positions = vec![0; num_nodes];
     for (node, &group) in color.iter().enumerate() {
         positions[node] = groups[group].len();
         groups[group].push(node);
     }
-    let mut pending: VecDeque<usize> = (0..groups.len()).collect();
+    // Seed pending splitters smallest-first so asymmetric graphs fracture
+    // cheaply without scanning giant splitters first.
+    let mut initial_splitters: Vec<usize> = (0..groups.len()).collect();
+    initial_splitters.sort_unstable_by_key(|&g| (groups[g].len(), g));
+    let mut pending: VecDeque<usize> = initial_splitters.into();
     let mut queued = vec![true; groups.len()];
-    let mut signatures = vec![Vec::<u64>::new(); color.len()];
-    let mut sig_hash1 = vec![0u64; color.len()];
-    let mut sig_hash2 = vec![0u64; color.len()];
+    // Uniform-value fast path packed into one cache-friendly `NodeSig` per node:
+    // when all edges from a splitter into `node` carry the exact same coefficient
+    // bit pattern (common on 0-1 / unit-coeff blocks), represent the multiset as
+    // `(len, first)` with zero Vec pushes or sorting. Materialize `signatures[node]`
+    // lazily only when a second distinct coefficient value arrives.
+    let mut sigs = vec![NodeSig::default(); num_nodes];
+    let mut signatures = vec![Vec::<u64>::new(); num_nodes];
     let mut touched = Vec::new();
+    let mut touched_keys: Vec<(u32, u32, u64, u64, u32)> = Vec::new();
     let mut new_groups = Vec::new();
-    // Deterministic linear work cap so non-foldable large graphs abort early
-    // instead of spending O(nnz log n) sorting multiset signatures.
-    let work_budget = model.a_value.len().saturating_mul(8).max(2_000_000);
+    // Generous Hopcroft refinement cap (`O(nnz * log V)`) for genuinely
+    // symmetric models, with an earlier bailout once over half the columns have
+    // already fractured into distinct classes.
+    let nnz = model.a_value.len();
+    let fractured_budget = nnz.saturating_mul(6).max(2_000_000);
+    let max_work_budget = nnz.saturating_mul(32).max(8_000_000);
     let mut work = 0usize;
 
     while let Some(splitter) = pending.pop_front() {
@@ -213,13 +263,34 @@ fn refine(
         }
         queued[splitter] = false;
         let mut add_edge = |node: usize, value: f64| {
-            let bits = value.to_bits();
-            if signatures[node].is_empty() {
-                touched.push(node);
+            // A singleton class can never split; skip all signature work.
+            if groups[color[node]].len() <= 1 {
+                return;
             }
-            signatures[node].push(bits);
-            sig_hash1[node] = sig_hash1[node].wrapping_add(splitmix64(bits));
-            sig_hash2[node] ^= splitmix64(bits.rotate_left(17));
+            let bits = value.to_bits();
+            let s = &mut sigs[node];
+            let len = s.len;
+            if len == 0 {
+                touched.push(node);
+                s.first = bits;
+                s.uniform = true;
+            } else if s.uniform && bits != s.first {
+                s.uniform = false;
+                let sig = &mut signatures[node];
+                sig.reserve(len as usize + 1);
+                sig.resize(len as usize, s.first);
+                sig.push(bits);
+            } else if !s.uniform {
+                signatures[node].push(bits);
+            }
+            s.len = len + 1;
+            s.hash1 = s.hash1.wrapping_add(splitmix64(bits));
+            s.hash2 ^= splitmix64(bits.rotate_left(17));
+        };
+        let work_limit = if column_groups > model.num_col / 2 {
+            fractured_budget
+        } else {
+            max_work_budget
         };
         for (i, &node) in groups[splitter].iter().enumerate() {
             if i % 256 == 0 && expired(deadline) {
@@ -229,7 +300,7 @@ fn refine(
                 let beg = row_entries.start[node];
                 let end = row_entries.start[node + 1];
                 work = work.saturating_add(end - beg);
-                if work > work_budget {
+                if work > work_limit {
                     return None;
                 }
                 for p in beg..end {
@@ -243,7 +314,7 @@ fn refine(
                 let beg = model.a_start[c];
                 let end = model.a_start[c + 1];
                 work = work.saturating_add(end - beg);
-                if work > work_budget {
+                if work > work_limit {
                     return None;
                 }
                 for k in beg..end {
@@ -251,56 +322,79 @@ fn refine(
                 }
             }
         }
-        touched.sort_unstable_by_key(|&node| {
-            (
-                color[node],
-                signatures[node].len(),
-                sig_hash1[node],
-                sig_hash2[node],
-            )
-        });
-        // Only sort multiset signatures inside buckets with >1 node that share
-        // (color, len, hash1, hash2), preserving exact multiset equality even
-        // under a hypothetical 128-bit hash collision.
+        if touched.is_empty() {
+            continue;
+        }
+        touched_keys.clear();
+        touched_keys.reserve(touched.len());
+        for &node in &touched {
+            let s = sigs[node];
+            touched_keys.push((color[node] as u32, s.len, s.hash1, s.hash2, node as u32));
+        }
+        touched_keys.sort_unstable();
+        touched.clear();
+        for &(_, _, _, _, node) in &touched_keys {
+            touched.push(node as usize);
+        }
+        // Only sort non-uniform multiset signatures inside buckets with >1 node
+        // sharing `(color, len, hash1, hash2)`, preserving exact multiset
+        // equality even under a hypothetical 128-bit hash collision.
         let mut bstart = 0;
         while bstart < touched.len() {
-            let n0 = touched[bstart];
-            let key0 = (
-                color[n0],
-                signatures[n0].len(),
-                sig_hash1[n0],
-                sig_hash2[n0],
-            );
-            let blen = touched[bstart..].partition_point(|&node| {
-                (
-                    color[node],
-                    signatures[node].len(),
-                    sig_hash1[node],
-                    sig_hash2[node],
-                ) == key0
-            });
+            let k0 = touched_keys[bstart];
+            let key0 = (k0.0, k0.1, k0.2, k0.3);
+            let mut bend = bstart + 1;
+            while bend < touched.len() {
+                let kb = touched_keys[bend];
+                if (kb.0, kb.1, kb.2, kb.3) != key0 {
+                    break;
+                }
+                bend += 1;
+            }
+            let blen = bend - bstart;
             if blen > 1 {
-                let bucket = &mut touched[bstart..bstart + blen];
+                let bucket = &mut touched[bstart..bend];
+                let mut any_non_uniform = false;
                 for (i, &node) in bucket.iter().enumerate() {
                     if i % 256 == 0 && expired(deadline) {
                         return None;
                     }
-                    work = work.saturating_add(signatures[node].len());
-                    if work > work_budget {
-                        return None;
+                    if !sigs[node].uniform {
+                        any_non_uniform = true;
+                        work = work.saturating_add(signatures[node].len());
+                        if work > work_limit {
+                            return None;
+                        }
+                        signatures[node].sort_unstable();
                     }
-                    signatures[node].sort_unstable();
                 }
-                // Check if any hash collision occurred inside the bucket.
-                let first_sig = &signatures[bucket[0]];
-                if bucket[1..]
-                    .iter()
-                    .any(|&node| &signatures[node] != first_sig)
-                {
-                    bucket.sort_unstable_by(|&a, &b| signatures[a].cmp(&signatures[b]));
+                if any_non_uniform {
+                    // Materialize any uniform node in a mixed bucket (possible only
+                    // under a 128-bit hash collision) so exact slice comparison works.
+                    for &node in bucket.iter() {
+                        if sigs[node].uniform {
+                            sigs[node].uniform = false;
+                            signatures[node].resize(sigs[node].len as usize, sigs[node].first);
+                        }
+                    }
+                    let first_sig = &signatures[bucket[0]];
+                    if bucket[1..]
+                        .iter()
+                        .any(|&node| &signatures[node] != first_sig)
+                    {
+                        bucket.sort_unstable_by(|&a, &b| signatures[a].cmp(&signatures[b]));
+                    }
+                } else {
+                    let first_val = sigs[bucket[0]].first;
+                    if bucket[1..]
+                        .iter()
+                        .any(|&node| sigs[node].first != first_val)
+                    {
+                        bucket.sort_unstable_by_key(|&node| sigs[node].first);
+                    }
                 }
             }
-            bstart += blen;
+            bstart = bend;
         }
 
         let mut start = 0;
@@ -313,10 +407,17 @@ fn refine(
             let block = &touched[start..start + len];
             start += len;
             let mut parts = block.chunk_by(|&a, &b| {
-                signatures[a].len() == signatures[b].len()
-                    && sig_hash1[a] == sig_hash1[b]
-                    && sig_hash2[a] == sig_hash2[b]
-                    && signatures[a] == signatures[b]
+                let (sa, sb) = (sigs[a], sigs[b]);
+                if sa.len != sb.len || sa.hash1 != sb.hash1 || sa.hash2 != sb.hash2 {
+                    return false;
+                }
+                if sa.uniform && sb.uniform {
+                    sa.first == sb.first
+                } else if !sa.uniform && !sb.uniform {
+                    signatures[a] == signatures[b]
+                } else {
+                    false
+                }
             });
             // Keep the untouched nodes in the old group. If every node was
             // touched, keep one of the signature groups there instead.
@@ -368,9 +469,10 @@ fn refine(
             }
         }
         for node in touched.drain(..) {
-            signatures[node].clear();
-            sig_hash1[node] = 0;
-            sig_hash2[node] = 0;
+            if !sigs[node].uniform {
+                signatures[node].clear();
+            }
+            sigs[node] = NodeSig::default();
         }
     }
 
@@ -387,7 +489,8 @@ fn build_folded_model(
     columns: Partition,
     deadline: Option<Instant>,
 ) -> Option<FoldedModel> {
-    let mut folded_columns = vec![Vec::new(); columns.count()];
+    let n_col_groups = columns.count();
+    let mut folded_columns = vec![Vec::new(); n_col_groups];
     let mut counts = vec![0usize; rows.count()];
     for &group in &rows.colors {
         counts[group] += 1;
@@ -395,36 +498,46 @@ fn build_folded_model(
     let mut row_lb = Vec::with_capacity(rows.count());
     let mut row_ub = Vec::with_capacity(rows.count());
     let mut dual_divisor = Vec::with_capacity(rows.count());
-    let mut entries = Vec::new();
+    let mut acc = vec![0.0f64; n_col_groups];
+    let mut seen = vec![false; n_col_groups];
+    let mut touched_groups = Vec::new();
     let mut row = Vec::new();
     for (folded_row, &r) in rows.representatives.iter().enumerate() {
         if folded_row % 256 == 0 && expired(deadline) {
             return None;
         }
-        entries.clear();
+        touched_groups.clear();
         row.clear();
         let beg = row_entries.start[r];
         let end = row_entries.start[r + 1];
         for p in beg..end {
-            entries.push((
-                columns.colors[row_entries.col[p] as usize],
-                row_entries.val[p],
-            ));
-        }
-        entries.sort_unstable_by_key(|&(group, _)| group);
-        for cluster in entries.chunk_by(|a, b| a.0 == b.0) {
-            let mut sum = 0.0;
-            for &(_, coefficient) in cluster {
+            let group = columns.colors[row_entries.col[p] as usize];
+            let coefficient = row_entries.val[p];
+            if !seen[group] {
+                seen[group] = true;
+                touched_groups.push(group);
+                acc[group] = coefficient;
+            } else {
+                let sum = acc[group];
                 let next = sum + coefficient;
                 let part = next - sum;
                 let roundoff = (sum - (next - part)) + (coefficient - part);
                 if !next.is_finite() || roundoff != 0.0 {
+                    for &g in &touched_groups {
+                        seen[g] = false;
+                        acc[g] = 0.0;
+                    }
                     return None;
                 }
-                sum = next;
+                acc[group] = next;
             }
+        }
+        for &g in &touched_groups {
+            let sum = acc[g];
+            seen[g] = false;
+            acc[g] = 0.0;
             if sum != 0.0 {
-                row.push((cluster[0].0, sum));
+                row.push((g, sum));
             }
         }
         // Scaling a representative row by |R|/2^k makes its original price

@@ -589,15 +589,24 @@ impl SparseMatrix {
             } else if touched + columns.len() < num_col {
                 // Branchless encounter-order tracking: `touched < num_col` holds
                 // for every element in this row, so `res_idx[touched]` stays in bounds.
-                for (&col, &a) in columns.iter().zip(coeffs) {
-                    let nb = col as usize;
-                    let bit = 1u64 << (nb & 63);
-                    let w = &mut mark[nb >> 6];
-                    let old = *w;
-                    *w = old | bit;
-                    res_idx[touched] = nb;
-                    touched += usize::from((old & bit) == 0);
-                    res_arr[nb] += mult * a;
+                let mark_ptr = mark.as_mut_ptr();
+                let idx_ptr = res_idx.as_mut_ptr();
+                let arr_ptr = res_arr.as_mut_ptr();
+                // SAFETY: Every `col` in canonical partitioned CSR satisfies `col < num_col`,
+                // `mark.len() >= num_col.div_ceil(64)`, `res_idx.len() >= num_col`,
+                // `res_arr.len() >= num_col`, and `touched + columns.len() < num_col`.
+                unsafe {
+                    for (&col, &a) in columns.iter().zip(coeffs) {
+                        let nb = col as usize;
+                        debug_assert!(nb < num_col);
+                        let bit = 1u64 << (nb & 63);
+                        let w = mark_ptr.add(nb >> 6);
+                        let old = *w;
+                        *w = old | bit;
+                        *idx_ptr.add(touched) = nb;
+                        touched += usize::from((old & bit) == 0);
+                        *arr_ptr.add(nb) += mult * a;
+                    }
                 }
             } else {
                 for (&col, &a) in columns.iter().zip(coeffs) {
@@ -671,17 +680,38 @@ impl SparseMatrix {
 
 #[inline(always)]
 fn axpy_u4(indices: &[u32], values: &[f64], mult: f64, acc: &mut [f64]) {
+    debug_assert_eq!(indices.len(), values.len());
     let (idx_chunks, idx_rem) = indices.as_chunks::<4>();
     let (val_chunks, val_rem) = values.as_chunks::<4>();
-    for (ic, vc) in idx_chunks.iter().zip(val_chunks) {
-        let (p0, p1, p2, p3) = (mult * vc[0], mult * vc[1], mult * vc[2], mult * vc[3]);
-        acc[ic[0] as usize] += p0;
-        acc[ic[1] as usize] += p1;
-        acc[ic[2] as usize] += p2;
-        acc[ic[3] as usize] += p3;
-    }
-    for (&col, &a) in idx_rem.iter().zip(val_rem) {
-        acc[col as usize] += mult * a;
+    let acc_len = acc.len();
+    // SAFETY: Canonical CSC columns and partitioned CSR rows have distinct
+    // indices strictly less than `acc.len()`, so loading all 4 target slots
+    // before storing allows out-of-order L2 gather pipelining without aliasing.
+    unsafe {
+        let ptr = acc.as_mut_ptr();
+        for (ic, vc) in idx_chunks.iter().zip(val_chunks) {
+            let (i0, i1, i2, i3) = (
+                ic[0] as usize,
+                ic[1] as usize,
+                ic[2] as usize,
+                ic[3] as usize,
+            );
+            debug_assert!(i0 < acc_len && i1 < acc_len && i2 < acc_len && i3 < acc_len);
+            debug_assert!(i0 != i1 && i0 != i2 && i0 != i3 && i1 != i2 && i1 != i3 && i2 != i3);
+            let a0 = *ptr.add(i0) + mult * vc[0];
+            let a1 = *ptr.add(i1) + mult * vc[1];
+            let a2 = *ptr.add(i2) + mult * vc[2];
+            let a3 = *ptr.add(i3) + mult * vc[3];
+            *ptr.add(i0) = a0;
+            *ptr.add(i1) = a1;
+            *ptr.add(i2) = a2;
+            *ptr.add(i3) = a3;
+        }
+        for (&col, &a) in idx_rem.iter().zip(val_rem) {
+            let i = col as usize;
+            debug_assert!(i < acc_len);
+            *ptr.add(i) += mult * a;
+        }
     }
 }
 

@@ -1490,6 +1490,52 @@ pub(crate) fn crash_start_basis(
     opts: &DualSimplexOptions,
     profile: &mut SimplexProfile,
 ) -> bool {
+    crash_start_basis_impl(
+        matrix, factor, base, nonbase, inverse, lower, upper, cost, moves, values, opts, profile,
+        false,
+    )
+}
+
+/// Construct a lower-triangular cold crash basis using only zero-cost structural
+/// columns (`cost[c] == 0.0`), guaranteeing `c_B == 0` so dual prices stay zero
+/// and the initial dual lower bound is preserved identically.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn crash_start_basis_zero_cost(
+    matrix: &SparseMatrix,
+    factor: &mut LuFactor,
+    base: &mut [usize],
+    nonbase: &mut [usize],
+    inverse: &mut [i32],
+    lower: &[f64],
+    upper: &[f64],
+    cost: &[f64],
+    moves: &mut [i8],
+    values: &mut [f64],
+    opts: &DualSimplexOptions,
+    profile: &mut SimplexProfile,
+) -> bool {
+    crash_start_basis_impl(
+        matrix, factor, base, nonbase, inverse, lower, upper, cost, moves, values, opts, profile,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn crash_start_basis_impl(
+    matrix: &SparseMatrix,
+    factor: &mut LuFactor,
+    base: &mut [usize],
+    nonbase: &mut [usize],
+    inverse: &mut [i32],
+    lower: &[f64],
+    upper: &[f64],
+    cost: &[f64],
+    moves: &mut [i8],
+    values: &mut [f64],
+    opts: &DualSimplexOptions,
+    profile: &mut SimplexProfile,
+    zero_cost_only: bool,
+) -> bool {
     let logical_dual_feasible = dual_violation(moves, &cost[..matrix.num_col]) == 0.;
     let pivots = triangular_crash(
         matrix,
@@ -1499,6 +1545,7 @@ pub(crate) fn crash_start_basis(
         values,
         opts.primal_tol,
         logical_dual_feasible,
+        zero_cost_only,
     );
     if pivots.is_empty() {
         return false;
@@ -1542,6 +1589,7 @@ fn triangular_crash(
     initial: &[f64],
     tol: f64,
     logical_dual_feasible: bool,
+    zero_cost_only: bool,
 ) -> Vec<CrashPivot> {
     let n = matrix.num_col;
     let mut slack = vec![0.0; matrix.num_row];
@@ -1574,7 +1622,7 @@ fn triangular_crash(
     let mut col_max = vec![0.0_f64; n];
     let mut last_col = vec![usize::MAX; matrix.num_row];
     for c in 0..n {
-        blocked[c] = ub[c] == lb[c];
+        blocked[c] = ub[c] == lb[c] || (zero_cost_only && cost[c] != 0.0);
         for k in matrix.a_start[c]..matrix.a_start[c + 1] {
             let r = matrix.a_index[k] as usize;
             let a = matrix.a_value[k];
@@ -3050,6 +3098,7 @@ mod tests {
             &[0., 0., 0., 0., 1.],
             1e-7,
             false,
+            false,
         );
         assert_eq!(
             pivots.iter().map(|p| (p.row, p.column)).collect::<Vec<_>>(),
@@ -3092,6 +3141,7 @@ mod tests {
             &[0.; 4],
             &[0.; 2],
             1e-7,
+            false,
             false,
         );
         assert_eq!(natural.len(), 1);

@@ -263,6 +263,28 @@ pub enum KktError {
     Interrupted,
 }
 
+impl std::fmt::Display for KktError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MemoryBudget {
+                required_bytes,
+                limit_bytes,
+            } => write!(
+                f,
+                "memory budget exceeded ({required_bytes} > {limit_bytes} bytes)"
+            ),
+            Self::ExcessiveFill { predicted_nnz } => {
+                write!(f, "excessive symbolic fill ({predicted_nnz} nnz)")
+            }
+            Self::FactorFailed(msg) => write!(f, "factorization failed: {msg}"),
+            Self::InaccurateSolve { residual } => {
+                write!(f, "inaccurate KKT solve (residual={residual:.3e})")
+            }
+            Self::Interrupted => write!(f, "interrupted"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum KktFormulation {
     Auto,

@@ -2116,3 +2116,90 @@ fn dense_matrix_presolve_completes_rapidly() {
         "dense 500x5000 presolve took {elapsed:.3}s (expected < 2.0s)"
     );
 }
+
+#[test]
+fn parallel_col_dominance_fixes_dominated_column_with_exact_kkt() {
+    // Column 0 (unbounded above, cost 1) and Column 1 (bounded [0, 5], cost 5)
+    // have proportional matrix columns `A_1 = 2 * A_0` (`c_1 = 5 >= 2 * c_0 = 2`).
+    // Parallel-column dominance fixes x_1 = 0 while preserving exact primal & dual KKT.
+    let m = build_model(
+        vec![1.0, 5.0, 2.0, 3.0],
+        vec![0.0, 0.0, 0.0, 0.0],
+        vec![INF, 5.0, INF, INF],
+        vec![4.0, 3.0],
+        vec![INF, 10.0],
+        &[
+            (0, 0, 1.0),
+            (1, 0, 1.0),
+            (0, 1, 2.0),
+            (1, 1, 2.0),
+            (0, 2, 1.0),
+            (1, 2, -1.0),
+            (0, 3, -1.0),
+            (1, 3, 2.0),
+        ],
+    );
+    let res = presolve(&m);
+    assert!(
+        res.stats.red_cols < m.num_col,
+        "expected dominated parallel column to be fixed: {:?}",
+        res.stats
+    );
+    solve_and_check(&res, &m);
+}
+
+#[test]
+fn singleton_doubleton_inequality_survives_exhausted_scan_budget() {
+    // Even if `substitution_scan_budget == 0` (exhausted by earlier wide rows,
+    // mirroring neos-873061), an O(1) column singleton in a doubleton inequality
+    // row with a multi-row partner must still substitute cleanly with exact KKT.
+    let m = build_model(
+        vec![0.0, 0.0, 5.0],
+        vec![0.0, 0.0, 0.0],
+        vec![1.0, 1.0, 1.0],
+        vec![0.5, 0.25, -INF],
+        vec![INF, INF, 0.0],
+        &[
+            (0, 0, 1.0),
+            (0, 1, 1.0),
+            (1, 0, 1.0),
+            (1, 1, -1.0),
+            (2, 0, 1.0),
+            (2, 2, -1.0),
+        ],
+    );
+    let mut worker = Presolver::from_model(&m, None).unwrap();
+    worker.substitution_scan_budget = 0;
+    assert!(
+        worker.try_inequality_substitution(2),
+        "O(1) singleton-doubleton substitution must not be starved by scan budget"
+    );
+    let res = presolve(&m);
+    assert!(res.stats.red_rows < m.num_row);
+    solve_and_check(&res, &m);
+}
+
+#[test]
+fn singleton_doubleton_equality_eliminates_in_local_queue() {
+    // Column 2 is a column singleton in doubleton equality `x_0 + x_2 = 1`
+    // whose own bounds [0.2, 0.8] are NOT implied by x_0 in [0, 2]; Rule 6a
+    // still eliminates it in O(1) by transferring bounds onto x_0.
+    let m = build_model(
+        vec![1.0, 2.0, 4.0],
+        vec![0.0, 0.0, 0.2],
+        vec![2.0, 2.0, 0.8],
+        vec![1.0, 0.5, 1.0],
+        vec![INF, INF, 1.0],
+        &[
+            (0, 0, 1.0),
+            (0, 1, 1.0),
+            (1, 0, 2.0),
+            (1, 1, -1.0),
+            (2, 0, 1.0),
+            (2, 2, 1.0),
+        ],
+    );
+    let res = presolve(&m);
+    assert!(res.stats.red_rows <= 2 && res.stats.red_cols <= 2);
+    solve_and_check(&res, &m);
+}

@@ -1,9 +1,10 @@
-/target
+/target*
+/.local/
+/.tmp/
+/benchmarks/
+/.worktrees/
 **/*.rs.bk
 *.pdb
+*.mps
+*.mps.gz
 .DS_Store
-.tmp/
-*.log
-/.idea/
-__pycache__
-/.worktrees/

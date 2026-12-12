@@ -6,6 +6,7 @@
 //! objective and optimality checks.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use super::api::{BasicSolution, Control, CrossoverSeed, Tolerances};
@@ -116,10 +117,26 @@ fn shifted_price_from(matrix: &SparseMatrix, j: usize, price: f64, dy: &[f64]) -
     if j >= matrix.num_col {
         return price - dy[j - matrix.num_col];
     }
+    let beg = matrix.a_start[j];
+    let end = matrix.a_start[j + 1];
+    let mut acc = price;
+    let mut abs_sum = price.abs();
+    for k in beg..end {
+        let d = dy[matrix.a_index[k] as usize];
+        if d != 0.0 {
+            let prod = matrix.a_value[k] * d;
+            acc -= prod;
+            abs_sum += prod.abs();
+        }
+    }
+    // Use compensated ProductSum only when cancellation or non-finiteness could
+    // affect the sign or near-tolerance value of the shifted reduced cost.
+    if acc.is_finite() && acc.abs() > 1e-11 * abs_sum {
+        return acc;
+    }
     super::form::reduced_cost_sum(
         price,
-        (matrix.a_start[j]..matrix.a_start[j + 1])
-            .map(|k| (matrix.a_value[k], dy[matrix.a_index[k] as usize])),
+        (beg..end).map(|k| (matrix.a_value[k], dy[matrix.a_index[k] as usize])),
     )
     .value()
 }
@@ -754,6 +771,9 @@ impl Crossover {
                 (self.upper[id] - self.x[id]) / rate,
             );
             (pos, neg) = (pos.min(lo.max(hi)), neg.min(-lo.min(hi)));
+            if pos <= 0.0 && neg <= 0.0 {
+                return 0;
+            }
         }
         // Prefer a step that eliminates a structural superbasic. For a
         // partial step concentrate the two values instead of averaging them.
@@ -901,9 +921,19 @@ impl Crossover {
         // Bound the cost on a wide face with many mutually blocked partners.
         const MAX_SWEEPS: usize = 12;
         const PARTNERS: usize = 32;
-        for _ in 0..MAX_SWEEPS {
+        const MAX_STALE_PARTNERS: usize = 6;
+        let max_pair_ops = self.matrix.a_value.len().saturating_mul(16).max(2_000_000);
+        let mut pair_ops = 0usize;
+        for sweep in 0..MAX_SWEEPS {
+            if pair_ops >= max_pair_ops {
+                break;
+            }
             let mut closed = 0;
+            let mut sweep_pairs = 0usize;
             for group in &mut groups {
+                if pair_ops >= max_pair_ops {
+                    break;
+                }
                 check_control(ctl)?;
                 group.retain(|&j| !self.at_bound(j));
                 if group.len() < 2 {
@@ -921,19 +951,42 @@ impl Crossover {
                     if (i & 255) == 0 {
                         check_control(ctl)?;
                     }
+                    if pair_ops >= max_pair_ops {
+                        break;
+                    }
+                    if self.at_bound(j) {
+                        continue;
+                    }
+                    let j_len = self.matrix.a_start[j + 1] - self.matrix.a_start[j];
+                    let mut stale = 0usize;
                     for &k in group.iter().skip(i + 1).take(PARTNERS) {
-                        if self.at_bound(j) {
+                        if self.at_bound(j) || pair_ops >= max_pair_ops {
                             break;
                         }
                         if !self.at_bound(k) {
-                            closed += self.push_pair(j, k);
+                            let k_len = self.matrix.a_start[k + 1] - self.matrix.a_start[k];
+                            pair_ops = pair_ops.saturating_add(j_len + k_len + 1);
+                            sweep_pairs += 1;
+                            let hit = self.push_pair(j, k);
+                            closed += hit;
+                            if hit == 0 {
+                                stale += 1;
+                                if stale >= MAX_STALE_PARTNERS {
+                                    break;
+                                }
+                            } else {
+                                stale = 0;
+                            }
                         }
                     }
                 }
             }
             groups.retain(|g| g.len() >= 2);
             total += closed;
-            if groups.is_empty() || closed <= n / 4096 {
+            if groups.is_empty()
+                || closed <= n / 4096
+                || (sweep > 0 && closed.saturating_mul(64) < sweep_pairs)
+            {
                 break;
             }
         }
@@ -1063,14 +1116,34 @@ impl Crossover {
 
     fn crash(&mut self, ctl: &Control<'_>) -> Result<(), String> {
         let n = self.matrix.num_col;
-        let mut candidates: Vec<_> = (0..n)
-            .filter(|&j| {
-                self.lower[j] != self.upper[j]
-                    && self.matrix.a_index[self.matrix.a_start[j]..self.matrix.a_start[j + 1]]
+        let mut candidates: Vec<_> = if self.threads > 1 && n >= PARALLEL_SCAN_MIN {
+            let (a_start, a_index) = (&self.matrix.a_start, &self.matrix.a_index);
+            let (lower, upper, x, weight) = (&self.lower, &self.upper, &self.x, &self.weight);
+            (0..n)
+                .into_par_iter()
+                .filter(|&j| {
+                    let (lo, hi) = (lower[j], upper[j]);
+                    if lo == hi {
+                        return false;
+                    }
+                    let free = !lo.is_finite() && !hi.is_finite();
+                    let at_bnd = x[j] == lo || x[j] == hi || (free && x[j] == 0.0);
+                    let wj = weight[j];
+                    a_index[a_start[j]..a_start[j + 1]]
                         .iter()
-                        .any(|&r| self.crash_eligible_in_row(j, r as usize))
-            })
-            .collect();
+                        .any(|&r| free || !at_bnd || wj > weight[n + r as usize])
+                })
+                .collect()
+        } else {
+            (0..n)
+                .filter(|&j| {
+                    self.lower[j] != self.upper[j]
+                        && self.matrix.a_index[self.matrix.a_start[j]..self.matrix.a_start[j + 1]]
+                            .iter()
+                            .any(|&r| self.crash_eligible_in_row(j, r as usize))
+                })
+                .collect()
+        };
         if candidates.is_empty() {
             return check_control(ctl);
         }
@@ -1369,7 +1442,10 @@ impl Crossover {
     fn solve_basic_primal(&mut self) {
         let mut rhs = vec![0.0; self.base.len()];
         for &j in &self.nonbase {
-            self.matrix.axpy_col(j, -self.x[j], &mut rhs);
+            let xj = self.x[j];
+            if xj != 0.0 {
+                self.matrix.axpy_col(j, -xj, &mut rhs);
+            }
         }
         copy_solve_rhs(&mut self.direction, &rhs);
         self.factor.ftran(&mut self.direction, 1.0);
@@ -1449,10 +1525,24 @@ impl Crossover {
         shifted_price_from(&self.matrix, j, price, dy)
     }
 
+    #[cfg(test)]
+    fn try_joint_dual_push(&mut self, pending: &[(usize, usize)], tol: f64) -> bool {
+        let mut last_blocker = None;
+        let mut prices_buf = Vec::new();
+        self.try_joint_dual_push_with_cache(pending, tol, &[], &mut last_blocker, &mut prices_buf)
+    }
+
     /// Remove all basic prices with one transposed solve when their joint
     /// direction stays on the complementary face. On dependent equalities
     /// individual tableau rows may be large even when their sum cancels.
-    fn try_joint_dual_push(&mut self, pending: &[(usize, usize)], tol: f64) -> bool {
+    fn try_joint_dual_push_with_cache(
+        &mut self,
+        pending: &[(usize, usize)],
+        tol: f64,
+        tight_nonbase: &[usize],
+        last_blocker: &mut Option<usize>,
+        prices_buf: &mut Vec<f64>,
+    ) -> bool {
         self.direction.clear();
         for &(p, j) in pending {
             if self.base[p] == j && self.z[j] != 0.0 {
@@ -1505,6 +1595,7 @@ impl Crossover {
             for &slot in &self.row.index[..self.row.count] {
                 let j = self.nonbase[slot];
                 let Some(price) = eval_price(j) else {
+                    *last_blocker = Some(j);
                     return false;
                 };
                 updates.push((j, price));
@@ -1515,38 +1606,74 @@ impl Crossover {
             for (j, price) in updates {
                 self.z[j] = price;
             }
-        } else if self.threads > 1 && self.nonbase.len() >= PARALLEL_SCAN_MIN {
-            let feasible = self
-                .nonbase
-                .par_iter()
-                .try_for_each(|&j| eval_price(j).map(|_| ()).ok_or(()))
-                .is_ok();
-            if !feasible {
-                return false;
-            }
-            let prices: Vec<f64> = self
-                .nonbase
-                .par_iter()
-                .map(|&j| eval_price(j).unwrap())
-                .collect();
-            for &i in &self.direction.index[..self.direction.count] {
-                self.y[i] += self.direction.array[i];
-            }
-            for (&j, price) in self.nonbase.iter().zip(prices) {
-                self.z[j] = price;
-            }
         } else {
-            if !self.nonbase.iter().all(|&j| eval_price(j).is_some()) {
+            // Fast rejection screen on dense BTRAN probes: test the previous
+            // failing nonbasic first (O(1)), then the compact subset of tight /
+            // near-zero-price nonbasics before scanning all `nonbase` columns.
+            if let Some(b) = *last_blocker
+                && self.inverse[b] >= 0
+                && eval_price(b).is_none()
+            {
                 return false;
             }
-            for &i in &self.direction.index[..self.direction.count] {
-                self.y[i] += self.direction.array[i];
+            for &j in tight_nonbase {
+                if eval_price(j).is_none() {
+                    *last_blocker = Some(j);
+                    return false;
+                }
             }
-            for &j in &self.nonbase {
-                let price = shifted_price_from(&self.matrix, j, self.z[j], &self.direction.array);
-                let off_face = (price < 0. && self.x[j] != self.upper[j])
-                    || (price > 0. && self.x[j] != self.lower[j]);
-                self.z[j] = if off_face { 0. } else { price };
+            if self.threads > 1 && self.nonbase.len() >= PARALLEL_SCAN_MIN {
+                prices_buf.resize(self.nonbase.len(), 0.0);
+                let aborted = AtomicBool::new(false);
+                const CHUNK: usize = 4096;
+                let nonbase = &self.nonbase;
+                prices_buf
+                    .par_chunks_mut(CHUNK)
+                    .enumerate()
+                    .for_each(|(ci, out_chunk)| {
+                        if aborted.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let start = ci * CHUNK;
+                        for (off, dst) in out_chunk.iter_mut().enumerate() {
+                            if (off & 127) == 0 && aborted.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let j = nonbase[start + off];
+                            match eval_price(j) {
+                                Some(p) => *dst = p,
+                                None => {
+                                    aborted.store(true, Ordering::Relaxed);
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                if aborted.load(Ordering::Relaxed) {
+                    return false;
+                }
+                for &i in &self.direction.index[..self.direction.count] {
+                    self.y[i] += self.direction.array[i];
+                }
+                for (&j, &price) in self.nonbase.iter().zip(prices_buf.iter()) {
+                    self.z[j] = price;
+                }
+            } else {
+                prices_buf.clear();
+                prices_buf.reserve(self.nonbase.len());
+                for &j in &self.nonbase {
+                    let Some(price) = eval_price(j) else {
+                        *last_blocker = Some(j);
+                        return false;
+                    };
+                    prices_buf.push(price);
+                }
+                for &i in &self.direction.index[..self.direction.count] {
+                    self.y[i] += self.direction.array[i];
+                }
+                for (&j, &price) in self.nonbase.iter().zip(prices_buf.iter()) {
+                    self.z[j] = price;
+                }
             }
         }
         for &(_, j) in pending {
@@ -1557,15 +1684,17 @@ impl Crossover {
 
     /// Price combined displacements in progressive magnitude bands, then bisect
     /// remaining blocks with bounded BFS probes before entering serial exchanges.
+    #[allow(clippy::too_many_arguments)]
     fn joint_push_batches<T: Copy>(
         &mut self,
         pending: &mut Vec<T>,
         tol: f64,
+        max_probes: usize,
         ctl: &Control<'_>,
         push_ctl: &Control<'_>,
         magnitude: impl Fn(&Self, T) -> f64,
         is_pending: impl Fn(&Self, T) -> bool,
-        try_batch: impl Fn(&mut Self, &[T], f64) -> bool,
+        mut try_batch: impl FnMut(&mut Self, &[T], f64) -> bool,
     ) -> Result<(), String> {
         if pending.len() < UPDATE_WINDOW {
             return Ok(());
@@ -1607,7 +1736,7 @@ impl Crossover {
         }
         let mut probes = 0usize;
         while let Some((start, end)) = queue.pop_front() {
-            if end - start < UPDATE_WINDOW || probes >= MAX_JOINT_PROBES || push_ctl.is_stopped() {
+            if end - start < UPDATE_WINDOW || probes >= max_probes || push_ctl.is_stopped() {
                 break;
             }
             check_control(ctl)?;
@@ -1680,14 +1809,38 @@ impl Crossover {
         ctl: &Control<'_>,
         push_ctl: &Control<'_>,
     ) -> Result<(), String> {
+        let tight_nonbase: Vec<usize> = self
+            .nonbase
+            .iter()
+            .copied()
+            .filter(|&j| self.z[j].abs() <= 1e-2 || !self.at_bound(j) || self.is_free(j))
+            .collect();
+        let max_probes = if self.nonbase.len() >= 100_000
+            && self.nonbase.len() > self.base.len().saturating_mul(4)
+        {
+            16
+        } else {
+            MAX_JOINT_PROBES
+        };
+        let mut last_blocker: Option<usize> = None;
+        let mut prices_buf: Vec<f64> = Vec::new();
         self.joint_push_batches(
             pending,
             tol,
+            max_probes,
             ctl,
             push_ctl,
             |s, (_, j)| s.z[j].abs(),
             |s, (_, j)| s.z[j] != 0.0,
-            Self::try_joint_dual_push,
+            |s, batch, t| {
+                s.try_joint_dual_push_with_cache(
+                    batch,
+                    t,
+                    &tight_nonbase,
+                    &mut last_blocker,
+                    &mut prices_buf,
+                )
+            },
         )
     }
 
@@ -1719,7 +1872,29 @@ impl Crossover {
         if pending.is_empty() {
             return check_control(ctl);
         }
+        let cmp_asc = |&(_, a): &(usize, usize), &(_, b): &(usize, usize)| {
+            self.z[a]
+                .abs()
+                .total_cmp(&self.z[b].abs())
+                .then_with(|| self.weight[a].total_cmp(&self.weight[b]))
+                .then(a.cmp(&b))
+        };
+        if self.threads > 1 && pending.len() >= PARALLEL_SCAN_MIN {
+            pending.par_sort_unstable_by(cmp_asc);
+        } else {
+            pending.sort_unstable_by(cmp_asc);
+        }
+        let init_pending = pending.len();
+        let t_joint = xo_profile().then(Instant::now);
         self.joint_dual_push_batches(&mut pending, tol, ctl, push_ctl)?;
+        if let Some(t0) = t_joint {
+            eprintln!(
+                "crossover dual_push joint: retired={}/{}, elapsed={:.3}s",
+                init_pending - pending.len(),
+                init_pending,
+                t0.elapsed().as_secs_f64()
+            );
+        }
         if pending.is_empty() {
             return check_control(ctl);
         }
@@ -1750,6 +1925,11 @@ impl Crossover {
             .collect();
         let (mut candidates, mut pivot_level, mut pass, mut final_refactored) =
             (Vec::new(), 0usize, 0usize, false);
+        let (mut t_btran, mut t_collect, mut t_scan, mut t_upd, mut t_ref) =
+            (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut n_steps, mut n_exch, mut n_free, mut n_def, mut sum_row_cnt, mut sum_pf) =
+            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        let prof = xo_profile();
         loop {
             let (pivot_tol, count, mut deferred) =
                 (PUSH_PIVOT_LEVELS[pivot_level], pending.len(), Vec::new());
@@ -1768,7 +1948,32 @@ impl Crossover {
                 if self.base[p] != j || self.z[j] == 0.0 {
                     continue;
                 }
-                self.tableau_row(p);
+                n_steps += 1;
+                sum_pf += self.factor.pf_index.len();
+                if prof {
+                    if self.partition_dirty {
+                        self.matrix.rebuild_partition(&self.inverse);
+                        self.partition_dirty = false;
+                    }
+                    let t0 = Instant::now();
+                    self.direction.set_unit(p);
+                    self.factor.btran(&mut self.direction, self.btran_density);
+                    self.btran_density += 0.05 * (self.direction.density() - self.btran_density);
+                    t_btran += t0.elapsed().as_secs_f64();
+                    let t1 = Instant::now();
+                    self.matrix.collect_nonbasic_row(
+                        &self.direction,
+                        &self.inverse,
+                        &mut self.row,
+                        false,
+                    );
+                    t_collect += t1.elapsed().as_secs_f64();
+                    self.update_work = self.update_work.saturating_add(self.factor.pf_index.len());
+                    sum_row_cnt += self.row.count;
+                } else {
+                    self.tableau_row(p);
+                }
+                let t_s = prof.then(Instant::now);
                 let (row_idx, row_arr, nonbase, z) = (
                     &self.row.index[..self.row.count],
                     &self.row.array,
@@ -1853,7 +2058,13 @@ impl Crossover {
                     }
                     None => blocked,
                 };
+                if let Some(t0) = t_s {
+                    t_scan += t0.elapsed().as_secs_f64();
+                }
+                let t_u = prof.then(Instant::now);
+                let lu_before = self.lu_builds;
                 if unstable {
+                    n_def += 1;
                     // A full step would violate a sign restriction. Leave the
                     // multipliers untouched and revisit it after the other pushes.
                     if self.updates != 0 && !self.large_partition() {
@@ -1884,11 +2095,21 @@ impl Crossover {
                     self.z[j] -= step;
                 }
                 if let Some(k) = blocker {
+                    n_exch += 1;
                     self.z[k] = 0.0;
                     self.finish_exchange(p, self.inverse[k] as usize, ctl)?;
                 } else {
+                    n_free += 1;
                     self.z[j] = 0.0;
                     self.refactor_if_due(ctl)?;
+                }
+                if let Some(t0) = t_u {
+                    let dt = t0.elapsed().as_secs_f64();
+                    if self.lu_builds > lu_before {
+                        t_ref += dt;
+                    } else {
+                        t_upd += dt;
+                    }
                 }
             }
             if !self.advance_push_level(
@@ -1903,6 +2124,13 @@ impl Crossover {
                 break;
             }
             pending = deferred;
+        }
+        if prof {
+            eprintln!(
+                "crossover dual_push detail: steps={n_steps} exch={n_exch} free={n_free} def={n_def} avg_row={:.1} avg_pf={:.0} btran={t_btran:.3}s collect={t_collect:.3}s scan={t_scan:.3}s upd={t_upd:.3}s ref={t_ref:.3}s",
+                sum_row_cnt as f64 / n_steps.max(1) as f64,
+                sum_pf as f64 / n_steps.max(1) as f64,
+            );
         }
         Ok(())
     }
@@ -2051,9 +2279,17 @@ impl Crossover {
                 }
                 // On a fresh or large basis, if the strongest Harris blocker
                 // fails pivot consistency or FT update, try other Harris-admissible
-                // blockers before giving up on this direction.
+                // blockers before giving up on this direction. Filter weak pivots
+                // up front and cap weak-pivot fallbacks to avoid dense BTRAN storms.
                 if self.updates == 0 || self.large_partition() {
                     let limit = self.harris_primal_limit(direction, max_step, tol);
+                    let dir_max = sparse_max_abs(&self.direction);
+                    let min_rel = PUSH_REL_PIVOT_TOL * dir_max;
+                    let max_alts = if self.direction.array[p].abs() > PIVOT_ZERO_TOL {
+                        4
+                    } else {
+                        2
+                    };
                     let mut alts: Vec<_> = self.direction.index[..self.direction.count]
                         .iter()
                         .filter_map(|&q| {
@@ -2061,14 +2297,17 @@ impl Crossover {
                                 return None;
                             }
                             let (q_bound, step, rate) = self.primal_ratio_step(q, direction)?;
-                            (rate > pivot_tol && step <= limit).then_some((q, q_bound, rate))
+                            (rate > pivot_tol
+                                && (rate > PIVOT_ZERO_TOL || rate >= min_rel)
+                                && step <= limit)
+                                .then_some((q, q_bound, rate))
                         })
                         .collect();
                     alts.sort_unstable_by(|a, b| {
                         b.2.total_cmp(&a.2)
                             .then_with(|| self.base[a.0].cmp(&self.base[b.0]))
                     });
-                    for (q, q_bound, _) in alts.into_iter().take(8) {
+                    for (q, q_bound, _) in alts.into_iter().take(max_alts) {
                         check_control(ctl)?;
                         if self.try_commit_primal_pivot(j, q, q_bound, direction, ctl)? {
                             return Ok(true);
@@ -2289,16 +2528,27 @@ impl Crossover {
         // The primal phase uses only CSC. Updating the row partition at each
         // exchange repeatedly searches long linking rows for the old slot.
         // Rebuild once on demand if cleanup subsequently needs a tableau row.
+        let init_pending = pending.len();
+        let t_joint = xo_profile().then(Instant::now);
         if pending.len() >= UPDATE_WINDOW {
             self.joint_push_batches(
                 &mut pending,
                 tol,
+                MAX_JOINT_PROBES,
                 ctl,
                 push_ctl,
                 |s, j| (s.x[j] - s.nearest_bound(j)).abs(),
                 |s, j| !s.at_bound(j),
                 Self::try_joint_primal_push,
             )?;
+            if let Some(t0) = t_joint {
+                eprintln!(
+                    "crossover primal_push joint: retired={}/{}, elapsed={:.3}s",
+                    init_pending - pending.len(),
+                    init_pending,
+                    t0.elapsed().as_secs_f64()
+                );
+            }
             if pending.is_empty() {
                 return Ok(0);
             }
@@ -2319,13 +2569,24 @@ impl Crossover {
             pending.sort_unstable_by(cmp_primal);
         }
         let (mut pivot_level, mut pass, mut final_refactored) = (0usize, 0usize, false);
+        let prof = xo_profile();
+        let (
+            mut total_calls,
+            mut total_pushed,
+            mut total_small,
+            mut total_locked,
+            mut total_passes,
+        ) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        let (mut sum_pf, mut sum_dir) = (0usize, 0usize);
         loop {
+            total_passes += 1;
             let (pivot_tol, updates_before, lu_before, count) = (
                 PUSH_PIVOT_LEVELS[pivot_level],
                 self.updates,
                 self.lu_builds,
                 pending.len(),
             );
+            let t_pass = prof.then(Instant::now);
             let (mut deferred, mut locked_deferred) = (Vec::new(), Vec::new());
             for (step_idx, j) in pending.into_iter().enumerate() {
                 if (step_idx & 63) == 0 {
@@ -2339,11 +2600,32 @@ impl Crossover {
                         return Ok(self.snap_nonbasics());
                     }
                 }
+                total_calls += 1;
+                sum_pf += self.factor.pf_index.len();
                 match self.try_primal_push(j, tol, lock_priced_basics, pivot_tol, ctl)? {
-                    PrimalPushStatus::Pushed => {}
-                    PrimalPushStatus::BlockedSmallPivot => deferred.push(j),
-                    PrimalPushStatus::BlockedLockedBasic => locked_deferred.push(j),
+                    PrimalPushStatus::Pushed => total_pushed += 1,
+                    PrimalPushStatus::BlockedSmallPivot => {
+                        total_small += 1;
+                        deferred.push(j);
+                    }
+                    PrimalPushStatus::BlockedLockedBasic => {
+                        total_locked += 1;
+                        locked_deferred.push(j);
+                    }
                 }
+                sum_dir += self.direction.count;
+            }
+            if let Some(t0) = t_pass {
+                eprintln!(
+                    "crossover primal_push pass {total_passes} (tol={pivot_tol:.0e}): in={count} small={} locked={} updates={} lu={} avg_pf={:.0} avg_dir={:.0} elapsed={:.3}s",
+                    deferred.len(),
+                    locked_deferred.len(),
+                    self.updates,
+                    self.lu_builds - lu_before,
+                    sum_pf as f64 / total_calls.max(1) as f64,
+                    sum_dir as f64 / total_calls.max(1) as f64,
+                    t0.elapsed().as_secs_f64()
+                );
             }
             if self.updates != updates_before || self.lu_builds != lu_before {
                 deferred.extend(locked_deferred);
@@ -2363,6 +2645,13 @@ impl Crossover {
                 break;
             }
             pending = deferred;
+        }
+        if prof {
+            eprintln!(
+                "crossover primal_push detail: passes={total_passes} calls={total_calls} pushed={total_pushed} small={total_small} locked={total_locked} avg_pf={:.0} avg_dir={:.0}",
+                sum_pf as f64 / total_calls.max(1) as f64,
+                sum_dir as f64 / total_calls.max(1) as f64,
+            );
         }
         // Keep the basis. Warm simplex reconstructs the basic values from
         // these nonbasic sides before repairing any primal infeasibility.
@@ -2415,12 +2704,15 @@ impl Crossover {
         let mut result = VertexResiduals::default();
         let mut equality = vec![0.0; self.base.len()];
         for j in 0..self.x.len() {
-            if !self.x[j].is_finite() || !self.z[j].is_finite() {
+            let xj = self.x[j];
+            if !xj.is_finite() || !self.z[j].is_finite() {
                 (result.primal_max, result.dual_max) = (f64::INFINITY, f64::INFINITY);
                 continue;
             }
-            self.matrix.axpy_col(j, self.x[j], &mut equality);
-            let primal = (self.lower[j] - self.x[j]).max(self.x[j] - self.upper[j]);
+            if xj != 0.0 {
+                self.matrix.axpy_col(j, xj, &mut equality);
+            }
+            let primal = (self.lower[j] - xj).max(xj - self.upper[j]);
             let basic = self.inverse[j] < 0;
             let dual = if basic {
                 self.z[j].abs()
@@ -2796,7 +3088,11 @@ impl Crossover {
         if v.primal_max <= 10.0 * tol.primal_tol && v.dual_max > 100.0 * tol.dual_tol {
             return CleanupMethod::Primal;
         }
-        if v.dual_count.saturating_mul(4) < v.primal_count {
+        if v.dual_count.saturating_mul(4) < v.primal_count
+            || (self.base.len() >= LARGE_BASIS_ROWS
+                && v.primal_count >= 50
+                && v.dual_count.saturating_mul(2) < v.primal_count)
+        {
             return CleanupMethod::Dual;
         }
         if v.primal_count.saturating_mul(4) < v.dual_count {

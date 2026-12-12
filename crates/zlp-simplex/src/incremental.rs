@@ -156,6 +156,8 @@ pub struct IncrementalDualSimplex {
     cold_start: bool,
     in_phase1: bool,
     is_perturbed: bool,
+    /// Optional cooperative cancellation flag polled during incremental solves.
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// For a basic cut slack, deleting its equation and its basis slot projects
@@ -603,7 +605,20 @@ impl IncrementalDualSimplex {
             cold_start: true,
             in_phase1: false,
             is_perturbed: false,
+            cancel: None,
         }
+    }
+
+    /// Attach or clear an external cooperative cancellation flag checked during incremental solves.
+    pub fn set_cancel(&mut self, cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+        self.cancel = cancel;
+    }
+
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     #[inline]
@@ -2223,7 +2238,7 @@ impl IncrementalDualSimplex {
         let cutoff = cutoff.filter(|cut| cut.is_finite());
         let reaches_cutoff =
             |bound: f64| bound.is_finite() && cutoff.is_some_and(|cut| bound >= cut);
-        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+        if self.is_cancelled() || deadline.is_some_and(|end| std::time::Instant::now() >= end) {
             return IncSolveResult {
                 status: IncLpStatus::MaxIterations,
                 objective: 0.0,
@@ -2386,7 +2401,9 @@ impl IncrementalDualSimplex {
         let warm_solve = !cold_entry;
 
         let mut status = loop {
-            if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            if deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+                || ((iterations & 31) == 0 && self.is_cancelled())
+            {
                 break IncLpStatus::MaxIterations;
             }
             // A floating-point objective (even freshly summed) may round
@@ -2897,7 +2914,8 @@ impl IncrementalDualSimplex {
         // Strong-branching probes can return a bound at their iteration limit.
         // Restore the original objective before evaluating that bound.
         let timed_out = status == IncLpStatus::MaxIterations
-            && deadline.is_some_and(|end| std::time::Instant::now() >= end);
+            && (self.is_cancelled()
+                || deadline.is_some_and(|end| std::time::Instant::now() >= end));
         if status == IncLpStatus::MaxIterations
             && !timed_out
             && !self.in_phase1

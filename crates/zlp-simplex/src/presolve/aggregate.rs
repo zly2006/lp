@@ -73,19 +73,32 @@ impl Presolver {
         let degree = self.col_entries[c].len();
         // An incident equality blocks motion in either direction. This cheap
         // exit preserves the proof budget for columns on inequality faces.
-        if self.is_eq_row(self.entries[self.col_entries[c][0] as usize].row as usize) {
+        let first_row = self.entries[self.col_entries[c][0] as usize].row as usize;
+        if self.is_eq_row(first_row) {
             return false;
         }
+        // A column singleton in a doubleton inequality row linking to a
+        // multi-row partner (`partner_degree >= 2`) is strictly O(1) work and
+        // strictly removes 1 row, 1 col, and 2 nonzeros with zero fill-in.
+        // Never let failed wide-row proofs on earlier columns starve it.
+        let is_singleton_doubleton = degree == 1
+            && self.row_entries[first_row].len() == 2
+            && self.row_entries[first_row].iter().any(|&e| {
+                let col = self.entries[e as usize].col as usize;
+                col != c && self.col_entries[col].len() >= 2
+            });
         for increase in [true, false] {
             if (increase && self.col_cost[c] > 0.0) || (!increase && self.col_cost[c] < 0.0) {
                 continue;
             }
             let mut face = None;
             for &e in &self.col_entries[c] {
-                if self.substitution_scan_budget == 0 {
-                    return false;
+                if !is_singleton_doubleton {
+                    if self.substitution_scan_budget == 0 {
+                        return false;
+                    }
+                    self.substitution_scan_budget -= 1;
                 }
-                self.substitution_scan_budget -= 1;
                 let entry = self.entries[e as usize];
                 let r = entry.row as usize;
                 let upper = (entry.val > 0.0) == increase;
@@ -115,24 +128,13 @@ impl Presolver {
             // multi-row partner (`partner_degree >= 2`) only needs the
             // improving-direction bound to be implied on the tight face; the
             // opposite bound transfers cleanly to the partner in `aggregate`.
-            let singleton_doubleton = degree == 1
-                && self.row_entries[r].len() == 2
-                && self.row_entries[r].iter().any(|&e| {
-                    let col = self.entries[e as usize].col as usize;
-                    col != c && self.col_entries[col].len() >= 2
-                });
-            let inside = if singleton_doubleton {
-                if self.substitution_scan_budget < 2 {
-                    false
+            let inside = if is_singleton_doubleton {
+                if increase {
+                    !has_ub(self.col_ub[c])
+                        || self.row_implies_bound(entry, (rhs, rhs), false, self.col_ub[c])
                 } else {
-                    self.substitution_scan_budget -= 2;
-                    if increase {
-                        !has_ub(self.col_ub[c])
-                            || self.row_implies_bound(entry, (rhs, rhs), false, self.col_ub[c])
-                    } else {
-                        !has_lb(self.col_lb[c])
-                            || self.row_implies_bound(entry, (rhs, rhs), true, self.col_lb[c])
-                    }
+                    !has_lb(self.col_lb[c])
+                        || self.row_implies_bound(entry, (rhs, rhs), true, self.col_lb[c])
                 }
             } else {
                 let mut budget = self.substitution_scan_budget;
@@ -144,22 +146,24 @@ impl Presolver {
                 continue;
             }
             // Charge support lookups and candidate fill before building the plan.
-            if degree > self.substitution_scan_budget {
-                continue;
+            if !is_singleton_doubleton {
+                if degree > self.substitution_scan_budget {
+                    continue;
+                }
+                self.substitution_scan_budget -= degree;
+                let work = self.col_entries[c].iter().fold(
+                    self.row_entries[r].len().saturating_mul(degree),
+                    |work, &e| {
+                        work.saturating_add(
+                            self.row_entries[self.entries[e as usize].row as usize].len(),
+                        )
+                    },
+                );
+                if work > self.substitution_scan_budget {
+                    continue;
+                }
+                self.substitution_scan_budget -= work;
             }
-            self.substitution_scan_budget -= degree;
-            let work = self.col_entries[c].iter().fold(
-                self.row_entries[r].len().saturating_mul(degree),
-                |work, &e| {
-                    work.saturating_add(
-                        self.row_entries[self.entries[e as usize].row as usize].len(),
-                    )
-                },
-            );
-            if work > self.substitution_scan_budget {
-                continue;
-            }
-            self.substitution_scan_budget -= work;
             if self.aggregate(r, c, rhs, AGGREGATION_MAX_FILL) {
                 return true;
             }

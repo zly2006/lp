@@ -841,7 +841,23 @@ fn solve_auto_parallel(
         let mut winner: Option<(usize, SolveAttempt)> = None;
         let mut fallback: Option<SolveAttempt> = None;
         let mut any_ipm_memory_limit = false;
-        for (arm, label, mut attempt) in receiver {
+        loop {
+            let msg = if let Some(ext) = ctl.cancel {
+                if ext.load(Ordering::Relaxed) {
+                    cancel.store(true, Ordering::Release);
+                    break;
+                }
+                match receiver.recv_timeout(Duration::from_millis(2)) {
+                    Ok(item) => Some(item),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                }
+            } else {
+                receiver.recv().ok()
+            };
+            let Some((arm, label, mut attempt)) = msg else {
+                break;
+            };
             any_ipm_memory_limit |= attempt.ipm_memory_limit;
             if winner.is_none() && is_terminal(&attempt.result) {
                 cancel.store(true, Ordering::Release);
@@ -1313,6 +1329,38 @@ fn solve_parallel_ipm_maybe_dualize(
     }
     if dualize_eligible(lp) {
         let start = Instant::now();
+        // When a model is overwhelmingly tall-and-skinny (rows >= 4 * cols,
+        // e.g. sorrell3 169k x 1k), skip the expensive primal symbolic probe
+        // on the huge row count and probe the tiny dualized system first.
+        if lp.num_row >= 4 * lp.num_col.max(1)
+            && let Some(d_plan) = probe_dualize_candidate(
+                lp,
+                None,
+                ipm_opts,
+                ctl,
+                scaling,
+                (5, 15),
+                "Dualize(parallel-fast)",
+            )
+        {
+            return solve_probed_dualized(
+                d_plan,
+                ipm_opts,
+                ctl,
+                scaling,
+                start.elapsed(),
+                "dualized-parallel-ipm-status",
+            );
+        }
+        if ctl.is_stopped() {
+            return (
+                terminal_result(LpStatus::TimeLimit),
+                IpmReport {
+                    barrier_time: start.elapsed(),
+                    ..Default::default()
+                },
+            );
+        }
         let probe_ctl = bounded_probe_ctl(ctl, 5, 15);
         let primal_probe = PreparedForm::prepare(lp, scaling, &probe_ctl).and_then(|prep| {
             if probe_ctl.is_stopped() {
@@ -1427,54 +1475,133 @@ fn try_auto_barrier(
     if ctl.is_stopped() {
         return (terminal_result(LpStatus::TimeLimit), IpmReport::default());
     }
-    let probe = PreparedForm::prepare(lp, scaling, ctl)
-        .map_err(|e| ("preparation", e))
-        .and_then(|prepared| {
-            if ctl.is_stopped() {
-                return Err(("KKT analysis", KktError::Interrupted));
-            }
-            probe_kkt_plan(prepared.form(), &opts.kkt, ctl)
-                .map(|probed| (prepared, probed))
-                .map_err(|e| ("KKT analysis", e))
-        });
     let remaining = ctl
         .deadline
         .map(|end| end.saturating_duration_since(Instant::now()));
-    let (reason, memory_limit) = match probe {
-        Ok((prepared, probed))
-            if barrier_work_fits(&probed.summary, opts.max_iter, ctl.threads, remaining) =>
-        {
-            let cost = probed.summary;
-            let primal_price = estimate_ipm_price_secs(
-                lp.num_row,
-                lp.num_col,
-                lp.a_value.len(),
-                &cost,
-                ctl.threads,
-            );
-            let dual_plan = probe_dualize_candidate(
-                lp,
-                Some((&cost, primal_price)),
-                &opts,
-                ctl,
-                scaling,
-                (3, 10),
-                "Dualize",
-            );
-            if ctl.is_stopped() {
-                return (
-                    terminal_result(LpStatus::TimeLimit),
-                    IpmReport {
-                        barrier_time: start.elapsed(),
-                        ..Default::default()
-                    },
+
+    // Fast-path dualization for overwhelmingly tall-and-skinny LPs (e.g. support10 105k x 9k):
+    // probing the huge primal KKT first wastes seconds and often trips `barrier_work_fits`
+    // before the tiny dualized system is ever considered.
+    let mut preprobed_dual: Option<DualizedPlan> = None;
+    if dualize_eligible(lp)
+        && lp.num_row >= 4 * lp.num_col.max(1)
+        && let Some(d_plan) =
+            probe_dualize_candidate(lp, None, &opts, ctl, scaling, (3, 10), "Dualize(fast)")
+        && barrier_work_fits(
+            &d_plan.probed.summary,
+            opts.max_iter,
+            ctl.threads,
+            remaining,
+        )
+    {
+        preprobed_dual = Some(d_plan);
+    }
+    if ctl.is_stopped() {
+        return (
+            terminal_result(LpStatus::TimeLimit),
+            IpmReport {
+                barrier_time: start.elapsed(),
+                ..Default::default()
+            },
+        );
+    }
+
+    let probe = if preprobed_dual.is_some() {
+        Err(("dualize-fast", KktError::Interrupted))
+    } else {
+        PreparedForm::prepare(lp, scaling, ctl)
+            .map_err(|e| ("preparation", e))
+            .and_then(|prepared| {
+                if ctl.is_stopped() {
+                    return Err(("KKT analysis", KktError::Interrupted));
+                }
+                probe_kkt_plan(prepared.form(), &opts.kkt, ctl)
+                    .map(|probed| (prepared, probed))
+                    .map_err(|e| ("KKT analysis", e))
+            })
+    };
+    let remaining = ctl
+        .deadline
+        .map(|end| end.saturating_duration_since(Instant::now()));
+
+    // Even when the primal KKT exceeds `barrier_work_fits` (or fails), still try
+    // dualization on eligible tall models before bailing out to Simplex.
+    if preprobed_dual.is_none()
+        && dualize_eligible(lp)
+        && !matches!(
+            &probe,
+            Ok((_, p)) if barrier_work_fits(&p.summary, opts.max_iter, ctl.threads, remaining)
+        )
+        && let Some(d_plan) =
+            probe_dualize_candidate(lp, None, &opts, ctl, scaling, (3, 10), "Dualize(fallback)")
+        && barrier_work_fits(
+            &d_plan.probed.summary,
+            opts.max_iter,
+            ctl.threads,
+            remaining,
+        )
+    {
+        preprobed_dual = Some(d_plan);
+    }
+
+    let admitted = if let Some(dp) = preprobed_dual {
+        let eff_price = dp.price;
+        let eff_aug = dp.probed.summary.selected_augmented;
+        Ok((None, Some(dp), eff_price, eff_aug))
+    } else {
+        match probe {
+            Ok((prepared, probed))
+                if barrier_work_fits(&probed.summary, opts.max_iter, ctl.threads, remaining) =>
+            {
+                let cost = probed.summary;
+                let primal_price = estimate_ipm_price_secs(
+                    lp.num_row,
+                    lp.num_col,
+                    lp.a_value.len(),
+                    &cost,
+                    ctl.threads,
                 );
+                let dual_plan = probe_dualize_candidate(
+                    lp,
+                    Some((&cost, primal_price)),
+                    &opts,
+                    ctl,
+                    scaling,
+                    (3, 10),
+                    "Dualize",
+                );
+                if ctl.is_stopped() {
+                    return (
+                        terminal_result(LpStatus::TimeLimit),
+                        IpmReport {
+                            barrier_time: start.elapsed(),
+                            ..Default::default()
+                        },
+                    );
+                }
+                let primal_plan = dual_plan.is_none().then_some((prepared, probed));
+                let (eff_price, eff_aug) = match &dual_plan {
+                    Some(dp) => (dp.price, dp.probed.summary.selected_augmented),
+                    None => (primal_price, cost.selected_augmented),
+                };
+                Ok((primal_plan, dual_plan, eff_price, eff_aug))
             }
-            let primal_plan = dual_plan.is_none().then_some((prepared, probed));
-            let (eff_price, eff_aug) = match &dual_plan {
-                Some(dp) => (dp.price, dp.probed.summary.selected_augmented),
-                None => (primal_price, cost.selected_augmented),
-            };
+            Ok((_, probed)) => Err((
+                format!(
+                    "ipm-symbolic-factor-work flops_per_factor={:.0}",
+                    probed.summary.estimated_flops
+                ),
+                false,
+            )),
+            Err((phase, err)) => Err((
+                format!("{phase}: {err:?}"),
+                matches!(err, KktError::MemoryBudget { .. }),
+            )),
+        }
+    };
+
+    let (reason, memory_limit) = match admitted {
+        Ok((primal_plan, dual_plan, eff_price, eff_aug)) => {
             let rem_now = ctl
                 .deadline
                 .map(|end| end.saturating_duration_since(Instant::now()));
@@ -1571,6 +1698,7 @@ fn try_auto_barrier(
                 );
             }
             let (prepared, probed) = primal_plan.expect("primal plan retained");
+            let cost = probed.summary;
             opts.kkt.formulation = if cost.selected_augmented {
                 KktFormulation::Augmented
             } else {
@@ -1589,17 +1717,7 @@ fn try_auto_barrier(
             }
             return (result, report);
         }
-        Ok((_, probed)) => (
-            format!(
-                "ipm-symbolic-factor-work flops_per_factor={:.0}",
-                probed.summary.estimated_flops
-            ),
-            false,
-        ),
-        Err((phase, err)) => (
-            format!("{phase}: {err:?}"),
-            matches!(err, KktError::MemoryBudget { .. }),
-        ),
+        Err(err) => err,
     };
     let status = if ctl.is_stopped() {
         LpStatus::TimeLimit

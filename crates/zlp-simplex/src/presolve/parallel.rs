@@ -31,6 +31,9 @@ type DigestMap<V> = HashMap<u64, V, BuildHasherDefault<IdentityU64Hasher>>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ParallelMatch {
     Exact,
+    /// Matrix entries match with exact scale `alpha`, but costs are not
+    /// proportional (eligible for parallel column dominance fixing).
+    MatrixExactCostDiff,
     /// Support matches and values are approximately proportional, so the
     /// reciprocal orientation `(candidate, rep)` may still have an exact scale.
     NeedsReverse,
@@ -123,16 +126,27 @@ impl Presolver {
             return ParallelMatch::Mismatch;
         }
         let mut cost_inexact = false;
+        let mut cost_diff = false;
         if axis == ParallelAxis::Column
             && !exact_product(alpha, self.col_cost[keep], self.col_cost[other])
         {
             let ck = self.col_cost[keep];
             let co = self.col_cost[other];
             let approx_ok = (alpha * ck - co).abs() <= 1e-11 * co.abs().max(1.0);
-            if !approx_ok {
-                return ParallelMatch::Mismatch;
+            if approx_ok {
+                cost_inexact = true;
+            } else {
+                // Keep checking matrix proportionality only when either column can
+                // act as an unbounded donor for parallel-column dominance.
+                let can_dominate = ((!has_ub(self.col_ub[keep]) || !has_lb(self.col_lb[keep]))
+                    && (has_lb(self.col_lb[other]) || has_ub(self.col_ub[other])))
+                    || ((!has_ub(self.col_ub[other]) || !has_lb(self.col_lb[other]))
+                        && (has_lb(self.col_lb[keep]) || has_ub(self.col_ub[keep])));
+                if !can_dominate {
+                    return ParallelMatch::Mismatch;
+                }
+                cost_diff = true;
             }
-            cost_inexact = true;
         }
         for &e in rep {
             let entry = self.entries[e as usize];
@@ -161,11 +175,57 @@ impl Presolver {
             }
             return ParallelMatch::Mismatch;
         }
-        if exact {
+        if cost_diff {
+            if exact {
+                ParallelMatch::MatrixExactCostDiff
+            } else {
+                ParallelMatch::NeedsReverse
+            }
+        } else if exact {
             ParallelMatch::Exact
         } else {
             ParallelMatch::NeedsReverse
         }
+    }
+
+    /// Fix a parallel column `victim` to a finite bound when `donor` has
+    /// `A_{*, victim} = alpha * A_{*, donor}` (exact), is unbounded in the
+    /// absorbing direction, and has no worse marginal cost (`alpha * c_donor`).
+    /// Because `donor` remains active with an open bound in the absorbing
+    /// direction, every dual-feasible `y` of the reduced LP automatically gives
+    /// `victim` a valid reduced-cost sign under `PostsolveOp::FixCol`.
+    fn try_parallel_col_dominance(&mut self, donor: usize, victim: usize, alpha: f64) -> bool {
+        let transfer_cost = alpha * self.col_cost[donor];
+        if !exact_product(alpha, self.col_cost[donor], transfer_cost) {
+            return false;
+        }
+        let c_victim = self.col_cost[victim];
+        let can_reduce = c_victim >= transfer_cost
+            && if alpha > 0.0 {
+                !has_ub(self.col_ub[donor])
+            } else {
+                !has_lb(self.col_lb[donor])
+            };
+        let can_increase = c_victim <= transfer_cost
+            && if alpha > 0.0 {
+                !has_lb(self.col_lb[donor])
+            } else {
+                !has_ub(self.col_ub[donor])
+            };
+        let bound = if can_reduce && has_lb(self.col_lb[victim]) {
+            self.col_lb[victim]
+        } else if can_increase && has_ub(self.col_ub[victim]) {
+            self.col_ub[victim]
+        } else {
+            return false;
+        };
+        let mut shifted_rows = Vec::new();
+        if !self.can_shift_exactly(victim, bound, &mut shifted_rows) {
+            return false;
+        }
+        self.fix_col(victim, bound);
+        self.stats.dual_fixed_cols += 1;
+        true
     }
 
     pub(super) fn merge_parallel_rows(
@@ -283,6 +343,17 @@ impl Presolver {
             *work = work.saturating_add(axis.support(self, keep.0).len().saturating_mul(2));
             match self.parallel_matches(axis, keep.0, other.0, scale, scratch) {
                 ParallelMatch::Exact => {}
+                ParallelMatch::MatrixExactCostDiff => {
+                    if axis == ParallelAxis::Column
+                        && self.try_parallel_col_dominance(keep.0, other.0, scale)
+                    {
+                        return (LoopOutcome::Continue, Some(keep));
+                    }
+                    if idx == 0 {
+                        continue;
+                    }
+                    break;
+                }
                 ParallelMatch::NeedsReverse if idx == 0 => continue,
                 ParallelMatch::NeedsReverse | ParallelMatch::Mismatch => break,
             }

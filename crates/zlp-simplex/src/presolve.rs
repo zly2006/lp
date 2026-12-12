@@ -992,14 +992,20 @@ impl Presolver {
         }
 
         // Rule 6a: A singleton can use the same checked substitution without
-        // waiting for the global candidate pass. Bound proofs share a scan budget.
+        // waiting for the global candidate pass. A doubleton equality transfers
+        // bounds directly onto its partner in O(1) without scanning or budget.
         if nnz == 1 {
             let entry = self.entries[self.col_entries[c][0] as usize];
             let r = entry.row as usize;
             let row_len = self.row_entries[r].len();
             if self.is_eq_row(r) && row_len >= 2 {
                 let rhs = self.row_lb[r];
-                if row_len <= self.substitution_scan_budget {
+                if row_len == 2 {
+                    if self.aggregate(r, c, rhs, AGGREGATION_MAX_FILL) {
+                        self.stats.dual_fixed_cols += 1;
+                        return (LoopOutcome::Continue, true);
+                    }
+                } else if row_len <= self.substitution_scan_budget {
                     self.substitution_scan_budget -= row_len;
                     if (!has_lb(lb) || self.row_implies_bound(entry, (rhs, rhs), true, lb))
                         && (!has_ub(ub) || self.row_implies_bound(entry, (rhs, rhs), false, ub))

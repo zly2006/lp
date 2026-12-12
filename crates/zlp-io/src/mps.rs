@@ -599,8 +599,9 @@ impl LpModel {
                         return Ok(false);
                     }
                     let cname = tokens[0];
-                    let col_idx = if last_col_idx.is_some() && last_col_name.as_slice() == cname {
-                        let idx = last_col_idx.unwrap();
+                    let col_idx = if let Some(idx) = last_col_idx
+                        && last_col_name.as_slice() == cname
+                    {
                         if in_int_section {
                             col_is_int[idx] = true;
                             col_in_intorg[idx] = true;

@@ -563,15 +563,95 @@ fn supernodal_sweep<const TRANSPOSE: bool>(
     values: &[f64],
     x: &mut [f64],
     ldlt: bool,
+    threads: usize,
     stack: &mut MemStack,
 ) {
     let n_sn = s.n_supernodes();
+    let s_end = s.supernode_end();
+    let val_ptr = s.col_ptr_for_val();
     for index in 0..n_sn {
         let b = if TRANSPOSE { n_sn - 1 - index } else { index };
         let node = s.supernode(b);
-        let (first, end, rows) = (node.start(), s.supernode_end()[b], node.pattern());
-        let (width, stride) = (end - first, end - first + rows.len());
-        let panel = &values[s.col_ptr_for_val()[b]..s.col_ptr_for_val()[b + 1]];
+        let (first, end, rows) = (node.start(), s_end[b], node.pattern());
+        let width = end - first;
+        let stride = width + rows.len();
+        let panel = &values[val_ptr[b]..val_ptr[b + 1]];
+        // Zero-copy register fast paths for narrow supernodes (typically >90% of
+        // supernodes on sparse LP KKT factors): avoids MemStack setup, slice copies,
+        // and general tiled panel dispatch.
+        if width == 1 {
+            if !TRANSPOSE {
+                let v = if ldlt {
+                    x[first]
+                } else {
+                    let v = x[first] / panel[0];
+                    x[first] = v;
+                    v
+                };
+                if v != 0.0 {
+                    for (&l, &r) in panel[1..stride].iter().zip(rows) {
+                        // SAFETY: `r < x.len()` from symbolic Cholesky pattern.
+                        unsafe { *x.get_unchecked_mut(r) -= l * v };
+                    }
+                }
+            } else {
+                let mut v = if ldlt { x[first] / panel[0] } else { x[first] };
+                for (&l, &r) in panel[1..stride].iter().zip(rows) {
+                    // SAFETY: `r < x.len()` from symbolic Cholesky pattern.
+                    v -= l * unsafe { *x.get_unchecked(r) };
+                }
+                x[first] = if ldlt { v } else { v / panel[0] };
+            }
+            continue;
+        }
+        if width <= 4 {
+            let mut head = [0.0_f64; 4];
+            head[..width].copy_from_slice(&x[first..(first + width)]);
+            if !TRANSPOSE {
+                for j in 0..width {
+                    let col_off = j * stride;
+                    if !ldlt {
+                        head[j] /= panel[col_off + j];
+                    }
+                    let wj = head[j];
+                    for k in (j + 1)..width {
+                        head[k] -= panel[col_off + k] * wj;
+                    }
+                }
+                x[first..(first + width)].copy_from_slice(&head[..width]);
+                for (k, &r) in rows.iter().enumerate() {
+                    let mut delta = 0.0;
+                    for j in 0..width {
+                        delta = panel[j * stride + width + k].mul_add(head[j], delta);
+                    }
+                    // SAFETY: `r < x.len()` from symbolic Cholesky pattern.
+                    unsafe { *x.get_unchecked_mut(r) -= delta };
+                }
+            } else {
+                if ldlt {
+                    for j in 0..width {
+                        head[j] /= panel[j * stride + j];
+                    }
+                }
+                for (k, &r) in rows.iter().enumerate() {
+                    // SAFETY: `r < x.len()` from symbolic Cholesky pattern.
+                    let xr = unsafe { *x.get_unchecked(r) };
+                    for j in 0..width {
+                        head[j] -= panel[j * stride + width + k] * xr;
+                    }
+                }
+                for j in (0..width).rev() {
+                    let col_off = j * stride;
+                    let mut v = head[j];
+                    for k in (j + 1)..width {
+                        v -= panel[col_off + k] * head[k];
+                    }
+                    head[j] = if ldlt { v } else { v / panel[col_off + j] };
+                }
+                x[first..(first + width)].copy_from_slice(&head[..width]);
+            }
+            continue;
+        }
         let (mut local, _) = stack.make_with(stride, |i| {
             if i < width {
                 x[first + i]
@@ -581,11 +661,16 @@ fn supernodal_sweep<const TRANSPOSE: bool>(
                 0.0
             }
         });
-        solve_supernode_local::<TRANSPOSE>(panel, width, stride, ldlt, &mut local);
+        if threads > 1 && width >= 256 && stride >= 1024 && width * stride >= 500_000 {
+            solve_supernode_local_par::<TRANSPOSE>(panel, width, stride, ldlt, &mut local, threads);
+        } else {
+            solve_supernode_local::<TRANSPOSE>(panel, width, stride, ldlt, &mut local);
+        }
         x[first..end].copy_from_slice(&local[..width]);
         if !TRANSPOSE {
             for (&v, &i) in local[width..].iter().zip(rows) {
-                x[i] += v;
+                // SAFETY: `i < x.len()` from symbolic Cholesky pattern.
+                unsafe { *x.get_unchecked_mut(i) += v };
             }
         }
     }
@@ -596,6 +681,10 @@ struct DescUpdate {
     d: u32,
     pat_start: u32,
     mid_len: u32,
+    /// Relative column range `[first_col, last_col]` within the target supernode `b`.
+    /// Stored inline so stripe workers can skip or early-break without chasing `d`'s pattern.
+    first_col: u32,
+    last_col: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -612,6 +701,7 @@ unsafe impl Sync for SendMutFactor {}
 
 impl SendMutFactor {
     #[inline]
+    #[allow(clippy::mut_from_ref)]
     unsafe fn slice_mut(&self, start: usize, end: usize) -> &mut [f64] {
         debug_assert!(start <= end && end <= self.len);
         unsafe { std::slice::from_raw_parts_mut(self.ptr.add(start), end - start) }
@@ -629,10 +719,6 @@ struct EtreeScratch {
     tmp_mat: Vec<f64>,
     ld_scaled: Vec<f64>,
     chol_buf: MemBuffer,
-    solve_local: Vec<f64>,
-    solve_acc: Vec<f64>,
-    solve_touched: Vec<usize>,
-    solve_marked: Vec<u8>,
 }
 
 impl EtreeScratch {
@@ -643,20 +729,24 @@ impl EtreeScratch {
             tmp_mat: Vec::new(),
             ld_scaled: Vec::new(),
             chol_buf: MemBuffer::new(chol_req),
-            solve_local: Vec::new(),
-            solve_acc: Vec::new(),
-            solve_touched: Vec::new(),
-            solve_marked: Vec::new(),
         }
     }
+}
 
-    fn ensure_solve_bufs(&mut self, n: usize, front: usize) {
-        if self.solve_local.len() < front {
-            self.solve_local.resize(front, 0.0);
-        }
-        if self.solve_acc.len() < n {
-            self.solve_acc.resize(n, 0.0);
-            self.solve_marked.resize(n, 0);
+struct SolveScratch {
+    solve_local: Vec<f64>,
+    solve_acc: Vec<f64>,
+    solve_touched: Vec<usize>,
+    solve_marked: Vec<u8>,
+}
+
+impl SolveScratch {
+    fn new(n: usize, front: usize) -> Self {
+        Self {
+            solve_local: vec![0.0; front],
+            solve_acc: vec![0.0; n],
+            solve_touched: Vec::new(),
+            solve_marked: vec![0; n],
         }
     }
 }
@@ -723,6 +813,7 @@ struct SupernodalEtree {
     has_parallel_solve: bool,
     chol_req: StackReq,
     scratch_pool: Mutex<Vec<EtreeScratch>>,
+    solve_pool: Mutex<Vec<SolveScratch>>,
     stripe_pool: Mutex<Vec<StripeScratch>>,
 }
 
@@ -785,7 +876,9 @@ impl SupernodalEtree {
             DescUpdate {
                 d: 0,
                 pat_start: 0,
-                mid_len: 0
+                mid_len: 0,
+                first_col: 0,
+                last_col: 0,
             };
             desc_ptr[n_sn]
         ];
@@ -797,14 +890,28 @@ impl SupernodalEtree {
             let (d_ncols, pat) = (s_end[d] - s_begin[d], s.supernode(d).pattern());
             for_each_pat_run(pat, &col_to_sn, |b, idx, end| {
                 let slot = &mut desc_cur[b];
+                let b_start = s_begin[b];
                 desc_entries[*slot] = DescUpdate {
                     d: d as u32,
                     pat_start: idx as u32,
                     mid_len: (end - idx) as u32,
+                    first_col: (pat[idx] - b_start) as u32,
+                    last_col: (pat[end - 1] - b_start) as u32,
                 };
                 *slot += 1;
                 node_update_flops[b] += ((pat.len() - idx) * (end - idx) * d_ncols) as f64;
             });
+        }
+        // Sort each supernode's descendant list by `first_col` so stripe workers
+        // can early-break once `first_col >= c1` without scanning trailing updates.
+        for b in 0..n_sn {
+            if (b & 4095) == 0 {
+                check_stop(ctl)?;
+            }
+            let range = desc_ptr[b]..desc_ptr[b + 1];
+            if range.len() > 1 {
+                desc_entries[range].sort_unstable_by_key(|u| (u.first_col, u.d));
+            }
         }
         let (mut subtree_flops, mut subtree_nnz, mut max_front) =
             (vec![0.0_f64; n_sn], vec![0usize; n_sn], 0);
@@ -823,7 +930,7 @@ impl SupernodalEtree {
             }
             (subtree_flops[b], subtree_nnz[b]) = (fl, nz);
         }
-        const PAR_SOLVE_BRANCH_NNZ: usize = 250_000;
+        const PAR_SOLVE_BRANCH_NNZ: usize = 500_000;
         let has_parallel_solve = roots
             .iter()
             .filter(|&&r| subtree_nnz[r as usize] >= PAR_SOLVE_BRANCH_NNZ)
@@ -842,6 +949,29 @@ impl SupernodalEtree {
         } else {
             dense_llt::cholesky_in_place_scratch::<f64>(max_ncols, panel_par, Default::default())
         };
+        if ipm_profile_enabled() {
+            let mut sn_w1 = 0usize;
+            let mut sn_le4 = 0usize;
+            let mut sn_ge32 = 0usize;
+            for b in 0..n_sn {
+                let w = s_end[b] - s_begin[b];
+                if w == 1 {
+                    sn_w1 += 1;
+                }
+                if w <= 4 {
+                    sn_le4 += 1;
+                }
+                if w >= 32 {
+                    sn_ge32 += 1;
+                }
+            }
+            eprintln!(
+                "    [Etree] n_sn={n_sn} (w=1:{sn_w1}, w<=4:{sn_le4}, w>=32:{sn_ge32}) max_w={max_ncols} max_front={max_front} desc={} roots={} par_solve={has_parallel_solve} len_val={}",
+                desc_entries.len(),
+                roots.len(),
+                s.len_val()
+            );
+        }
         Ok(Self {
             children_ptr,
             children_idx,
@@ -855,6 +985,7 @@ impl SupernodalEtree {
             has_parallel_solve,
             chol_req,
             scratch_pool: Mutex::new(Vec::new()),
+            solve_pool: Mutex::new(Vec::new()),
             stripe_pool: Mutex::new(Vec::new()),
         })
     }
@@ -870,6 +1001,21 @@ impl SupernodalEtree {
 
     fn put_scratch(&self, buf: EtreeScratch) {
         if let Ok(mut pool) = self.scratch_pool.lock() {
+            pool.push(buf);
+        }
+    }
+
+    fn take_solve_scratch(&self, n: usize) -> SolveScratch {
+        if let Ok(mut pool) = self.solve_pool.lock()
+            && let Some(buf) = pool.pop()
+        {
+            return buf;
+        }
+        SolveScratch::new(n, self.max_front)
+    }
+
+    fn put_solve_scratch(&self, buf: SolveScratch) {
+        if let Ok(mut pool) = self.solve_pool.lock() {
             pool.push(buf);
         }
     }
@@ -904,33 +1050,41 @@ fn apply_desc_updates_to_stripe<const LDLT: bool>(
         (s.supernode_begin(), s.supernode_end(), s.col_ptr_for_val());
     let (col_lo, col_hi) = (s_start + c0, s_start + c1);
     let stripe_cols = c1 - c0;
+    let pat_empty = s_nrows == s_end - s_start;
     for (
         desc_idx,
         &DescUpdate {
             d,
             pat_start,
             mid_len,
+            first_col,
+            last_col,
         },
     ) in descs.iter().enumerate()
     {
-        if (desc_idx & 15) == 0
+        if (desc_idx & 63) == 0
             && (abort.load(AtomicOrdering::Relaxed)
                 || cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed)))
         {
             return Err("aborted");
         }
+        // `descs` is sorted by `first_col`; once `first_col >= c1` no remaining
+        // descendant can overlap `[c0, c1)`.
+        if first_col as usize >= c1 {
+            break;
+        }
+        if (last_col as usize) < c0 {
+            continue;
+        }
         let (d, ps, ml) = (d as usize, pat_start as usize, mid_len as usize);
         let d_pat = s.supernode(d).pattern();
         let mid_pat = &d_pat[ps..ps + ml];
-        if mid_pat[ml - 1] < col_lo || mid_pat[0] >= col_hi {
-            continue;
-        }
-        let lo = if mid_pat[0] >= col_lo {
+        let lo = if first_col as usize >= c0 {
             0
         } else {
             mid_pat.partition_point(|&r| r < col_lo)
         };
-        let hi = if mid_pat[ml - 1] < col_hi {
+        let hi = if (last_col as usize) < c1 {
             ml
         } else {
             lo + mid_pat[lo..].partition_point(|&r| r < col_hi)
@@ -943,33 +1097,122 @@ fn apply_desc_updates_to_stripe<const LDLT: bool>(
         // SAFETY: `d` is a completed descendant of `b`.
         let ld = unsafe { l_vals.slice_ref(val_ptr[d], val_ptr[d + 1]) };
         let (sub_rows, sub_cols, d_row_base) = (d_pat.len() - ps - lo, hi - lo, d_ncols + ps + lo);
-        row_map.clear();
-        row_map.extend(d_pat[ps + lo..].iter().map(|&r| {
-            if r >= s_end {
-                g2l[r] as usize
-            } else {
-                r - s_start
+        // Fast path for width-1 descendants (majority of updates on sparse LP graphs):
+        // avoids inner k-loop and, when `pat_empty`, avoids building `row_map` / touching `g2l`.
+        if d_ncols == 1 {
+            let d0 = if LDLT { -ld[0] } else { -1.0 };
+            if d0 == 0.0 {
+                continue;
             }
-        }));
-        let update_ops = sub_rows * sub_cols * d_ncols;
-        if d_ncols <= 4 || sub_cols <= 4 || update_ops < 8192 {
-            for c_rel in 0..sub_cols {
-                let dst_off = (mid_pat[lo + c_rel] - col_lo) * s_nrows;
-                let dst_col = &mut stripe_buf[dst_off..dst_off + s_nrows];
-                let r_slice = &row_map[c_rel..sub_rows];
-                for k in 0..d_ncols {
-                    let col_off = k * d_nrows + d_row_base;
-                    let w = -ld[col_off + c_rel] * if LDLT { ld[k * d_nrows + k] } else { 1.0 };
+            let src = &ld[d_row_base..d_row_base + sub_rows];
+            let tail_pat = &d_pat[ps + lo..];
+            if sub_rows == 1 {
+                let dst_off = (mid_pat[lo] - col_lo) * s_nrows;
+                let ri = tail_pat[0] - s_start;
+                let v0 = src[0];
+                // SAFETY: `ri < s_nrows` and `dst_off + ri < stripe_buf.len()`.
+                unsafe { *stripe_buf.get_unchecked_mut(dst_off + ri) += d0 * v0 * v0 };
+                continue;
+            }
+            if pat_empty {
+                for c_rel in 0..sub_cols {
+                    let w = d0 * src[c_rel];
                     if w == 0.0 {
                         continue;
                     }
-                    for (&ri, &v) in r_slice.iter().zip(&ld[col_off + c_rel..col_off + sub_rows]) {
+                    let dst_off = (mid_pat[lo + c_rel] - col_lo) * s_nrows;
+                    let dst_col = &mut stripe_buf[dst_off..dst_off + s_nrows];
+                    for (&r, &v) in tail_pat[c_rel..].iter().zip(&src[c_rel..]) {
+                        // SAFETY: `pat_empty` implies `r < s_end`, so `r - s_start < s_nrows`.
+                        unsafe { *dst_col.get_unchecked_mut(r - s_start) += w * v };
+                    }
+                }
+            } else {
+                row_map.clear();
+                row_map.extend(tail_pat.iter().map(|&r| {
+                    if r >= s_end {
+                        g2l[r] as usize
+                    } else {
+                        r - s_start
+                    }
+                }));
+                for c_rel in 0..sub_cols {
+                    let w = d0 * src[c_rel];
+                    if w == 0.0 {
+                        continue;
+                    }
+                    let dst_off = (mid_pat[lo + c_rel] - col_lo) * s_nrows;
+                    let dst_col = &mut stripe_buf[dst_off..dst_off + s_nrows];
+                    for (&ri, &v) in row_map[c_rel..sub_rows].iter().zip(&src[c_rel..sub_rows]) {
                         // SAFETY: `ri < s_nrows` from symbolic pattern.
                         unsafe { *dst_col.get_unchecked_mut(ri) += w * v };
                     }
                 }
             }
+            continue;
+        }
+        let update_ops = sub_rows * sub_cols * d_ncols;
+        if d_ncols <= 4 || sub_cols <= 4 || update_ops < 8192 {
+            let tail_pat = &d_pat[ps + lo..];
+            if pat_empty {
+                for c_rel in 0..sub_cols {
+                    let dst_off = (mid_pat[lo + c_rel] - col_lo) * s_nrows;
+                    let dst_col = &mut stripe_buf[dst_off..dst_off + s_nrows];
+                    let r_slice = &tail_pat[c_rel..];
+                    for k in 0..d_ncols {
+                        let col_off = k * d_nrows + d_row_base;
+                        let w = -ld[col_off + c_rel] * if LDLT { ld[k * d_nrows + k] } else { 1.0 };
+                        if w == 0.0 {
+                            continue;
+                        }
+                        for (&r, &v) in r_slice.iter().zip(&ld[col_off + c_rel..col_off + sub_rows])
+                        {
+                            // SAFETY: `pat_empty` implies `r - s_start < s_nrows`.
+                            unsafe { *dst_col.get_unchecked_mut(r - s_start) += w * v };
+                        }
+                    }
+                }
+            } else {
+                row_map.clear();
+                row_map.extend(tail_pat.iter().map(|&r| {
+                    if r >= s_end {
+                        g2l[r] as usize
+                    } else {
+                        r - s_start
+                    }
+                }));
+                for c_rel in 0..sub_cols {
+                    let dst_off = (mid_pat[lo + c_rel] - col_lo) * s_nrows;
+                    let dst_col = &mut stripe_buf[dst_off..dst_off + s_nrows];
+                    let r_slice = &row_map[c_rel..sub_rows];
+                    for k in 0..d_ncols {
+                        let col_off = k * d_nrows + d_row_base;
+                        let w = -ld[col_off + c_rel] * if LDLT { ld[k * d_nrows + k] } else { 1.0 };
+                        if w == 0.0 {
+                            continue;
+                        }
+                        for (&ri, &v) in
+                            r_slice.iter().zip(&ld[col_off + c_rel..col_off + sub_rows])
+                        {
+                            // SAFETY: `ri < s_nrows` from symbolic pattern.
+                            unsafe { *dst_col.get_unchecked_mut(ri) += w * v };
+                        }
+                    }
+                }
+            }
         } else {
+            row_map.clear();
+            if pat_empty {
+                row_map.extend(d_pat[ps + lo..].iter().map(|&r| r - s_start));
+            } else {
+                row_map.extend(d_pat[ps + lo..].iter().map(|&r| {
+                    if r >= s_end {
+                        g2l[r] as usize
+                    } else {
+                        r - s_start
+                    }
+                }));
+            }
             let par = if !matches!(gemm_par, Par::Seq) && update_ops >= 500_000 {
                 gemm_par
             } else {
@@ -1148,38 +1391,68 @@ impl<'a> EtreeFactorCtx<'a> {
         } else {
             ls_slice.fill(0.0);
         }
-        for (i, &r) in s_pat.iter().enumerate() {
-            tls.g2l[r] = (i + s_ncols) as u32;
-        }
-        for j in s_start..s_end {
-            let col_base = (j - s_start) * s_nrows;
-            for (&i, &v) in self
-                .input
-                .symbolic()
-                .row_idx_of_col_raw(j)
-                .iter()
-                .zip(self.input.val_of_col(j))
-            {
-                if i >= j {
-                    let ix = if i >= s_end {
-                        tls.g2l[i] as usize
-                    } else {
-                        i - s_start
-                    };
-                    ls_slice[col_base + ix] += v;
+        let descs = &self.etree.desc_entries[self.etree.desc_ptr[b]..self.etree.desc_ptr[b + 1]];
+        // Leaf supernodes (`descs.is_empty()`) need no `g2l` map: both input
+        // columns and `s_pat` are strictly increasing, so a linear merge avoids
+        // random L2/L3 cache misses into the full-length `tls.g2l` array.
+        let used_g2l = !descs.is_empty() && s_pat_len > 0;
+        if used_g2l {
+            for (i, &r) in s_pat.iter().enumerate() {
+                tls.g2l[r] = (i + s_ncols) as u32;
+            }
+            for j in s_start..s_end {
+                let col_base = (j - s_start) * s_nrows;
+                for (&i, &v) in self
+                    .input
+                    .symbolic()
+                    .row_idx_of_col_raw(j)
+                    .iter()
+                    .zip(self.input.val_of_col(j))
+                {
+                    if i >= j {
+                        let ix = if i >= s_end {
+                            tls.g2l[i] as usize
+                        } else {
+                            i - s_start
+                        };
+                        ls_slice[col_base + ix] += v;
+                    }
+                }
+            }
+        } else {
+            for j in s_start..s_end {
+                let col_base = (j - s_start) * s_nrows;
+                let mut pat_pos = 0usize;
+                for (&i, &v) in self
+                    .input
+                    .symbolic()
+                    .row_idx_of_col_raw(j)
+                    .iter()
+                    .zip(self.input.val_of_col(j))
+                {
+                    if i >= j {
+                        let ix = if i >= s_end {
+                            while s_pat[pat_pos] < i {
+                                pat_pos += 1;
+                            }
+                            s_ncols + pat_pos
+                        } else {
+                            i - s_start
+                        };
+                        ls_slice[col_base + ix] += v;
+                    }
                 }
             }
         }
-        let descs = &self.etree.desc_entries[self.etree.desc_ptr[b]..self.etree.desc_ptr[b + 1]];
         let desc_res = if !descs.is_empty() {
             let use_stripe_par = avail_threads > 1
-                && s_ncols >= 16
+                && s_ncols >= 32
                 && self.etree.node_update_flops[b] >= 500_000.0
-                && (descs.len() >= 4 || s_ncols >= avail_threads * 8);
+                && (descs.len() >= 4 || s_ncols >= avail_threads * 16);
             if use_stripe_par {
-                // Over-decompose by 2x stripes so Rayon work-stealing balances
-                // uneven descendant coverage across supernode columns.
-                let n_stripes = (avail_threads * 2).min(s_ncols / 4).max(1);
+                // Over-decompose by 2x stripes (keeping stripes >= 16 cols wide) so
+                // Rayon work-stealing balances uneven descendant coverage.
+                let n_stripes = (avail_threads * 2).min(s_ncols / 16).max(1);
                 let stripe_w = s_ncols.div_ceil(n_stripes);
                 let g2l_ref: &[u32] = &tls.g2l;
                 ls_slice
@@ -1355,8 +1628,10 @@ impl<'a> EtreeFactorCtx<'a> {
                     })
                 }
             };
-        for &r in s_pat {
-            tls.g2l[r] = u32::MAX;
+        if used_g2l {
+            for &r in s_pat {
+                tls.g2l[r] = u32::MAX;
+            }
         }
         res
     }
@@ -1402,18 +1677,18 @@ impl<'a> EtreeFactorCtx<'a> {
             } else {
                 // Execute tiny leaf subtrees inline on `tls` to avoid Mutex/Rayon
                 // overhead, and dispatch only non-trivial subtrees in parallel.
+                let mut heavy_children = Vec::with_capacity(par_count);
                 for &c in children {
                     let c_idx = c as usize;
                     if self.etree.subtree_flops[c_idx] < MIN_PAR_CHILD_FLOPS {
                         self.factor_subtree::<LDLT>(c_idx, 1, tls)?;
+                    } else {
+                        heavy_children.push(c);
                     }
                 }
-                children.par_iter().try_for_each(|&c| {
+                heavy_children.par_iter().try_for_each(|&c| {
                     let c_idx = c as usize;
                     let fl = self.etree.subtree_flops[c_idx];
-                    if fl < MIN_PAR_CHILD_FLOPS {
-                        return Ok(());
-                    }
                     let share = ((fl / par_total.max(1.0)) * avail_threads as f64).round() as usize;
                     self.factor_subtree_root::<LDLT>(c_idx, share.clamp(1, avail_threads))
                 })?;
@@ -1512,7 +1787,7 @@ struct EtreeSolveCtx<'a> {
 
 impl<'a> EtreeSolveCtx<'a> {
     #[inline]
-    fn scatter(&self, limit_end: usize, tls: &mut EtreeScratch, i: usize, v: f64) {
+    fn scatter(&self, limit_end: usize, tls: &mut SolveScratch, i: usize, v: f64) {
         if i < limit_end {
             // SAFETY: post-order subtree `limit_end` owns `[sub_min..limit_end)`.
             unsafe { *self.x.ptr.add(i) += v };
@@ -1531,12 +1806,46 @@ impl<'a> EtreeSolveCtx<'a> {
         b: usize,
         limit_end: usize,
         avail_threads: usize,
-        tls: &mut EtreeScratch,
+        tls: &mut SolveScratch,
     ) {
         let node = self.s.supernode(b);
         let (first, end, rows) = (node.start(), self.s.supernode_end()[b], node.pattern());
         let (width, stride) = (end - first, end - first + rows.len());
         let panel = &self.values[self.s.col_ptr_for_val()[b]..self.s.col_ptr_for_val()[b + 1]];
+        if width == 1 {
+            // SAFETY: `first` is exclusively owned by supernode `b`; in backward
+            // sweep `rows` are strictly in already-completed ancestors (`>= end`).
+            if !TRANSPOSE {
+                let v = unsafe {
+                    let x0 = *self.x.ptr.add(first);
+                    if self.ldlt {
+                        x0
+                    } else {
+                        let v = x0 / panel[0];
+                        *self.x.ptr.add(first) = v;
+                        v
+                    }
+                };
+                if v != 0.0 {
+                    for (&l, &r) in panel[1..stride].iter().zip(rows) {
+                        self.scatter(limit_end, tls, r, -(l * v));
+                    }
+                }
+            } else {
+                unsafe {
+                    let mut v = if self.ldlt {
+                        *self.x.ptr.add(first) / panel[0]
+                    } else {
+                        *self.x.ptr.add(first)
+                    };
+                    for (&l, &r) in panel[1..stride].iter().zip(rows) {
+                        v -= l * *self.x.ptr.add(r);
+                    }
+                    *self.x.ptr.add(first) = if self.ldlt { v } else { v / panel[0] };
+                }
+            }
+            return;
+        }
         let local = &mut tls.solve_local[..stride];
         // SAFETY: `first..end` is exclusively owned by supernode `b`; in backward
         // sweep `rows` are strictly in already-completed ancestors (`>= end`).
@@ -1577,9 +1886,9 @@ impl<'a> EtreeSolveCtx<'a> {
         b: usize,
         limit_end: usize,
         avail_threads: usize,
-        tls: &mut EtreeScratch,
+        tls: &mut SolveScratch,
     ) {
-        const FORK_CHILD_NNZ: usize = 150_000;
+        const FORK_CHILD_NNZ: usize = 350_000;
         if TRANSPOSE {
             self.solve_node::<true>(b, limit_end, avail_threads, tls);
         }
@@ -1602,7 +1911,7 @@ impl<'a> EtreeSolveCtx<'a> {
                 .filter(|&&c| self.etree.subtree_nnz[c as usize] >= FORK_CHILD_NNZ)
                 .count();
             if heavy < 2 {
-                let iter_child = |c: u32, tls: &mut EtreeScratch| {
+                let iter_child = |c: u32, tls: &mut SolveScratch| {
                     let c_idx = c as usize;
                     let ct = if self.etree.subtree_nnz[c_idx] >= FORK_CHILD_NNZ * 2 {
                         avail_threads
@@ -1621,23 +1930,43 @@ impl<'a> EtreeSolveCtx<'a> {
                     }
                 }
             } else {
-                let total: usize = children
-                    .iter()
-                    .map(|&c| self.etree.subtree_nnz[c as usize])
-                    .sum();
+                // Run lightweight children inline on `tls` so we never allocate
+                // scratch buffers or lock `solve_pool` for tiny leaves.
+                let mut heavy_children = Vec::with_capacity(heavy);
+                let mut heavy_total = 0usize;
+                for &c in children {
+                    let c_idx = c as usize;
+                    let nz = self.etree.subtree_nnz[c_idx];
+                    if nz >= FORK_CHILD_NNZ {
+                        heavy_children.push(c);
+                        heavy_total += nz;
+                    }
+                }
                 let share = |c_idx: usize| {
-                    (((self.etree.subtree_nnz[c_idx] as f64 / total.max(1) as f64)
+                    (((self.etree.subtree_nnz[c_idx] as f64 / heavy_total.max(1) as f64)
                         * avail_threads as f64)
                         .round() as usize)
                         .clamp(1, avail_threads)
                 };
                 if TRANSPOSE {
-                    children.par_iter().for_each(|&c| {
+                    heavy_children.par_iter().for_each(|&c| {
                         let c_idx = c as usize;
                         self.sweep_root::<true>(c_idx, 0, share(c_idx));
                     });
+                    for &c in children.iter().rev() {
+                        let c_idx = c as usize;
+                        if self.etree.subtree_nnz[c_idx] < FORK_CHILD_NNZ {
+                            self.sweep_subtree::<true>(c_idx, limit_end, 1, tls);
+                        }
+                    }
                 } else {
-                    let upds: Vec<Vec<(usize, f64)>> = children
+                    for &c in children {
+                        let c_idx = c as usize;
+                        if self.etree.subtree_nnz[c_idx] < FORK_CHILD_NNZ {
+                            self.sweep_subtree::<false>(c_idx, limit_end, 1, tls);
+                        }
+                    }
+                    let upds: Vec<Vec<(usize, f64)>> = heavy_children
                         .par_iter()
                         .map(|&c| {
                             let c_idx = c as usize;
@@ -1667,8 +1996,7 @@ impl<'a> EtreeSolveCtx<'a> {
         limit_end: usize,
         threads: usize,
     ) -> Vec<(usize, f64)> {
-        let mut tls = self.etree.take_scratch(self.s.nrows());
-        tls.ensure_solve_bufs(self.s.nrows(), self.etree.max_front);
+        let mut tls = self.etree.take_solve_scratch(self.s.nrows());
         self.sweep_subtree::<TRANSPOSE>(b, limit_end, threads, &mut tls);
         let mut out = Vec::new();
         if !TRANSPOSE {
@@ -1678,7 +2006,7 @@ impl<'a> EtreeSolveCtx<'a> {
                 tls.solve_marked[i] = 0;
             }
         }
-        self.etree.put_scratch(tls);
+        self.etree.put_solve_scratch(tls);
         out
     }
 }
@@ -1788,15 +2116,15 @@ impl NumericFactor {
             && let Supernodal(s) = &self.symbolic
         {
             if self.threads > 1
-                && s.len_val() >= 1_500_000
+                && s.len_val() >= 4_000_000
                 && let Some(etree) = &self.etree
-                && (etree.has_parallel_solve || etree.max_front >= 1024)
+                && etree.has_parallel_solve
             {
                 supernodal_sweep_par(s, etree, &self.factor, rhs, self.ldlt, self.threads);
                 return;
             }
-            supernodal_sweep::<false>(s, &self.factor, rhs, self.ldlt, stack);
-            supernodal_sweep::<true>(s, &self.factor, rhs, self.ldlt, stack);
+            supernodal_sweep::<false>(s, &self.factor, rhs, self.ldlt, self.threads, stack);
+            supernodal_sweep::<true>(s, &self.factor, rhs, self.ldlt, self.threads, stack);
             return;
         }
         let par = faer_par(self.threads);
@@ -1938,6 +2266,626 @@ struct SparsePlan {
     threads: usize,
 }
 
+/// Memory requirement for `amd_order_interruptible` when `n` and symmetric
+/// adjacency fit in `i32`.
+fn amd_interruptible_fits(n: usize, nz: usize) -> bool {
+    let sym = bytes(nz.saturating_sub(n), 2);
+    let iwlen = sum(sum(sym, sym / 5), n.saturating_add(16));
+    n < (i32::MAX as usize / 2) && iwlen < (i32::MAX as usize / 2)
+}
+
+fn amd_interruptible_scratch(n: usize, nz: usize) -> StackReq {
+    let sym = bytes(nz.saturating_sub(n), 2);
+    let iwlen = sum(sum(sym, sym / 5), n.saturating_add(16));
+    StackReq::new::<i32>(n)
+        .array(10)
+        .and(StackReq::new::<i32>(iwlen))
+}
+
+#[inline]
+fn amd_flip(i: i32) -> i32 {
+    -i - 2
+}
+
+/// Interruptible Approximate Minimum Degree ordering (Amestoy-Davis-Duff) for a
+/// sorted lower-triangular CSC `Pattern` with explicit diagonals.
+///
+/// Mirrors SuiteSparse AMD (mass elimination, approximate external degree,
+/// aggressive element absorption, supervariable hashing, and iterative assembly-tree
+/// postordering) while checking `ctl.is_stopped()` periodically so concurrent
+/// Auto-Parallel cancellation exits within milliseconds even on 200k-node graphs.
+fn amd_order_interruptible(
+    pattern: &Pattern,
+    ordering: amd::Control,
+    scratch: &mut MemStack,
+    ctl: &Control<'_>,
+) -> Result<(Vec<usize>, Vec<usize>), KktError> {
+    const EMPTY: i32 = -1;
+    let n = pattern.dim;
+    if n == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    check_stop(ctl)?;
+    let nz = pattern.row.len();
+    let sym = nz.saturating_sub(n).saturating_mul(2);
+    let iwlen = sym + sym / 5 + n + 16;
+
+    let (mut pe, scratch) = scratch.make_with(n, |_| 0i32);
+    let (mut len, scratch) = scratch.make_with(n, |_| 0i32);
+    let (mut nv, scratch) = scratch.make_with(n, |_| 1i32);
+    let (mut elen, scratch) = scratch.make_with(n, |_| 0i32);
+    let (mut degree, scratch) = scratch.make_with(n, |_| 0i32);
+    let (mut w, scratch) = scratch.make_with(n, |_| 1i32);
+    let (mut head, scratch) = scratch.make_with(n, |_| EMPTY);
+    let (mut next, scratch) = scratch.make_with(n, |_| EMPTY);
+    let (mut last, scratch) = scratch.make_with(n, |_| EMPTY);
+    let (mut hhead, scratch) = scratch.make_with(n, |_| EMPTY);
+    let (mut iw, _) = scratch.make_with(iwlen, |_| 0i32);
+
+    // 1. Build symmetric off-diagonal adjacency directly from lower-triangle CSC.
+    for j in 0..n {
+        if (j & 4095) == 0 {
+            check_stop(ctl)?;
+        }
+        let start = pattern.ptr[j] + 1;
+        let end = pattern.ptr[j + 1];
+        len[j] += (end - start) as i32;
+        for &r in &pattern.row[start..end] {
+            len[r] += 1;
+        }
+    }
+    let mut pfree: usize = 0;
+    for i in 0..n {
+        pe[i] = pfree as i32;
+        w[i] = pfree as i32; // cursor
+        pfree += len[i] as usize;
+    }
+    for j in 0..n {
+        if (j & 4095) == 0 {
+            check_stop(ctl)?;
+        }
+        let ji = j as i32;
+        for &r in &pattern.row[pattern.ptr[j] + 1..pattern.ptr[j + 1]] {
+            let ri = r as i32;
+            let pj = w[j] as usize;
+            iw[pj] = ri;
+            w[j] += 1;
+            let pr = w[r] as usize;
+            iw[pr] = ji;
+            w[r] += 1;
+        }
+    }
+
+    // 2. Initialize degree buckets, empty nodes, and dense nodes.
+    let dense: usize = if ordering.dense < 0.0 {
+        n.saturating_sub(2)
+    } else {
+        ((ordering.dense * (n as f64).sqrt()).floor() as usize)
+            .max(16)
+            .min(n)
+    };
+    let aggressive = ordering.aggressive;
+    let mut nel: usize = 0;
+    let mut ndense: usize = 0;
+    let mut mindeg: usize = 0;
+    let mut wflg: i32 = 2;
+    let wbig: i32 = i32::MAX - n as i32;
+    for i in 0..n {
+        w[i] = 1;
+        let d = len[i] as usize;
+        degree[i] = d as i32;
+        if d == 0 {
+            // Empty node: eliminate immediately (root with 0 children).
+            elen[i] = amd_flip(1);
+            nel += 1;
+            pe[i] = EMPTY;
+            w[i] = 0;
+        } else if d > dense {
+            // Dense node: defer to the end of the ordering.
+            ndense += 1;
+            nv[i] = 0;
+            elen[i] = EMPTY;
+            nel += 1;
+            pe[i] = EMPTY;
+        } else {
+            let inext = head[d];
+            if inext != EMPTY {
+                last[inext as usize] = i as i32;
+            }
+            next[i] = inext;
+            head[d] = i as i32;
+        }
+    }
+
+    // Helper closure-style macros for flag clear and garbage collection.
+    let clear_flag = |wflg: i32, w: &mut [i32]| -> i32 {
+        if wflg < 2 || wflg >= wbig {
+            for x in w.iter_mut() {
+                if *x != 0 {
+                    *x = 1;
+                }
+            }
+            2
+        } else {
+            wflg
+        }
+    };
+
+    let mut step = 0usize;
+    let mut lemax: usize = 0;
+    // 3. Main approximate minimum degree elimination loop.
+    while nel < n {
+        if (step & 255) == 0 {
+            check_stop(ctl)?;
+        }
+        step += 1;
+        while mindeg < n && head[mindeg] == EMPTY {
+            mindeg += 1;
+        }
+        let me = head[mindeg] as usize;
+        let me_i = me as i32;
+        let inext = next[me];
+        if inext != EMPTY {
+            last[inext as usize] = EMPTY;
+        }
+        head[mindeg] = inext;
+
+        let elenme = elen[me] as usize;
+        let nvk = nv[me] as usize;
+        nel += nvk;
+        nv[me] = -(nvk as i32);
+
+        let mut dk: usize = 0;
+        let mut pme1: usize;
+        let mut pme2: usize;
+
+        if elenme == 0 {
+            // Pivot has no adjacent elements: convert its variable adjacency directly.
+            pme1 = pe[me] as usize;
+            pme2 = pme1;
+            let p1 = pme1;
+            let p2 = p1 + len[me] as usize;
+            for p in p1..p2 {
+                let i = iw[p] as usize;
+                let nvi = nv[i];
+                if nvi > 0 {
+                    dk += nvi as usize;
+                    nv[i] = -nvi;
+                    iw[pme2] = i as i32;
+                    pme2 += 1;
+                    // Remove `i` from its degree bucket.
+                    let ilast = last[i];
+                    let inext = next[i];
+                    if inext != EMPTY {
+                        last[inext as usize] = ilast;
+                    }
+                    if ilast != EMPTY {
+                        next[ilast as usize] = inext;
+                    } else {
+                        head[degree[i] as usize] = inext;
+                    }
+                }
+            }
+        } else {
+            // Merge variables from `me` and all its adjacent elements.
+            let p_start = pe[me] as usize;
+            let ln = len[me] as usize;
+            let mut p = p_start;
+            let pme = pfree;
+            pme1 = pme;
+            let slenme = ln - elenme;
+
+            for knt1 in 1..=(elenme + 1) {
+                let (e, mut pj, ln_e) = if knt1 > elenme {
+                    (me, p, slenme)
+                } else {
+                    let e = iw[p] as usize;
+                    p += 1;
+                    (e, pe[e] as usize, len[e] as usize)
+                };
+                for knt2 in 1..=ln_e {
+                    let i = iw[pj] as usize;
+                    pj += 1;
+                    let nvi = nv[i];
+                    if nvi > 0 {
+                        // Compress `iw` if free space is exhausted.
+                        if pfree >= iwlen {
+                            check_stop(ctl)?;
+                            if e != me {
+                                pe[me] = p as i32;
+                                len[me] = (ln - knt1) as i32;
+                                if len[me] == 0 {
+                                    pe[me] = EMPTY;
+                                }
+                            }
+                            pe[e] = pj as i32;
+                            len[e] = (ln_e - knt2) as i32;
+                            if len[e] == 0 {
+                                pe[e] = EMPTY;
+                            }
+                            // Garbage collect active lists in `iw[0..pme1]`.
+                            for j in 0..n {
+                                let pj_j = pe[j];
+                                if pj_j >= 0 {
+                                    let pju = pj_j as usize;
+                                    pe[j] = iw[pju];
+                                    iw[pju] = amd_flip(j as i32);
+                                }
+                            }
+                            let mut psrc: usize = 0;
+                            let mut pdst: usize = 0;
+                            let pend = pme1;
+                            while psrc < pend {
+                                let j_enc = iw[psrc];
+                                psrc += 1;
+                                if j_enc < 0 {
+                                    let j = amd_flip(j_enc) as usize;
+                                    iw[pdst] = pe[j];
+                                    pe[j] = pdst as i32;
+                                    pdst += 1;
+                                    let copy_len = (len[j] as usize).saturating_sub(1);
+                                    for _ in 0..copy_len {
+                                        iw[pdst] = iw[psrc];
+                                        pdst += 1;
+                                        psrc += 1;
+                                    }
+                                }
+                            }
+                            let p1_new = pdst;
+                            for ps in pme1..pfree {
+                                iw[pdst] = iw[ps];
+                                pdst += 1;
+                            }
+                            pme1 = p1_new;
+                            pfree = pdst;
+                            pj = if pe[e] >= 0 { pe[e] as usize } else { 0 };
+                            p = if pe[me] >= 0 { pe[me] as usize } else { 0 };
+                        }
+                        iw[pfree] = i as i32;
+                        pfree += 1;
+                        dk += nvi as usize;
+                        nv[i] = -nvi;
+                        // Remove `i` from its degree bucket.
+                        let ilast = last[i];
+                        let inext = next[i];
+                        if inext != EMPTY {
+                            last[inext as usize] = ilast;
+                        }
+                        if ilast != EMPTY {
+                            next[ilast as usize] = inext;
+                        } else {
+                            head[degree[i] as usize] = inext;
+                        }
+                    }
+                }
+                if e != me {
+                    pe[e] = amd_flip(me_i);
+                    w[e] = 0;
+                }
+            }
+            pme2 = pfree;
+            pe[me] = pme1 as i32;
+        }
+
+        let lme = pme2 - pme1;
+        len[me] = lme as i32;
+        if lme == 0 {
+            pe[me] = EMPTY;
+            w[me] = 0;
+        }
+        if elenme != 0 {
+            pfree = pme2;
+        }
+        degree[me] = dk as i32;
+        lemax = lemax.max(dk);
+
+        // 3b. Compute external degree `w[e]` for each element `e` adjacent to `Le`.
+        wflg = clear_flag(wflg + lemax as i32, &mut w);
+        for pme in pme1..pme2 {
+            let i = iw[pme] as usize;
+            let eln = elen[i] as usize;
+            if eln > 0 {
+                let nvi = -nv[i];
+                let wnvi = wflg - nvi;
+                let p1 = pe[i] as usize;
+                let p2 = p1 + eln;
+                for p in p1..p2 {
+                    let e = iw[p] as usize;
+                    let mut we = w[e];
+                    if we >= wflg {
+                        we -= nvi;
+                    } else if we != 0 {
+                        we = degree[e] + wnvi;
+                    }
+                    w[e] = we;
+                }
+            }
+        }
+
+        // 3c. Update approximate degree of each variable `i` in `Le`, absorb dead
+        // elements, and hash `i` for supervariable detection.
+        for pme in pme1..pme2 {
+            let i = iw[pme] as usize;
+            let p1 = pe[i] as usize;
+            let p2 = p1 + elen[i] as usize;
+            let mut pn = p1;
+            let mut hash: usize = 0;
+            let mut d: usize = 0;
+            // Scan elements adjacent to `i`.
+            for p in p1..p2 {
+                let e = iw[p] as usize;
+                let d_ext = w[e] - wflg;
+                if d_ext > 0 {
+                    d += d_ext as usize;
+                    iw[pn] = e as i32;
+                    pn += 1;
+                    hash = hash.wrapping_add(e);
+                } else if aggressive && d_ext == 0 {
+                    pe[e] = amd_flip(me_i);
+                    w[e] = 0;
+                } else if w[e] != 0 {
+                    iw[pn] = e as i32;
+                    pn += 1;
+                    hash = hash.wrapping_add(e);
+                }
+            }
+            elen[i] = (pn - p1 + 1) as i32;
+            let p3 = pn;
+            let p4 = p1 + len[i] as usize;
+            // Scan supervariables adjacent to `i`.
+            for p in p2..p4 {
+                let j = iw[p] as usize;
+                let nvj = nv[j];
+                if nvj > 0 {
+                    d += nvj as usize;
+                    iw[pn] = j as i32;
+                    pn += 1;
+                    hash = hash.wrapping_add(j);
+                }
+            }
+            if elen[i] == 1 && p3 == pn {
+                // Mass elimination: `i` is indistinguishable from `me`.
+                pe[i] = amd_flip(me_i);
+                let nvi = (-nv[i]) as usize;
+                dk -= nvi;
+                nvk_inc(&mut nv[me], nvi as i32);
+                nel += nvi;
+                nv[i] = 0;
+                elen[i] = EMPTY;
+            } else {
+                degree[i] = degree[i].min(d as i32);
+                // Place `me` at the front of `i`'s element list.
+                iw[pn] = iw[p3];
+                iw[p3] = iw[p1];
+                iw[p1] = me_i;
+                len[i] = (pn - p1 + 1) as i32;
+                let h = hash % n;
+                next[i] = hhead[h];
+                hhead[h] = i as i32;
+                last[i] = h as i32;
+            }
+        }
+        degree[me] = dk as i32;
+        lemax = lemax.max(dk);
+        wflg = clear_flag(wflg + lemax as i32, &mut w);
+
+        // 3d. Supervariable detection via hash buckets.
+        for pme in pme1..pme2 {
+            let i = iw[pme] as usize;
+            if nv[i] >= 0 {
+                continue;
+            }
+            let h = last[i] as usize;
+            let mut bucket_head = hhead[h];
+            if bucket_head == EMPTY {
+                continue;
+            }
+            hhead[h] = EMPTY;
+            while bucket_head != EMPTY {
+                let i0 = bucket_head as usize;
+                let ln_i = len[i0] as usize;
+                let eln_i = elen[i0] as usize;
+                let p1 = pe[i0] as usize;
+                for p in (p1 + 1)..(p1 + ln_i) {
+                    w[iw[p] as usize] = wflg;
+                }
+                let mut jlast = i0;
+                let mut j_cur = next[i0];
+                while j_cur != EMPTY {
+                    let j = j_cur as usize;
+                    let mut ok = len[j] as usize == ln_i && elen[j] as usize == eln_i;
+                    if ok {
+                        let pj1 = pe[j] as usize;
+                        for p in (pj1 + 1)..(pj1 + ln_i) {
+                            if w[iw[p] as usize] != wflg {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        // `j` is indistinguishable from `i0`: absorb `j` into `i0`.
+                        pe[j] = amd_flip(i0 as i32);
+                        nv[i0] += nv[j];
+                        nv[j] = 0;
+                        elen[j] = EMPTY;
+                        j_cur = next[j];
+                        next[jlast] = j_cur;
+                    } else {
+                        jlast = j;
+                        j_cur = next[j];
+                    }
+                }
+                wflg = clear_flag(wflg + 1, &mut w);
+                bucket_head = next[i0];
+            }
+        }
+
+        // 3e. Finalize `Le`: remove absorbed variables and re-insert survivors into degree buckets.
+        let mut p_out = pme1;
+        let nleft = n - nel;
+        for pme in pme1..pme2 {
+            let i = iw[pme] as usize;
+            let nvi = -nv[i];
+            if nvi <= 0 {
+                continue;
+            }
+            nv[i] = nvi;
+            let d = (degree[i] as usize + dk)
+                .saturating_sub(nvi as usize)
+                .min(nleft.saturating_sub(nvi as usize))
+                .min(n - 1);
+            let inext = head[d];
+            if inext != EMPTY {
+                last[inext as usize] = i as i32;
+            }
+            next[i] = inext;
+            last[i] = EMPTY;
+            head[d] = i as i32;
+            mindeg = mindeg.min(d);
+            degree[i] = d as i32;
+            iw[p_out] = i as i32;
+            p_out += 1;
+        }
+        len[me] = (p_out - pme1) as i32;
+        if len[me] == 0 {
+            pe[me] = EMPTY;
+            w[me] = 0;
+        }
+        if elenme != 0 {
+            pfree = p_out;
+        }
+        // Mark `me` as an eliminated element (negative `elen`).
+        elen[me] = amd_flip(nel as i32);
+    }
+
+    // 4. Construct assembly tree and postorder it iteratively.
+    check_stop(ctl)?;
+    for i in 0..n {
+        let p = pe[i];
+        pe[i] = if p < EMPTY { amd_flip(p) } else { EMPTY };
+        if nv[i] < 0 {
+            nv[i] = -nv[i];
+        }
+    }
+    // Compress parent pointers of non-principal variables.
+    for i in 0..n {
+        if nv[i] == 0 {
+            let mut j = pe[i];
+            if j == EMPTY {
+                continue;
+            }
+            while nv[j as usize] == 0 {
+                j = pe[j as usize];
+            }
+            let root = j;
+            let mut k = i as i32;
+            while nv[k as usize] == 0 {
+                let nxt = pe[k as usize];
+                pe[k as usize] = root;
+                k = nxt;
+            }
+        }
+    }
+
+    // Reuse `head` as `child`, `next` as `sibling`, `last` as `order`, `w` as DFS stack,
+    // `hhead` as `fsize` (subtree / supervariable size), `degree` as `fchild_stack`.
+    head.fill(EMPTY);
+    next.fill(EMPTY);
+    last.fill(EMPTY);
+    // Attach principal supervariables (with `nv[i] > 0` or empty roots with `nv[i]==1`) to parents.
+    // Note: in SuiteSparse AMD, empty nodes kept `nv[i] = 1` and `pe[i] = EMPTY`.
+    // Dense nodes have `nv[i] = 0`, `pe[i] = EMPTY`, `elen[i] = amd_flip(EMPTY) = -(-1)-2 = -1 = EMPTY`.
+    for i in (0..n).rev() {
+        if nv[i] > 0 {
+            let p = pe[i];
+            if p != EMPTY {
+                next[i] = head[p as usize];
+                head[p as usize] = i as i32;
+            }
+        }
+    }
+    // Iterative postorder DFS over all principal roots (`nv[i] > 0 && pe[i] == EMPTY`).
+    let mut k_ord: i32 = 0;
+    for root in 0..n {
+        if (root & 4095) == 0 {
+            check_stop(ctl)?;
+        }
+        if nv[root] > 0 && pe[root] == EMPTY {
+            let mut top: usize = 0;
+            w[0] = root as i32;
+            degree[0] = head[root];
+            loop {
+                let u = w[top] as usize;
+                let c = degree[top];
+                if c != EMPTY {
+                    degree[top] = next[c as usize];
+                    top += 1;
+                    w[top] = c;
+                    degree[top] = head[c as usize];
+                } else {
+                    last[u] = k_ord;
+                    k_ord += 1;
+                    if top == 0 {
+                        break;
+                    }
+                    top -= 1;
+                }
+            }
+        }
+    }
+
+    // Convert supervariable postorder ranks into full vertex permutation.
+    let mut perm = vec![0usize; n];
+    let mut inv = vec![0usize; n];
+    // Re-use `hhead` as next output slot per principal supervariable.
+    // First compute `fsize` per principal supervariable (total vertices in supervariable).
+    // Note: `nv[i]` already equals the exact supervariable size (principal + merged)!
+    // Place principal supervariables in postorder order using `w` as inverse map of `last`.
+    let n_principal = k_ord as usize;
+    for i in 0..n {
+        if nv[i] > 0 {
+            w[last[i] as usize] = i as i32;
+        }
+    }
+    let mut pos = 0usize;
+    for rank in 0..n_principal {
+        let p = w[rank] as usize;
+        hhead[p] = pos as i32;
+        pos += nv[p] as usize;
+    }
+    // Place non-principal variables immediately inside their principal supervariable's slot range,
+    // and place dense variables at the very end (`pos..n`).
+    let mut dense_pos = n - ndense;
+    for i in 0..n {
+        if nv[i] > 0 {
+            let slot = hhead[i] as usize;
+            hhead[i] += 1;
+            inv[i] = slot;
+            perm[slot] = i;
+        } else if pe[i] != EMPTY {
+            let p = pe[i] as usize;
+            let slot = hhead[p] as usize;
+            hhead[p] += 1;
+            inv[i] = slot;
+            perm[slot] = i;
+        } else {
+            // Dense node deferred to the end.
+            let slot = dense_pos;
+            dense_pos += 1;
+            inv[i] = slot;
+            perm[slot] = i;
+        }
+    }
+    debug_assert_eq!(dense_pos, n);
+    Ok((perm, inv))
+}
+
+#[inline]
+fn nvk_inc(slot: &mut i32, delta: i32) {
+    *slot -= delta;
+}
+
 impl SparsePlan {
     fn base_bytes(n: usize, nz: usize, extra: usize) -> usize {
         sum(extra, sum(bytes(n.saturating_add(1), 160), bytes(nz, 96)))
@@ -1950,7 +2898,9 @@ impl SparsePlan {
     }
 
     fn analysis_scratch(n: usize, nz: usize) -> StackReq {
-        let ordering = if Self::compact_amd(n, nz) {
+        let ordering = if amd_interruptible_fits(n, nz) {
+            amd_interruptible_scratch(n, nz)
+        } else if Self::compact_amd(n, nz) {
             amd::order_scratch::<u32>(n, nz).and(StackReq::new::<u32>(3 * n + 1 + nz))
         } else {
             amd::order_scratch::<usize>(n, nz)
@@ -1994,6 +2944,9 @@ impl SparsePlan {
             let id: Vec<usize> = (0..n).collect();
             return Ok((id.clone(), id));
         }
+        if amd_interruptible_fits(n, nz) {
+            return amd_order_interruptible(pattern, ordering, scratch, ctl);
+        }
         let err = |e| failed(format!("AMD ordering: {e:?}"));
         if Self::compact_amd(n, nz) {
             let (ptr, scratch) = scratch.make_with(n + 1, |j| pattern.ptr[j] as u32);
@@ -2021,6 +2974,18 @@ impl SparsePlan {
         rhs_cols: usize,
         ctl: &Control<'_>,
     ) -> Result<Self, KktError> {
+        Self::analyze_bounded(pattern, extra, ldlt, ordering, rhs_cols, None, ctl)
+    }
+
+    fn analyze_bounded(
+        pattern: &Pattern,
+        extra: usize,
+        ldlt: bool,
+        ordering: amd::Control,
+        rhs_cols: usize,
+        flops_cutoff: Option<f64>,
+        ctl: &Control<'_>,
+    ) -> Result<Self, KktError> {
         let (n, nz) = (pattern.dim, pattern.row.len());
         let base = Self::base_bytes(n, nz, extra);
         budget(base, ctl)?;
@@ -2030,8 +2995,10 @@ impl SparsePlan {
         budget(sum(base, bytes(nz, 8)), ctl)?;
         let mut scratch =
             MemBuffer::try_new(req).map_err(|_| failed("analysis workspace allocation failed"))?;
+        let t0 = Instant::now();
         let (permutation, inverse) =
             Self::order(pattern, ordering, MemStack::new(&mut scratch), ctl)?;
+        let t_amd = t0.elapsed().as_secs_f64();
         check_stop(ctl)?;
         let (upper, mut dest) = permuted_upper(pattern, &inverse, ctl)?;
         check_stop(ctl)?;
@@ -2042,13 +3009,20 @@ impl SparsePlan {
         let mut etree = vec![0usize; n];
         let tree = qr::col_etree(upper.view(), None, &mut etree, MemStack::new(&mut scratch));
         let (counts, fill) = bounded_column_counts(&upper, tree.into_inner(), base, ctl)?;
+        let t_cnt = t0.elapsed().as_secs_f64() - t_amd;
         check_stop(ctl)?;
         // Use the actual ordered column lengths. At 64 scalar FLOPs per entry
         // (about 32 multiply/subtract pairs), use dense frontal updates.
         let factor_flops: f64 = counts.iter().map(|&c| (c as f64).powi(2)).sum();
+        if let Some(limit) = flops_cutoff
+            && factor_flops > limit
+        {
+            return Err(failed("symbolic factor exceeded work cutoff"));
+        }
         let blocked = uses_blocked_factor(factor_flops, fill);
-        let factor_threads = if ctl.threads > 1 && factor_flops >= 5_000_000.0 {
-            ctl.threads.max(1)
+        let factor_threads = if ctl.threads > 1 && factor_flops >= 25_000_000.0 {
+            let scaled = ((factor_flops / 20_000_000.0).sqrt().ceil() as usize).max(2);
+            ctl.threads.min(scaled).max(1)
         } else {
             1
         };
@@ -2120,6 +3094,13 @@ impl SparsePlan {
                 factor_bytes,
             )
         };
+        if ipm_profile_enabled() {
+            let t_sym = t0.elapsed().as_secs_f64() - t_amd - t_cnt;
+            eprintln!(
+                "    [SparsePlan ldlt={ldlt}] n={n} nz={nz} fill={fill} len_val={len} ({:.2}x) | amd={t_amd:.3}s cnt={t_cnt:.3}s sym={t_sym:.3}s",
+                len as f64 / fill.max(1) as f64
+            );
+        }
         drop(scratch);
         let required = sum(analysis_bytes, bytes(n, 48)).max(sum(
             base,
@@ -2129,11 +3110,16 @@ impl SparsePlan {
         // Sum of squared symbolic column lengths estimates dense factor FLOPs.
         // HiPO weights sparse indexing by 30. Approximate index visits from fill
         // and mean executed supernode width (one column for simplicial kernels).
-        let width = match &symbolic {
-            PlannedCholesky::Simplicial { .. } => 1.0,
-            PlannedCholesky::Supernodal(s) => n as f64 / s.n_supernodes().max(1) as f64,
+        // Indefinite LDLT carries extra D-scaling and inertia checks over SPD LLT.
+        let (width, n_sn) = match &symbolic {
+            PlannedCholesky::Simplicial { .. } => (1.0, n),
+            PlannedCholesky::Supernodal(s) => {
+                (n as f64 / s.n_supernodes().max(1) as f64, s.n_supernodes())
+            }
         };
-        let work = factor_flops + 30.0 * fill as f64 / width.max(1.0);
+        let ldlt_factor = if ldlt { 1.10 } else { 1.0 };
+        let work =
+            factor_flops * ldlt_factor + 30.0 * fill as f64 / width.max(1.0) + 8.0 * n_sn as f64;
         // Consecutive diagonals in factor order lie in consecutive CSC columns.
         let diagonal_slots = permutation.iter().map(|&j| dest[pattern.ptr[j]]).collect();
         Ok(Self {
@@ -2279,6 +3265,7 @@ impl SparseFactor {
 }
 
 /// Iterate without materializing logical columns or copying the input matrix.
+#[cfg(test)]
 #[inline]
 fn column(f: Form<'_>, j: usize, mut visit: impl FnMut(usize, f64)) {
     let a = f.structural;
@@ -2791,6 +3778,7 @@ fn normal_pattern(
     f: Form<'_>,
     dense: &[bool],
     extra: usize,
+    max_entries_cutoff: Option<usize>,
     ctl: &Control<'_>,
 ) -> Result<(Pattern, NormalRows, usize), KktError> {
     let (m, a) = (f.num_rows(), f.structural);
@@ -2816,7 +3804,21 @@ fn normal_pattern(
             hi = mid - 1;
         }
     }
-    let entry_limit = lo;
+    let budget_limit = lo;
+    let entry_limit = max_entries_cutoff.map_or(budget_limit, |cap| budget_limit.min(cap));
+    let exceed_err = |count: usize| {
+        if count > budget_limit {
+            KktError::MemoryBudget {
+                required_bytes: required(count),
+                limit_bytes: ctl.max_bytes,
+            }
+        } else {
+            failed("normal equations pattern exceeded work cutoff")
+        }
+    };
+    if m > entry_limit {
+        return Err(exceed_err(m));
+    }
     let (mut rp, mut suffix, mut row_work, mut guaranteed) =
         (vec![0usize; m + 1], vec![1; m], vec![0usize; m], m);
     for j in 0..a.cols {
@@ -2835,10 +3837,7 @@ fn normal_pattern(
                 if rem > suffix[i] {
                     guaranteed = sum(guaranteed, rem - suffix[i]);
                     if guaranteed > entry_limit {
-                        return Err(KktError::MemoryBudget {
-                            required_bytes: required(guaranteed),
-                            limit_bytes: ctl.max_bytes,
-                        });
+                        return Err(exceed_err(guaranteed));
                     }
                     suffix[i] = rem;
                 }
@@ -2913,10 +3912,7 @@ fn normal_pattern(
                     for i in start..(start + ROW_BATCH).min(m) {
                         check_stop(ctl)?;
                         if failed_budget.load(Ordering::Relaxed) {
-                            return Err(KktError::MemoryBudget {
-                                required_bytes: required(entry_limit.saturating_add(1)),
-                                limit_bytes: ctl.max_bytes,
-                            });
+                            return Err(exceed_err(entry_limit.saturating_add(1)));
                         }
                         let (max_len, stamp, row_suffix) = (m - i, i as u32, suffix[i]);
                         let mut slack =
@@ -2942,10 +3938,7 @@ fn normal_pattern(
                                         let count = sum(cur, touched.len() - row_suffix);
                                         if count > entry_limit {
                                             failed_budget.store(true, Ordering::Relaxed);
-                                            return Err(KktError::MemoryBudget {
-                                                required_bytes: required(count),
-                                                limit_bytes: ctl.max_bytes,
-                                            });
+                                            return Err(exceed_err(count));
                                         }
                                         slack = entry_limit - cur;
                                     }
@@ -2959,10 +3952,7 @@ fn normal_pattern(
                                 sum(total_entries.fetch_add(delta, Ordering::Relaxed), delta);
                             if count > entry_limit {
                                 failed_budget.store(true, Ordering::Relaxed);
-                                return Err(KktError::MemoryBudget {
-                                    required_bytes: required(count),
-                                    limit_bytes: ctl.max_bytes,
-                                });
+                                return Err(exceed_err(count));
                             }
                         }
                         let col_vec = if touched.len() == max_len {
@@ -3030,10 +4020,7 @@ fn normal_pattern(
                     // Later columns still need their longest known suffix.
                     let count = sum(row.len(), sum(touched.len() + 1, guaranteed));
                     if count > entry_limit {
-                        return Err(KktError::MemoryBudget {
-                            required_bytes: required(count),
-                            limit_bytes: ctl.max_bytes,
-                        });
+                        return Err(exceed_err(count));
                     }
                     touched.push(r);
                 }
@@ -3267,13 +4254,12 @@ impl CsrMatrix {
                 // `[offsets[t][r] .. offsets[t][r] + counts[t][r])`.
                 unsafe impl Send for SendColVal {}
                 unsafe impl Sync for SendColVal {}
-                let dst_ptrs = SendColVal {
+                let dst_ptrs = &SendColVal {
                     col: col_idx.as_mut_ptr(),
                     val: value.as_mut_ptr(),
                 };
                 offsets.into_par_iter().enumerate().try_for_each(
                     |(t, mut cur)| -> Result<(), KktError> {
-                        let dst_ptrs = dst_ptrs;
                         let start = t * col_chunk;
                         let end = (start + col_chunk).min(a.cols);
                         for j in start..end {
@@ -3420,6 +4406,29 @@ impl NormalLayout {
             + d * (d + 1.0) * (2.0 * d + 1.0) / 6.0
             + (m as f64 - d)
     }
+
+    /// Analytic upper bound on `A D A^T` lower-triangle entries `nz` such that
+    /// `assembly_and_border + nz^2 / m + solve_work(nz) <= cutoff`.
+    /// By Cauchy-Schwarz `sum_i c_i^2 >= nz^2 / m` and every entry survives in `L`,
+    /// so any pattern exceeding this bound is provably slower than `cutoff`.
+    fn max_entries_for_work(&self, m: usize, cutoff: f64) -> usize {
+        let rem = cutoff - self.assembly_and_border;
+        if rem <= 0.0 || m == 0 {
+            return 0;
+        }
+        let mf = m as f64;
+        let solve_coeff = 4.0 * (1 + self.dense.len()) as f64;
+        let b = mf * solve_coeff;
+        let disc = b * b + 4.0 * mf * rem;
+        let root = 0.5 * (-b + disc.sqrt());
+        if !root.is_finite() || root <= 0.0 {
+            0
+        } else if root >= usize::MAX as f64 {
+            usize::MAX
+        } else {
+            (root.floor() as usize).saturating_add(1)
+        }
+    }
 }
 
 struct NormalPlan {
@@ -3430,26 +4439,62 @@ struct NormalPlan {
 
 impl NormalPlan {
     fn analyze(f: Form<'_>, layout: &NormalLayout, ctl: &Control<'_>) -> Result<Self, KktError> {
+        Self::analyze_bounded(f, layout, None, ctl)
+    }
+
+    fn analyze_bounded(
+        f: Form<'_>,
+        layout: &NormalLayout,
+        work_cutoff: Option<f64>,
+        ctl: &Control<'_>,
+    ) -> Result<Self, KktError> {
         // All original diagonals and the largest clique must reach SparsePlan.
+        let m = f.num_rows();
         let d = layout.largest_clique;
         let off_diag = (d as u128 * d.saturating_sub(1) as u128 / 2)
             .try_into()
             .unwrap_or(usize::MAX);
         budget(
-            SparsePlan::minimum_bytes(f.num_rows(), sum(f.num_rows(), off_diag), layout.extra),
+            SparsePlan::minimum_bytes(m, sum(m, off_diag), layout.extra),
             ctl,
         )?;
+        let max_entries = work_cutoff.map(|c| layout.max_entries_for_work(m, c));
+        if max_entries.is_some_and(|cap| m > cap) {
+            return Err(failed("normal equations exceeded work cutoff"));
+        }
         let mut is_dense = vec![false; f.structural.cols];
         for &j in &layout.dense {
             is_dense[j] = true;
         }
-        let (pattern, rows, pattern_peak) = normal_pattern(f, &is_dense, layout.extra, ctl)?;
-        let mut sparse = SparsePlan::analyze(
+        let (pattern, rows, pattern_peak) =
+            normal_pattern(f, &is_dense, layout.extra, max_entries, ctl)?;
+        // Pre-AMD lower bound using the exact column lengths of `A D A^T`.
+        let flops_cutoff = work_cutoff.map(|c| {
+            let rem = c - layout.assembly_and_border - layout.solve_work(pattern.row.len());
+            rem.max(0.0)
+        });
+        if let Some(limit) = flops_cutoff {
+            let pre_flops: f64 = pattern
+                .ptr
+                .windows(2)
+                .map(|w| {
+                    let c = (w[1] - w[0]) as f64;
+                    c * c
+                })
+                .sum();
+            if pre_flops > limit {
+                return Err(failed(
+                    "normal equations pre-AMD lower bound exceeded cutoff",
+                ));
+            }
+        }
+        let mut sparse = SparsePlan::analyze_bounded(
             &pattern,
             layout.extra,
             false,
             amd::Control::default(),
             layout.dense.len().clamp(1, WOODBURY_BATCH),
+            flops_cutoff,
             ctl,
         )?;
         sparse.required = sparse.required.max(pattern_peak);
@@ -4144,11 +5189,104 @@ impl NewtonSystem for NormalEquationsKkt<'_> {
     }
 }
 
-/// Sparse signed quasi-definite system, retaining structural and logical columns.
+/// Mapping produced by analytically eliminating degree-0 (empty) and degree-1
+/// (singleton structural + all logical slack) variables from the augmented KKT
+/// matrix. Eliminating a degree-1 variable `j` with single entry `(r, a)` adds
+/// `+a^2 / D_j > 0` to row `r`'s dual diagonal with zero fill-in, preserving the
+/// exact quasi-definite Schur complement and inertia.
+struct AugReduction {
+    /// Original structural column indices retained in the reduced KKT matrix (`len >= 2`).
+    kept_cols: Vec<u32>,
+    /// Original structural column indices with zero nonzeros (`len == 0`).
+    elim_empty: Vec<u32>,
+    /// Original structural singleton columns `(col_j, row_r, coeff_a)` (`len == 1`).
+    elim_single: Vec<(u32, u32, f64)>,
+    /// Column pointers of the unpermuted reduced lower-triangle pattern.
+    ptr: Vec<usize>,
+}
+
+struct AugSolveState<'a> {
+    form: Form<'a>,
+    sparse: SparseFactor,
+    kept_cols: Vec<u32>,
+    elim_empty: Vec<u32>,
+    elim_single: Vec<(u32, u32, f64)>,
+    empty_inv_d: Vec<f64>,
+    single_inv_d: Vec<f64>,
+    logical_inv_d: Vec<f64>,
+    dual_diag_base: Vec<f64>,
+    dual_rhs: Vec<f64>,
+}
+
+impl AugSolveState<'_> {
+    fn direct_sparse(
+        &mut self,
+        rx: &[f64],
+        ry: &[f64],
+        dx: &mut [f64],
+        dy: &mut [f64],
+        ctl: &Control<'_>,
+    ) -> Result<f64, KktError> {
+        let n_kept = self.kept_cols.len();
+        let m = ry.len();
+        let n_struct = self.form.structural.cols;
+        let dim = n_kept + m;
+        self.dual_rhs.copy_from_slice(ry);
+        for (&(j, r, a), &inv) in self.elim_single.iter().zip(&self.single_inv_d) {
+            self.dual_rhs[r as usize] += a * rx[j as usize] * inv;
+        }
+        for (k, (&r, &inv)) in self
+            .form
+            .logical_row
+            .iter()
+            .zip(&self.logical_inv_d)
+            .enumerate()
+        {
+            self.dual_rhs[r as usize] += rx[n_struct + k] * inv;
+        }
+        for (v, &idx) in self.sparse.rhs.iter_mut().zip(&self.sparse.permutation) {
+            *v = if idx < n_kept {
+                rx[self.kept_cols[idx] as usize]
+            } else {
+                self.dual_rhs[idx - n_kept]
+            };
+        }
+        let t_tri = ipm_profile_enabled().then(Instant::now);
+        self.sparse.numeric.solve(&mut self.sparse.rhs, dim, 1);
+        let tri = t_tri.map_or(0.0, |t| t.elapsed().as_secs_f64());
+        for (&v, &idx) in self.sparse.rhs.iter().zip(&self.sparse.permutation) {
+            if idx < n_kept {
+                dx[self.kept_cols[idx] as usize] = v;
+            } else {
+                dy[idx - n_kept] = v;
+            }
+        }
+        for (&j, &inv) in self.elim_empty.iter().zip(&self.empty_inv_d) {
+            dx[j as usize] = -rx[j as usize] * inv;
+        }
+        for (&(j, r, a), &inv) in self.elim_single.iter().zip(&self.single_inv_d) {
+            dx[j as usize] = a.mul_add(dy[r as usize], -rx[j as usize]) * inv;
+        }
+        for (k, (&r, &inv)) in self
+            .form
+            .logical_row
+            .iter()
+            .zip(&self.logical_inv_d)
+            .enumerate()
+        {
+            dx[n_struct + k] = (dy[r as usize] - rx[n_struct + k]) * inv;
+        }
+        check_stop(ctl)?;
+        Ok(tri)
+    }
+}
+
+/// Sparse signed quasi-definite system, analytically eliminating degree-0/1
+/// variables (all logical slacks and structural singletons) before factorization.
 pub struct AugmentedKkt<'a> {
     form: Form<'a>,
     opt: KktOptions,
-    sparse: SparseFactor,
+    state: AugSolveState<'a>,
     diag: Vec<f64>,
     reg: Reg,
     refinement: Refinement,
@@ -4163,61 +5301,112 @@ impl<'a> AugmentedKkt<'a> {
         Self::from_plan(f, opt, ctl, plan)
     }
 
-    fn plan(f: Form<'_>, ctl: &Control<'_>) -> Result<(SparsePlan, Vec<usize>), KktError> {
-        let n = f.num_vars();
-        let dim = n
-            .checked_add(f.num_rows())
+    fn plan(f: Form<'_>, ctl: &Control<'_>) -> Result<(SparsePlan, AugReduction), KktError> {
+        let a = f.structural;
+        let m = f.num_rows();
+        let mut kept_cols = Vec::with_capacity(a.cols);
+        let mut elim_empty = Vec::new();
+        let mut elim_single = Vec::new();
+        let mut kept_nnz = 0usize;
+        for j in 0..a.cols {
+            if (j & 4095) == 0 {
+                check_stop(ctl)?;
+            }
+            let (s, e) = (a.start[j], a.start[j + 1]);
+            match e - s {
+                0 => elim_empty.push(j as u32),
+                1 => elim_single.push((j as u32, a.row[s], a.value[s])),
+                len => {
+                    kept_cols.push(j as u32);
+                    kept_nnz += len;
+                }
+            }
+        }
+        let n_kept = kept_cols.len();
+        let dim = n_kept
+            .checked_add(m)
             .ok_or_else(|| failed("KKT dimension overflow"))?;
-        let nnz = sum(dim, sum(f.structural.row.len(), f.logical_row.len()));
+        let nnz = sum(dim, kept_nnz);
         budget(SparsePlan::minimum_bytes(dim, nnz, common_bytes(f)), ctl)?;
         let (mut ptr, mut row) = (Vec::with_capacity(dim + 1), Vec::with_capacity(nnz));
         ptr.push(0);
-        for j in 0..dim {
-            if (j & 1023) == 0 {
+        for (k, &orig_j) in kept_cols.iter().enumerate() {
+            if (k & 1023) == 0 {
                 check_stop(ctl)?;
             }
-            row.push(j);
-            if j < n {
-                column(f, j, |r, _| row.push(n + r));
+            row.push(k);
+            let j = orig_j as usize;
+            for &r in &a.row[a.start[j]..a.start[j + 1]] {
+                row.push(n_kept + r as usize);
             }
+            ptr.push(row.len());
+        }
+        for i in 0..m {
+            if (i & 4095) == 0 {
+                check_stop(ctl)?;
+            }
+            row.push(n_kept + i);
             ptr.push(row.len());
         }
         check_stop(ctl)?;
         let pattern = Pattern { dim, ptr, row };
         let mut ordering = amd::Control::default();
-        if f.num_rows() > f.structural.cols.saturating_add(f.structural.cols / 2) {
+        if m > n_kept.saturating_add(n_kept / 2) && n_kept > 0 {
             // AMD puts dense vertices last on both sides of the bipartite
-            // graph. Scale its degree cutoff to the structural side so that
-            // singleton logical columns do not mask dense rows or columns.
-            ordering.dense = (f.structural.cols as f64 / dim as f64).sqrt();
+            // graph. Scale its degree cutoff to the structural side while
+            // keeping a reasonable floor (1.5) so medium-degree columns are
+            // not lumped into a giant dense root clique.
+            ordering.dense = (2.0 * (n_kept as f64 / dim as f64).sqrt()).clamp(1.5, 3.0);
         }
-        let sparse = SparsePlan::analyze(&pattern, common_bytes(f), true, ordering, 1, ctl)?;
-        Ok((sparse, pattern.ptr))
+        let mut sparse = SparsePlan::analyze(&pattern, common_bytes(f), true, ordering, 1, ctl)?;
+        // Account for per-refactor Schur elimination of degree-0/1 columns.
+        let n_elim = elim_empty.len() + elim_single.len() + f.logical_row.len();
+        sparse.work += 3.0 * n_elim as f64;
+        let reduction = AugReduction {
+            kept_cols,
+            elim_empty,
+            elim_single,
+            ptr: pattern.ptr,
+        };
+        Ok((sparse, reduction))
     }
 
     fn from_plan(
         f: Form<'a>,
         opt: &KktOptions,
         ctl: &Control<'_>,
-        (plan, ptr): (SparsePlan, Vec<usize>),
+        (plan, red): (SparsePlan, AugReduction),
     ) -> Result<Self, KktError> {
-        let n = f.num_vars();
+        let a = f.structural;
         let (mut sparse, dest) = plan.allocate(ctl)?;
         // Off-diagonal coefficients never depend on the IPM iterate.
-        for j in 0..n {
-            if (j & 4095) == 0 {
+        for (k, &orig_j) in red.kept_cols.iter().enumerate() {
+            if (k & 4095) == 0 {
                 check_stop(ctl)?;
             }
-            let mut p = ptr[j] + 1;
-            column(f, j, |_, v| {
+            let j = orig_j as usize;
+            for (p, &v) in (red.ptr[k] + 1..).zip(&a.value[a.start[j]..a.start[j + 1]]) {
                 sparse.values[dest[p]] = v;
-                p += 1;
-            });
+            }
         }
+        let m = f.num_rows();
+        let n = f.num_vars();
+        let state = AugSolveState {
+            form: f,
+            sparse,
+            empty_inv_d: vec![0.0; red.elim_empty.len()],
+            single_inv_d: vec![0.0; red.elim_single.len()],
+            logical_inv_d: vec![0.0; f.logical_row.len()],
+            kept_cols: red.kept_cols,
+            elim_empty: red.elim_empty,
+            elim_single: red.elim_single,
+            dual_diag_base: vec![0.0; m],
+            dual_rhs: vec![0.0; m],
+        };
         Ok(Self {
             form: f,
             opt: opt.clone(),
-            sparse,
+            state,
             diag: vec![0.0; n],
             reg: Reg::default(),
             refinement: Refinement::new(f),
@@ -4227,32 +5416,6 @@ impl<'a> AugmentedKkt<'a> {
                 ..Default::default()
             },
         })
-    }
-
-    fn direct_sparse(
-        sparse: &mut SparseFactor,
-        rx: &[f64],
-        ry: &[f64],
-        dx: &mut [f64],
-        dy: &mut [f64],
-        ctl: &Control<'_>,
-    ) -> Result<f64, KktError> {
-        let n = rx.len();
-        for (v, &j) in sparse.rhs.iter_mut().zip(&sparse.permutation) {
-            *v = if j < n { rx[j] } else { ry[j - n] };
-        }
-        let t_tri = ipm_profile_enabled().then(Instant::now);
-        sparse.numeric.solve(&mut sparse.rhs, n + ry.len(), 1);
-        let tri = t_tri.map_or(0.0, |t| t.elapsed().as_secs_f64());
-        for (&v, &j) in sparse.rhs.iter().zip(&sparse.permutation) {
-            if j < n {
-                dx[j] = v;
-            } else {
-                dy[j - n] = v;
-            }
-        }
-        check_stop(ctl)?;
-        Ok(tri)
     }
 }
 
@@ -4264,20 +5427,76 @@ impl NewtonSystem for AugmentedKkt<'_> {
         ctl: &Control<'_>,
     ) -> Result<FactorStats, KktError> {
         self.ready = false;
-        budget(self.sparse.required, ctl)?;
+        budget(self.state.sparse.required, ctl)?;
         diagonal_par(h, &mut self.diag, reg, ctl.threads)?;
-        let n = self.diag.len();
+        let n_struct = self.form.structural.cols;
+        let n_kept = self.state.kept_cols.len();
+        self.state.dual_diag_base.fill(0.0);
+        let mut elim_changed = 0usize;
+        #[inline]
+        fn safe_inv_d(d: f64, changed: &mut usize) -> f64 {
+            if d > 0.0 {
+                d.recip()
+            } else {
+                *changed += 1;
+                (1e-12_f64).recip()
+            }
+        }
+        for (&j, inv_out) in self
+            .state
+            .elim_empty
+            .iter()
+            .zip(&mut self.state.empty_inv_d)
+        {
+            *inv_out = safe_inv_d(self.diag[j as usize], &mut elim_changed);
+        }
+        for (&(j, r, a), inv_out) in self
+            .state
+            .elim_single
+            .iter()
+            .zip(&mut self.state.single_inv_d)
+        {
+            let inv = safe_inv_d(self.diag[j as usize], &mut elim_changed);
+            *inv_out = inv;
+            self.state.dual_diag_base[r as usize] += a * a * inv;
+        }
+        for (k, (&r, inv_out)) in self
+            .form
+            .logical_row
+            .iter()
+            .zip(&mut self.state.logical_inv_d)
+            .enumerate()
+        {
+            let inv = safe_inv_d(self.diag[n_struct + k], &mut elim_changed);
+            *inv_out = inv;
+            self.state.dual_diag_base[r as usize] += inv;
+        }
+        if self.state.dual_diag_base.iter().any(|v| !v.is_finite()) {
+            return Err(failed("nonfinite reduced augmented diagonal"));
+        }
         let t_fac = Instant::now();
-        let changed =
-            self.sparse
-                .regularize(n, |i| if i < n { -self.diag[i] } else { reg.dual }, ctl)?;
+        let kept_cols = &self.state.kept_cols;
+        let diag = &self.diag;
+        let dual_base = &self.state.dual_diag_base;
+        let changed = self.state.sparse.regularize(
+            n_kept,
+            |i| {
+                if i < n_kept {
+                    -diag[kept_cols[i] as usize]
+                } else {
+                    reg.dual + dual_base[i - n_kept]
+                }
+            },
+            ctl,
+        )?;
         self.prof.t_factor += t_fac.elapsed().as_secs_f64();
+        let total_changed = changed + elim_changed;
         self.prof.n_factor_retries += usize::from(changed > 0);
         self.prof.n_refactor += 1;
         (self.reg, self.ready) = (reg, true);
         Ok(FactorStats {
-            nnz_l: self.sparse.nnz_l,
-            pivot_perturbations: changed,
+            nnz_l: self.state.sparse.nnz_l,
+            pivot_perturbations: total_changed,
             used_woodbury: false,
             used_augmented: true,
         })
@@ -4291,8 +5510,8 @@ impl NewtonSystem for AugmentedKkt<'_> {
         dy: &mut [f64],
         ctl: &Control<'_>,
     ) -> Result<SolveStats, KktError> {
-        validate_solve_ready(self.sparse.required, self.ready, ctl)?;
-        let sparse = &mut self.sparse;
+        validate_solve_ready(self.state.sparse.required, self.ready, ctl)?;
+        let state = &mut self.state;
         refine(
             self.form,
             &self.diag,
@@ -4304,7 +5523,7 @@ impl NewtonSystem for AugmentedKkt<'_> {
             dy,
             ctl,
             &mut self.refinement,
-            |rx, ry, dx, dy| Self::direct_sparse(sparse, rx, ry, dx, dy, ctl).map(|_| ()),
+            |rx, ry, dx, dy| state.direct_sparse(rx, ry, dx, dy, ctl).map(|_| ()),
         )
     }
 
@@ -4316,10 +5535,10 @@ impl NewtonSystem for AugmentedKkt<'_> {
         dy: &mut [f64],
         ctl: &Control<'_>,
     ) -> Result<(), KktError> {
-        validate_solve_ready(self.sparse.required, self.ready, ctl)?;
+        validate_solve_ready(self.state.sparse.required, self.ready, ctl)?;
         validate_rhs(self.form, rx, ry, dx, dy, ctl)?;
         let t_dir = Instant::now();
-        let tri = Self::direct_sparse(&mut self.sparse, rx, ry, dx, dy, ctl)?;
+        let tri = self.state.direct_sparse(rx, ry, dx, dy, ctl)?;
         self.prof.t_direct_tri += tri;
         self.prof.t_direct += t_dir.elapsed().as_secs_f64();
         self.prof.n_direct += 1;
@@ -4559,7 +5778,7 @@ fn uses_blocked_factor(flops: f64, fill: usize) -> bool {
 
 enum KktPlan {
     Normal(NormalLayout, NormalPlan),
-    Augmented((SparsePlan, Vec<usize>)),
+    Augmented((SparsePlan, AugReduction)),
 }
 
 fn log_sparse_plan(tag: &str, p: &SparsePlan, work: f64, dt: f64) {
@@ -4658,6 +5877,45 @@ fn select_plan(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<KktPl
             Err(_) => {}
         }
     }
+    // On wide sparse-column matrices (no dense-column border, tiny max clique <= 24,
+    // and significantly more structural columns than rows — e.g. `bab6`, `neos-873061`),
+    // NormalEquations has a much smaller dimension than Augmented and analyzes rapidly.
+    // Analyze NE first; if its factor fill stays within 2x of the zero-fill augmented
+    // input size and FLOPs are modest, skip the multi-second Augmented AMD ordering.
+    if layout.dense.is_empty()
+        && layout.largest_clique <= 24
+        && f.num_rows() >= 5_000
+        && f.structural.cols >= f.num_rows().saturating_add(f.num_rows() / 2)
+    {
+        let t_ne = Instant::now();
+        match NormalPlan::analyze(f, &layout, ctl) {
+            Ok(ne) => {
+                let aug_min_nnz = f
+                    .num_rows()
+                    .saturating_add(f.structural.cols)
+                    .saturating_add(f.structural.row.len());
+                let ne_work = ne.work(&layout);
+                if prof {
+                    log_sparse_plan(
+                        "NE(wide-sparse)",
+                        &ne.sparse,
+                        ne_work,
+                        t_ne.elapsed().as_secs_f64(),
+                    );
+                }
+                if ne.sparse.fill <= aug_min_nnz.saturating_mul(2)
+                    && ne.sparse.factor_flops <= 1.5e9
+                {
+                    if prof {
+                        eprintln!("  [KKT select] WINNER=NE (wide sparse-col fast path)");
+                    }
+                    return Ok(KktPlan::Normal(layout, ne));
+                }
+            }
+            Err(KktError::Interrupted) => return Err(KktError::Interrupted),
+            Err(_) => {}
+        }
+    }
     let aug_mult =
         if opt.augmented_cost_multiplier.is_finite() && opt.augmented_cost_multiplier > 0.0 {
             opt.augmented_cost_multiplier
@@ -4740,7 +5998,7 @@ fn select_plan(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<KktPl
         ..*ctl
     };
     let t_ne = Instant::now();
-    let mut normal = NormalPlan::analyze(f, &layout, &remaining);
+    let mut normal = NormalPlan::analyze_bounded(f, &layout, Some(aug_work), &remaining);
     if matches!(&normal, Err(KktError::MemoryBudget { required_bytes, .. }) if *required_bytes > ctl.max_bytes)
     {
         if prof {
@@ -4751,15 +6009,21 @@ fn select_plan(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<KktPl
     let mut retained = Some(aug);
     if matches!(normal, Err(KktError::MemoryBudget { .. })) {
         drop(retained.take());
-        normal = NormalPlan::analyze(f, &layout, ctl);
+        normal = NormalPlan::analyze_bounded(f, &layout, Some(aug_work), ctl);
     }
-    if prof && let Ok(ref ne) = normal {
-        log_sparse_plan(
-            "NE",
-            &ne.sparse,
-            ne.work(&layout),
-            t_ne.elapsed().as_secs_f64(),
-        );
+    if prof {
+        match &normal {
+            Ok(ne) => log_sparse_plan(
+                "NE",
+                &ne.sparse,
+                ne.work(&layout),
+                t_ne.elapsed().as_secs_f64(),
+            ),
+            Err(e) => eprintln!(
+                "  [KKT plan NE] pruned/failed ({e:?}) dt={:.3}s",
+                t_ne.elapsed().as_secs_f64()
+            ),
+        }
     }
     match normal {
         Ok(ne) if ne.work(&layout) <= aug_work => {
@@ -5054,7 +6318,7 @@ mod tests {
             let mut ne = NormalEquationsKkt::analyze(f, &opt, &ctl).unwrap();
             let mut aug = AugmentedKkt::analyze(f, &opt, &ctl).unwrap();
             let ne_pattern = factor_rows(&ne.solve_state.sparse).to_vec();
-            let aug_pattern = factor_rows(&aug.sparse).to_vec();
+            let aug_pattern = factor_rows(&aug.state.sparse).to_vec();
             for round in 0..3 {
                 let h: Vec<_> = (0..f.num_vars())
                     .map(|j| 0.2 + (j + round * 3) as f64 / 7.0)
@@ -5070,7 +6334,7 @@ mod tests {
                 compare(&mut ne, f, &h, reg, &ctl);
                 compare(&mut aug, f, &h, reg, &ctl);
                 assert_eq!(factor_rows(&ne.solve_state.sparse), ne_pattern);
-                assert_eq!(factor_rows(&aug.sparse), aug_pattern);
+                assert_eq!(factor_rows(&aug.state.sparse), aug_pattern);
             }
         }
     }
@@ -5748,7 +7012,7 @@ mod tests {
         let ctl = Control::default();
         for (formulation, nnz, flops) in [
             (KktFormulation::NormalEquations, 1, 1.0),
-            (KktFormulation::Augmented, 3, 5.0),
+            (KktFormulation::Augmented, 1, 1.0),
         ] {
             let opt = KktOptions {
                 formulation,
@@ -5758,6 +7022,7 @@ mod tests {
             let required = if augmented {
                 AugmentedKkt::analyze(f, &opt, &ctl)
                     .unwrap()
+                    .state
                     .sparse
                     .required
             } else {
@@ -6004,10 +7269,10 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let p = Problem::new(m, &columns, (0..m as u32).collect());
-        let (plan, _) = AugmentedKkt::plan(p.form(), &Control::default()).unwrap();
+        let (plan, red) = AugmentedKkt::plan(p.form(), &Control::default()).unwrap();
         let mut last = plan.permutation[plan.permutation.len() - 2..].to_vec();
         last.sort_unstable();
-        assert_eq!(last, [0, p.form().num_vars()]);
+        assert_eq!(last, [0, red.kept_cols.len()]);
     }
 
     #[test]
@@ -6478,7 +7743,7 @@ mod tests {
             SymbolicCholeskyRaw::Supernodal(_)
         ));
         assert!(matches!(
-            aug.sparse.numeric.symbolic,
+            aug.state.sparse.numeric.symbolic,
             SymbolicCholeskyRaw::Supernodal(_)
         ));
         let mut h = vec![1.0; f.num_vars()];
@@ -6489,7 +7754,7 @@ mod tests {
                 s.numeric.scratch.as_ptr(),
             )
         };
-        let buffers = (storage(&ne.solve_state.sparse), storage(&aug.sparse));
+        let buffers = (storage(&ne.solve_state.sparse), storage(&aug.state.sparse));
         ne.refactor(&h, reg, &ctl).unwrap();
         aug.refactor(&h, reg, &ctl).unwrap();
         for round in 1..=2 {
@@ -6508,14 +7773,15 @@ mod tests {
             assert_eq!(ne_calls, kernel_calls, "normal assembly added allocations");
             let (result, aug_calls) = allocations::count(|| aug.refactor(&h, reg, &ctl));
             result.unwrap();
-            let (result, kernel_calls) = allocations::count(|| aug.sparse.factorize(f.num_vars()));
+            let (result, kernel_calls) =
+                allocations::count(|| aug.state.sparse.factorize(aug.state.kept_cols.len()));
             result.unwrap();
             assert_eq!(
                 aug_calls, kernel_calls,
                 "augmented assembly added allocations"
             );
             assert_eq!(
-                (storage(&ne.solve_state.sparse), storage(&aug.sparse)),
+                (storage(&ne.solve_state.sparse), storage(&aug.state.sparse)),
                 buffers
             );
             compare(&mut ne, f, &h, reg, &ctl);
@@ -6852,9 +8118,9 @@ mod tests {
             threads: 4,
             ..Default::default()
         };
-        let (pat_seq, _, _) = normal_pattern(f, &dense_mask, 0, &seq_ctl).unwrap();
+        let (pat_seq, _, _) = normal_pattern(f, &dense_mask, 0, None, &seq_ctl).unwrap();
         let (pat_par, _, _) =
-            workers.install(|| normal_pattern(f, &dense_mask, 0, &par_ctl).unwrap());
+            workers.install(|| normal_pattern(f, &dense_mask, 0, None, &par_ctl).unwrap());
         assert_eq!(pat_seq.ptr, pat_par.ptr);
         assert_eq!(pat_seq.row, pat_par.row);
 
@@ -7058,7 +8324,7 @@ mod tests {
                 KktFormulation::Augmented => {
                     let mut aug = AugmentedKkt::analyze(f, &opt, &ctl).unwrap();
                     workers.install(|| aug.refactor(&h, reg, &ctl).unwrap());
-                    let sp = aug.sparse;
+                    let sp = aug.state.sparse;
                     let SymbolicCholeskyRaw::Supernodal(s) = sp.numeric.symbolic else {
                         panic!("expected supernodal AUG");
                     };
@@ -7081,6 +8347,7 @@ mod tests {
                 &factor,
                 &mut rhs_seq,
                 ldlt,
+                1,
                 MemStack::new(&mut stack_buf),
             );
             supernodal_sweep::<true>(
@@ -7088,6 +8355,7 @@ mod tests {
                 &factor,
                 &mut rhs_seq,
                 ldlt,
+                1,
                 MemStack::new(&mut stack_buf),
             );
             workers.install(|| {
@@ -7343,5 +8611,124 @@ mod tests {
             Err(KktError::Interrupted)
         ));
         assert!(t_c.elapsed() < Duration::from_millis(20));
+    }
+
+    #[test]
+    fn amd_interruptible_parity_and_mid_ordering_cancel() {
+        // 1. Verify bijection and fill parity against faer::amd::order on a grid.
+        let p = coupled_grid(24);
+        let f = p.form();
+        let ctl = Control::default();
+        let layout = NormalLayout::new(f, &KktOptions::default(), &ctl).unwrap();
+        let mut is_dense = vec![false; f.structural.cols];
+        for &j in &layout.dense {
+            is_dense[j] = true;
+        }
+        let (pattern, _, _) = normal_pattern(f, &is_dense, layout.extra, None, &ctl).unwrap();
+        let n = pattern.dim;
+        let nz = pattern.row.len();
+        let mut scratch = MemBuffer::new(amd_interruptible_scratch(n, nz));
+        let (perm, inv) = amd_order_interruptible(
+            &pattern,
+            amd::Control::default(),
+            MemStack::new(&mut scratch),
+            &ctl,
+        )
+        .unwrap();
+        assert_eq!(perm.len(), n);
+        assert_eq!(inv.len(), n);
+        for i in 0..n {
+            assert_eq!(perm[inv[i]], i);
+            assert_eq!(inv[perm[i]], i);
+        }
+        let (upper_ours, _) = permuted_upper(&pattern, &inv, &ctl).unwrap();
+        let mut etree = vec![0usize; n];
+        let mut cnt_buf = MemBuffer::new(qr::col_etree_scratch::<usize>(n, n));
+        let tree = qr::col_etree(
+            upper_ours.view(),
+            None,
+            &mut etree,
+            MemStack::new(&mut cnt_buf),
+        );
+        let (_, fill_ours) =
+            bounded_column_counts(&upper_ours, tree.into_inner(), 0, &ctl).unwrap();
+
+        let mut faer_perm = vec![0usize; n];
+        let mut faer_inv = vec![0usize; n];
+        let mut faer_buf = MemBuffer::new(amd::order_scratch::<usize>(n, nz));
+        amd::order(
+            &mut faer_perm,
+            &mut faer_inv,
+            pattern.view(),
+            amd::Control::default(),
+            MemStack::new(&mut faer_buf),
+        )
+        .unwrap();
+        let (upper_faer, _) = permuted_upper(&pattern, &faer_inv, &ctl).unwrap();
+        let tree_faer = qr::col_etree(
+            upper_faer.view(),
+            None,
+            &mut etree,
+            MemStack::new(&mut cnt_buf),
+        );
+        let (_, fill_faer) =
+            bounded_column_counts(&upper_faer, tree_faer.into_inner(), 0, &ctl).unwrap();
+        assert!(
+            fill_ours <= fill_faer + fill_faer / 10 + 16,
+            "interruptible AMD fill regression: ours={fill_ours} vs faer={fill_faer}"
+        );
+
+        // 2. Mid-ordering cancellation on a 170k-node graph must abort promptly.
+        let big_n = 170_000usize;
+        let mut ptr = Vec::with_capacity(big_n + 1);
+        let mut row = Vec::with_capacity(big_n * 4);
+        ptr.push(0);
+        for j in 0..big_n {
+            row.push(j);
+            if j + 1 < big_n {
+                row.push(j + 1);
+            }
+            if j + 257 < big_n {
+                row.push(j + 257);
+            }
+            if j + 1021 < big_n {
+                row.push(j + 1021);
+            }
+            ptr.push(row.len());
+        }
+        let big_pat = Pattern {
+            dim: big_n,
+            ptr,
+            row,
+        };
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            cancel_bg.store(true, AtomicOrdering::Relaxed);
+        });
+        let cancel_ctl = Control {
+            cancel: Some(&cancel),
+            ..Control::default()
+        };
+        let mut big_scratch = MemBuffer::new(amd_interruptible_scratch(big_n, big_pat.row.len()));
+        let t0 = Instant::now();
+        let res = amd_order_interruptible(
+            &big_pat,
+            amd::Control::default(),
+            MemStack::new(&mut big_scratch),
+            &cancel_ctl,
+        );
+        let dt = t0.elapsed();
+        trigger.join().unwrap();
+        assert!(
+            matches!(res, Err(KktError::Interrupted)),
+            "expected Interrupted, got ok={}",
+            res.is_ok()
+        );
+        assert!(
+            dt < Duration::from_millis(250),
+            "mid-AMD cancel took {dt:?} on 170k-node graph"
+        );
     }
 }

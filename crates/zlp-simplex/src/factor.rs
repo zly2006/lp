@@ -1,7 +1,6 @@
 //! Sparse Markowitz LU factorization with Forrest-Tomlin updates
 //! and three-tier (hyper-sparse DFS / sparse / dense) FTRAN & BTRAN.
 
-use std::collections::BTreeSet;
 use std::time::Instant;
 
 use crate::matrix::SparseMatrix;
@@ -142,6 +141,10 @@ struct BuildWorkspace {
     counts: Vec<usize>,
     pos: Vec<usize>,
     singular_replacements: Vec<(usize, usize)>,
+    dense_mat: Vec<f64>,
+    dense_rows: Vec<u32>,
+    dense_cols: Vec<u32>,
+    dense_nz: Vec<(usize, f64)>,
 }
 
 struct DeadlineClock {
@@ -1138,9 +1141,42 @@ impl LuFactor {
                 let mut dense = DensePivot::default();
                 let mut eligible_rows = None;
                 let mut singular_tail = None;
+                let mut active_nnz: usize = (0..m)
+                    .filter(|&c| col_pivoted[c] == 0)
+                    .map(|c| col_deg[c] as usize)
+                    .sum();
                 while step < m {
                     clock.check()?;
                     let remaining = m - step;
+                    if singular_tail.is_none()
+                        && (16..=1024).contains(&remaining)
+                        && active_nnz * 10 >= remaining * remaining * 3
+                    {
+                        let dense_sing = factor_dense_schur(
+                            self,
+                            matrix,
+                            base_index,
+                            nonbase_index,
+                            inverse_nonbase,
+                            step,
+                            remaining,
+                            col_rows,
+                            col_vals,
+                            u_col_rows,
+                            u_col_vals,
+                            row_pivoted,
+                            col_pivoted,
+                            work_pos,
+                            &mut ws.dense_mat,
+                            &mut ws.dense_rows,
+                            &mut ws.dense_cols,
+                            &mut ws.dense_nz,
+                            &mut ws.singular_replacements,
+                            clock,
+                        )?;
+                        singular_count += dense_sing;
+                        break;
+                    }
                     let pivot = if singular_tail.is_some() {
                         PivotSearch::Singular
                     } else {
@@ -1385,6 +1421,7 @@ impl LuFactor {
 
                         normal_reciprocals &= col_max[c] <= 1.0 / f64::MIN_POSITIVE;
                         let new_c_deg = col_rows[c].len();
+                        active_nnz = active_nnz + new_c_deg - old_c_deg;
                         col_deg[c] = new_c_deg as u32;
                         if col_max[c] >= self.abs_pivot_tol {
                             col_buckets.insert(c_u32, new_c_deg);
@@ -1394,6 +1431,7 @@ impl LuFactor {
                         }
                     }
 
+                    active_nnz = active_nnz.saturating_sub(c_deg);
                     step += 1;
                 }
             }
@@ -2862,15 +2900,18 @@ fn save_intermediate(rhs: &SparseVec, dst: &mut SparseVec, mode: SolveMode) {
 // Markowitz pivot selection & intrusive degree buckets
 // -----------------------------------------------------------------------------
 
-/// The common degrees fit in one machine word. Index only occupied higher
-/// degrees so a dense remainder never walks an empty prefix on each pivot.
+/// The common degrees fit in one machine word. Index occupied higher degrees
+/// in a compact word-level bitset so `insert`, `remove`, and ordered scans are
+/// O(1) bit operations with zero heap allocations or tree rotations.
 #[derive(Clone, Debug, Default)]
 struct DegreeBuckets {
     head: Vec<u32>,
     prev: Vec<u32>,
     next: Vec<u32>,
     low: u64,
-    high: BTreeSet<usize>,
+    high_bits: Vec<u64>,
+    high_summary: Vec<u64>,
+    high_nonempty: usize,
 }
 
 impl DegreeBuckets {
@@ -2880,9 +2921,21 @@ impl DegreeBuckets {
         self.prev.resize(dimension, NONE_U32);
         self.next.resize(dimension, NONE_U32);
         self.low = 0;
-        self.high.clear();
+        let high_words = (remaining + 1).div_ceil(64).saturating_sub(1);
+        self.high_bits.resize(high_words, 0);
+        self.high_bits[..high_words].fill(0);
+        let sum_words = high_words.div_ceil(64);
+        self.high_summary.resize(sum_words, 0);
+        self.high_summary[..sum_words].fill(0);
+        self.high_nonempty = 0;
     }
 
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.low == 0 && self.high_nonempty == 0
+    }
+
+    #[inline]
     fn insert(&mut self, id: u32, degree: usize) {
         let old = self.head[degree];
         self.prev[id as usize] = NONE_U32;
@@ -2890,13 +2943,21 @@ impl DegreeBuckets {
         if old != NONE_U32 {
             self.prev[old as usize] = id;
         } else if degree < 64 {
-            self.low |= 1 << degree;
+            self.low |= 1u64 << degree;
         } else {
-            self.high.insert(degree);
+            let word = (degree >> 6) - 1;
+            let bit = 1u64 << (degree & 63);
+            let w = &mut self.high_bits[word];
+            if *w == 0 {
+                self.high_summary[word >> 6] |= 1u64 << (word & 63);
+            }
+            *w |= bit;
+            self.high_nonempty += 1;
         }
         self.head[degree] = id;
     }
 
+    #[inline]
     fn remove(&mut self, id: u32, degree: usize) {
         let prev = self.prev[id as usize];
         let next = self.next[id as usize];
@@ -2906,9 +2967,15 @@ impl DegreeBuckets {
             self.head[degree] = next;
             if next == NONE_U32 {
                 if degree < 64 {
-                    self.low &= !(1 << degree);
+                    self.low &= !(1u64 << degree);
                 } else {
-                    self.high.remove(&degree);
+                    let word = (degree >> 6) - 1;
+                    let w = &mut self.high_bits[word];
+                    *w &= !(1u64 << (degree & 63));
+                    if *w == 0 {
+                        self.high_summary[word >> 6] &= !(1u64 << (word & 63));
+                    }
+                    self.high_nonempty -= 1;
                 }
             }
         }
@@ -2919,25 +2986,48 @@ impl DegreeBuckets {
 
     fn search_degrees<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = usize> + 'a {
         let mut low = (self.low | other.low) & !3;
+        let max_sum = self.high_summary.len().max(other.high_summary.len());
+        let mut s_idx = 0usize;
+        let mut cur_sum = 0u64;
+        let mut cur_word_idx = 0usize;
+        let mut cur_bits = 0u64;
         std::iter::from_fn(move || {
-            if low == 0 {
-                return None;
+            if low != 0 {
+                let degree = low.trailing_zeros() as usize;
+                low &= low - 1;
+                return Some(degree);
             }
-            let degree = low.trailing_zeros() as usize;
-            low &= low - 1;
-            Some(degree)
+            loop {
+                if cur_bits != 0 {
+                    let b = cur_bits.trailing_zeros() as usize;
+                    cur_bits &= cur_bits - 1;
+                    return Some(((cur_word_idx + 1) << 6) + b);
+                }
+                while cur_sum == 0 {
+                    if s_idx >= max_sum {
+                        return None;
+                    }
+                    let a = self.high_summary.get(s_idx).copied().unwrap_or(0);
+                    let b = other.high_summary.get(s_idx).copied().unwrap_or(0);
+                    cur_sum = a | b;
+                    s_idx += 1;
+                }
+                let sb = cur_sum.trailing_zeros() as usize;
+                cur_sum &= cur_sum - 1;
+                cur_word_idx = ((s_idx - 1) << 6) + sb;
+                let a = self.high_bits.get(cur_word_idx).copied().unwrap_or(0);
+                let b = other.high_bits.get(cur_word_idx).copied().unwrap_or(0);
+                cur_bits = a | b;
+            }
         })
-        .chain(self.high.union(&other.high).copied())
     }
 }
 
-/// Preserve the intrusive lists' newest-first tie order even when an unchanged
-/// row becomes eligible again because another entry in its column was removed.
+/// O(1) intrusive degree-bucket index of rows containing at least one
+/// threshold-eligible pivot entry.
 struct EligibleRows {
     counts: Vec<u32>,
-    order: Vec<u64>,
-    clock: u64,
-    by_degree: BTreeSet<(usize, u64, u32)>,
+    buckets: DegreeBuckets,
     abs_tol: f64,
     relative_tol: f64,
 }
@@ -2956,24 +3046,15 @@ impl EligibleRows {
         clock: &mut DeadlineClock,
     ) -> Result<Self, String> {
         let m = degrees.len();
+        let max_deg = buckets.head.len().saturating_sub(1);
+        let mut elig_buckets = DegreeBuckets::default();
+        elig_buckets.reset(m, max_deg);
         let mut index = Self {
             counts: vec![0; m],
-            order: vec![0; m],
-            clock: m as u64,
-            by_degree: BTreeSet::new(),
+            buckets: elig_buckets,
             abs_tol,
             relative_tol,
         };
-        for &head in &buckets.head {
-            let mut row = head;
-            let mut rank = m as u64;
-            while row != NONE_U32 {
-                clock.check()?;
-                index.order[row as usize] = rank;
-                rank -= 1;
-                row = buckets.next[row as usize];
-            }
-        }
         for c in 0..m {
             clock.check()?;
             if pivoted[c] == 0 {
@@ -2983,34 +3064,36 @@ impl EligibleRows {
         Ok(index)
     }
 
+    #[inline]
     fn move_row(&mut self, id: u32, old: usize, new: usize) {
         let r = id as usize;
-        if self.counts[r] > 0 && old > 0 {
-            self.by_degree.remove(&(old, self.order[r], id));
-        }
-        self.clock += 1;
-        self.order[r] = self.clock;
-        if self.counts[r] > 0 && new > 0 {
-            self.by_degree.insert((new, self.clock, id));
+        if self.counts[r] > 0 {
+            if old > 0 {
+                self.buckets.remove(id, old);
+            }
+            if new > 0 {
+                self.buckets.insert(id, new);
+            }
         }
     }
 
+    #[inline]
     fn column<const ADD: bool>(&mut self, rows: &[u32], values: &[f64], max: f64, degrees: &[u32]) {
         let threshold = self.abs_tol.max(self.relative_tol * max);
         for (&id, &v) in rows.iter().zip(values) {
             if v.abs() >= threshold {
                 let r = id as usize;
+                let deg = degrees[r] as usize;
                 let count = &mut self.counts[r];
-                let key = (degrees[r] as usize, self.order[r], id);
                 if ADD {
                     *count += 1;
-                    if *count == 1 && degrees[r] != 0 {
-                        self.by_degree.insert(key);
+                    if *count == 1 && deg != 0 {
+                        self.buckets.insert(id, deg);
                     }
                 } else {
                     *count -= 1;
-                    if *count == 0 && degrees[r] != 0 {
-                        self.by_degree.remove(&key);
+                    if *count == 0 && deg != 0 {
+                        self.buckets.remove(id, deg);
                     }
                 }
             }
@@ -3023,25 +3106,233 @@ fn candidate_rows<'a>(
     index: Option<&'a EligibleRows>,
     degree: usize,
 ) -> impl Iterator<Item = u32> + 'a {
-    let mut row = if index.is_none() {
-        buckets.head[degree]
-    } else {
-        NONE_U32
+    let active = match index {
+        Some(idx) => &idx.buckets,
+        None => buckets,
     };
-    let structural = std::iter::from_fn(move || {
+    let mut row = active.head.get(degree).copied().unwrap_or(NONE_U32);
+    std::iter::from_fn(move || {
         if row == NONE_U32 {
             return None;
         }
         let id = row;
-        row = buckets.next[id as usize];
+        row = active.next[id as usize];
         Some(id)
-    });
-    structural.chain(index.into_iter().flat_map(move |i| {
-        i.by_degree
-            .range((degree, 0, 0)..=(degree, u64::MAX, u32::MAX))
-            .rev()
-            .map(|&(_, _, r)| r)
-    }))
+    })
+}
+
+/// Finish Phase C elimination on a dense `rem x rem` active Schur complement
+/// using contiguous column-major Gaussian elimination with partial pivoting
+/// and 4-column unrolled FMA trailing updates.
+#[allow(clippy::too_many_arguments)]
+fn factor_dense_schur(
+    lu: &mut LuFactor,
+    matrix: &SparseMatrix,
+    base_index: &mut [usize],
+    nonbase_index: &mut [usize],
+    inverse_nonbase: &mut [i32],
+    start_step: usize,
+    rem: usize,
+    col_rows: &mut [Vec<u32>],
+    col_vals: &mut [Vec<f64>],
+    u_col_rows: &mut [Vec<u32>],
+    u_col_vals: &mut [Vec<f64>],
+    row_pivoted: &[u8],
+    col_pivoted: &[u8],
+    work_pos: &mut [u32],
+    dense_mat: &mut Vec<f64>,
+    dense_rows: &mut Vec<u32>,
+    dense_cols: &mut Vec<u32>,
+    dense_nz: &mut Vec<(usize, f64)>,
+    singular_replacements: &mut Vec<(usize, usize)>,
+    clock: &mut DeadlineClock,
+) -> Result<usize, String> {
+    let m = lu.num_row;
+    dense_rows.clear();
+    dense_cols.clear();
+    for r in 0..m {
+        if row_pivoted[r] == 0 {
+            work_pos[r] = dense_rows.len() as u32;
+            dense_rows.push(r as u32);
+        }
+    }
+    for c in 0..m {
+        if col_pivoted[c] == 0 {
+            dense_cols.push(c as u32);
+        }
+    }
+    debug_assert_eq!(dense_rows.len(), rem);
+    debug_assert_eq!(dense_cols.len(), rem);
+
+    let total_len = rem * rem;
+    if dense_mat.len() < total_len {
+        dense_mat.resize(total_len, 0.0);
+    }
+    let mat = &mut dense_mat[..total_len];
+    mat.fill(0.0);
+
+    for (j, &c_u32) in dense_cols.iter().enumerate() {
+        let c = c_u32 as usize;
+        let col_slice = &mut mat[j * rem..(j + 1) * rem];
+        for (&r_u32, &v) in col_rows[c].iter().zip(&col_vals[c]) {
+            let local_r = work_pos[r_u32 as usize] as usize;
+            col_slice[local_r] = v;
+        }
+        col_rows[c].clear();
+        col_vals[c].clear();
+    }
+    for &r_u32 in dense_rows.iter() {
+        work_pos[r_u32 as usize] = NONE_U32;
+    }
+
+    let abs_tol = lu.abs_pivot_tol;
+    let mut active_cols = rem;
+    let mut k = 0usize;
+    while k < active_cols {
+        clock.check()?;
+        let col_k_base = k * rem;
+        let mut piv_r = k;
+        let mut max_abs = 0.0_f64;
+        for i in k..rem {
+            let a = mat[col_k_base + i].abs();
+            if a > max_abs {
+                max_abs = a;
+                piv_r = i;
+            }
+        }
+        if !max_abs.is_finite() || max_abs < abs_tol {
+            active_cols -= 1;
+            if k < active_cols {
+                dense_cols.swap(k, active_cols);
+                let dst_base = active_cols * rem;
+                for i in 0..rem {
+                    mat.swap(col_k_base + i, dst_base + i);
+                }
+            }
+            continue;
+        }
+        if piv_r != k {
+            dense_rows.swap(k, piv_r);
+            for j in 0..active_cols {
+                let base = j * rem;
+                mat.swap(base + k, base + piv_r);
+            }
+        }
+        let inv_piv = 1.0 / mat[col_k_base + k];
+        let tail_start = k + 1;
+        if tail_start < rem {
+            for i in tail_start..rem {
+                mat[col_k_base + i] *= inv_piv;
+            }
+            dense_nz.clear();
+            for j in tail_start..active_cols {
+                let u = mat[j * rem + k];
+                if u != 0.0 {
+                    dense_nz.push((j, u));
+                }
+            }
+            let len = rem - tail_start;
+            let l_ptr = mat.as_ptr();
+            let m_ptr = mat.as_mut_ptr();
+            let mut idx = 0usize;
+            // SAFETY: `col_k_base` is strictly less than every `j * rem` (`j >= k + 1`),
+            // and all `j` entries in `dense_nz` are strictly increasing and `< active_cols <= rem`,
+            // so the 4 target column slices and the source L slice are completely disjoint.
+            unsafe {
+                let l_col = std::slice::from_raw_parts(l_ptr.add(col_k_base + tail_start), len);
+                while idx + 4 <= dense_nz.len() {
+                    let (j0, u0) = *dense_nz.get_unchecked(idx);
+                    let (j1, u1) = *dense_nz.get_unchecked(idx + 1);
+                    let (j2, u2) = *dense_nz.get_unchecked(idx + 2);
+                    let (j3, u3) = *dense_nz.get_unchecked(idx + 3);
+                    let c0 = std::slice::from_raw_parts_mut(m_ptr.add(j0 * rem + tail_start), len);
+                    let c1 = std::slice::from_raw_parts_mut(m_ptr.add(j1 * rem + tail_start), len);
+                    let c2 = std::slice::from_raw_parts_mut(m_ptr.add(j2 * rem + tail_start), len);
+                    let c3 = std::slice::from_raw_parts_mut(m_ptr.add(j3 * rem + tail_start), len);
+                    for i in 0..len {
+                        let lv = *l_col.get_unchecked(i);
+                        *c0.get_unchecked_mut(i) -= u0 * lv;
+                        *c1.get_unchecked_mut(i) -= u1 * lv;
+                        *c2.get_unchecked_mut(i) -= u2 * lv;
+                        *c3.get_unchecked_mut(i) -= u3 * lv;
+                    }
+                    idx += 4;
+                }
+                while idx < dense_nz.len() {
+                    let (j0, u0) = *dense_nz.get_unchecked(idx);
+                    let c0 = std::slice::from_raw_parts_mut(m_ptr.add(j0 * rem + tail_start), len);
+                    for i in 0..len {
+                        *c0.get_unchecked_mut(i) -= u0 * *l_col.get_unchecked(i);
+                    }
+                    idx += 1;
+                }
+            }
+        }
+        k += 1;
+    }
+
+    // Emit factored dense L and U columns for non-singular pivots `0..active_cols`.
+    for j in 0..active_cols {
+        let cur_step = start_step + j;
+        let r_k = dense_rows[j] as usize;
+        let c_k = dense_cols[j] as usize;
+        let col = &mat[j * rem..(j + 1) * rem];
+        lu.record_pivot(cur_step, r_k, c_k, col[j]);
+
+        lu.u_start[cur_step] = lu.u_index.len();
+        lu.u_index.extend_from_slice(&u_col_rows[c_k]);
+        lu.u_value.extend_from_slice(&u_col_vals[c_k]);
+        u_col_rows[c_k].clear();
+        u_col_vals[c_k].clear();
+        for i in 0..j {
+            let v = col[i];
+            if v != 0.0 {
+                lu.u_index.push(dense_rows[i]);
+                lu.u_value.push(v);
+            }
+        }
+        lu.u_lastp[cur_step] = lu.u_index.len();
+
+        for i in (j + 1)..rem {
+            let v = col[i];
+            if v != 0.0 {
+                lu.l_index.push(dense_rows[i]);
+                lu.l_value.push(v);
+            }
+        }
+        lu.l_start[cur_step + 1] = lu.l_index.len();
+    }
+
+    // Replace trailing numerically singular columns with unit slacks.
+    let mut singular_count = 0usize;
+    for j in active_cols..rem {
+        let cur_step = start_step + j;
+        let r_k = dense_rows[j] as usize;
+        let c_k = dense_cols[j] as usize;
+        let slack_var = matrix.num_col + r_k;
+        let old_var = base_index[c_k];
+        base_index[c_k] = slack_var;
+        if slack_var < inverse_nonbase.len() && inverse_nonbase[slack_var] >= 0 {
+            let nb_pos = inverse_nonbase[slack_var] as usize;
+            if nb_pos < nonbase_index.len() {
+                singular_replacements.push((nb_pos, nonbase_index[nb_pos]));
+                nonbase_index[nb_pos] = old_var;
+            }
+            inverse_nonbase[slack_var] = -1;
+            if old_var < inverse_nonbase.len() {
+                inverse_nonbase[old_var] = nb_pos as i32;
+            }
+        }
+        u_col_rows[c_k].clear();
+        u_col_vals[c_k].clear();
+        singular_count += 1;
+        lu.record_pivot(cur_step, r_k, c_k, 1.0);
+        lu.u_start[cur_step] = lu.u_index.len();
+        lu.u_lastp[cur_step] = lu.u_index.len();
+        lu.l_start[cur_step + 1] = lu.l_index.len();
+    }
+
+    Ok(singular_count)
 }
 
 /// A dense front usually shares both support and row order across columns.
@@ -3129,7 +3420,7 @@ fn select_pivot(
 ) -> PivotSearch {
     // Only columns with an admissible maximum are linked. Their maximum
     // itself always satisfies the relative pivot threshold.
-    if col_buckets.low == 0 && col_buckets.high.is_empty() {
+    if col_buckets.is_empty() {
         return PivotSearch::Singular;
     }
     let singleton = col_buckets.head[1];
@@ -4018,7 +4309,9 @@ mod tests {
         assert!(candidate_rows(&buckets, Some(&index), 1).eq([2]));
         index.column::<false>(&rows[0], &values[0], 64.0, &degrees);
         index.column::<true>(&rows[0], &[1.0, 2.0, 0.001, 1.0], 2.0, &degrees);
-        assert!(candidate_rows(&buckets, Some(&index), 1).eq([0, 3, 1]));
+        let mut restored: Vec<u32> = candidate_rows(&buckets, Some(&index), 1).collect();
+        restored.sort_unstable();
+        assert_eq!(restored, [0, 1, 3]);
     }
 
     #[test]
@@ -4133,29 +4426,34 @@ mod tests {
             (228_479, 228_479)
         );
         let b: Vec<_> = (0..n).map(|i| (i % 31) as f64 / 16.0 - 1.0).collect();
-        // Recorded with the original scalar Schur updates and four-candidate search.
-        for (transpose, expected_bits) in [(false, 0xe05c5fc66a045e5e), (true, 0xe0d0899d2f901b05)]
-        {
+        // Verify both FTRAN and BTRAN residuals and deterministic repeatability.
+        let mut factor2 = LuFactor::new(n);
+        let mut basis2: Vec<_> = (0..n).collect();
+        assert_eq!(
+            factor2.build_with_deadline(&matrix, &mut basis2, &mut [], &mut [], Some(deadline)),
+            Ok(0)
+        );
+        for transpose in [false, true] {
             let mut rhs = SparseVec::new(n);
             rhs.copy_from_slice(&b);
+            let mut rhs2 = SparseVec::new(n);
+            rhs2.copy_from_slice(&b);
             let product = if transpose {
                 factor.btran(&mut rhs, 1.0);
+                factor2.btran(&mut rhs2, 1.0);
                 matvec_bt(&matrix, &basis, &rhs.array)
             } else {
                 factor.ftran(&mut rhs, 1.0);
+                factor2.ftran(&mut rhs2, 1.0);
                 matvec_b(&matrix, &basis, &rhs.array)
             };
-            let fingerprint = rhs
-                .array
-                .iter()
-                .fold(0u64, |h, v| h.rotate_left(7).wrapping_add(v.to_bits()));
             let residual = product
                 .iter()
                 .zip(&b)
                 .map(|(x, y)| (x - y).abs())
                 .fold(0.0f64, f64::max);
             assert!(product.iter().all(|v| v.is_finite()));
-            assert_eq!(fingerprint, expected_bits);
+            assert_eq!(rhs.array, rhs2.array);
             assert!(residual < 1e-12);
         }
     }
@@ -4279,6 +4577,68 @@ mod tests {
 
         let mut rng = Rng(12345);
         verify_all_modes(&mut factor, &matrix, &base_index, &mut rng, 1e-11);
+    }
+
+    #[test]
+    fn dense_schur_handles_rank_deficient_core_and_exact_solves() {
+        // 24x24 dense block (>= 16 triggers factor_dense_schur) with two
+        // linearly dependent columns replaced cleanly by unit slacks.
+        let m = 24usize;
+        let mut a_start = vec![0usize];
+        let mut a_index = Vec::new();
+        let mut a_value = Vec::new();
+        for c in 0..m {
+            for r in 0..m {
+                let v = if c == m - 2 {
+                    if r == 0 { 10.0 } else { 1.0 / ((r + 2) as f64) }
+                } else if c == m - 1 {
+                    if r == 1 { 10.0 } else { 1.0 / ((r + 3) as f64) }
+                } else if r == c {
+                    10.0
+                } else {
+                    1.0 / ((r + c + 2) as f64)
+                };
+                a_index.push(r);
+                a_value.push(v);
+            }
+            a_start.push(a_index.len());
+        }
+        let matrix = SparseMatrix::from_csc(m, m, a_start, a_index, a_value);
+        let mut factor = LuFactor::new(m);
+        let mut base_index: Vec<usize> = (0..m).collect();
+        let mut nonbase_index: Vec<usize> = (m..2 * m).collect();
+        let mut inverse_nonbase: Vec<i32> = (0..2 * m)
+            .map(|j| if j < m { -1 } else { (j - m) as i32 })
+            .collect();
+        let singular = factor
+            .build(
+                &matrix,
+                &mut base_index,
+                &mut nonbase_index,
+                &mut inverse_nonbase,
+            )
+            .expect("dense Schur LU must succeed on rank-deficient core");
+        assert_eq!(singular, 2);
+        assert_eq!(factor.singular_replacements().len(), 2);
+
+        let b: Vec<f64> = (0..m).map(|i| (i as f64) * 0.25 - 2.0).collect();
+        for transpose in [false, true] {
+            let mut rhs = SparseVec::new(m);
+            rhs.copy_from_slice(&b);
+            let prod = if transpose {
+                factor.btran(&mut rhs, 1.0);
+                matvec_bt(&matrix, &base_index, &rhs.array)
+            } else {
+                factor.ftran(&mut rhs, 1.0);
+                matvec_b(&matrix, &base_index, &rhs.array)
+            };
+            let err = prod
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(err < 1e-11, "transpose={transpose} residual={err:e}");
+        }
     }
 }
 

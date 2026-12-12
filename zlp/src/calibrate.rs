@@ -114,6 +114,7 @@ impl CpuInfo {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(unused_unsafe)]
 fn detect_x86_cpuid_strings() -> (CpuVendor, String) {
     use std::arch::x86_64::__cpuid;
     let leaf0 = unsafe { __cpuid(0) };
@@ -565,7 +566,7 @@ fn bench_cholesky_and_lblt() -> (f64, f64, f64, f64) {
             samples[1]
         };
         let t1 = t_par(Par::Seq);
-        let t4 = t_par(Par::rayon(4));
+        let t4 = crate::portfolio::run_in_cached_pool(4, || t_par(Par::rayon(4)));
         let sp = (t1 / t4.max(1e-9)).clamp(1.05, 4.0);
         (sp.ln() / 4.0f64.ln()).clamp(0.15, 0.90)
     } else {

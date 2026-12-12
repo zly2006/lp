@@ -7,7 +7,10 @@ use crate::incremental::{BasisSnapshot, certifies_infeasibility, certifies_prima
 use crate::ipm_form::ProductSum;
 use crate::matrix::SparseMatrix;
 use crate::mps::LpModel;
-use crate::primal::{PrimalPricing, alternate_entering, crash_start_basis, restore_logical_basis};
+use crate::primal::{
+    PrimalPricing, alternate_entering, crash_start_basis, crash_start_basis_zero_cost,
+    restore_logical_basis,
+};
 use crate::scaling::Scaling;
 use crate::vector::SparseVec;
 use std::cell::RefCell;
@@ -529,17 +532,6 @@ impl DualStall {
     }
 
     pub(crate) fn record(&mut self, iteration: usize, row: usize, stationary: bool, warm: bool) {
-        self.record_in_phase(iteration, row, stationary, warm, true);
-    }
-
-    pub(crate) fn record_in_phase(
-        &mut self,
-        iteration: usize,
-        row: usize,
-        stationary: bool,
-        warm: bool,
-        in_phase2: bool,
-    ) {
         if self.level == Self::MULTIPLIERS.len() {
             return;
         }
@@ -555,13 +547,9 @@ impl DualStall {
             }
             let shift = self.level.min(3);
             // A crossover vertex also merits a perturbation after a longer
-            // plateau across entirely distinct rows. In Phase 2, cap long
-            // distinct-row zero-step chains (64 << shift) so degenerate LPs
-            // such as satellites2-40 perturb deterministically even before a
-            // single leaving row repeats.
+            // plateau across entirely distinct rows.
             self.pending = (repeated && self.consecutive >= (8 << shift))
-                || (warm && self.consecutive >= (16 << shift))
-                || (in_phase2 && self.consecutive >= (64 << shift));
+                || (warm && self.consecutive >= (16 << shift));
             self.last_pivot[row] = iteration;
         } else {
             self.consecutive = 0;
@@ -819,8 +807,12 @@ pub(crate) fn collect_bound_displacement(
                 rhs.count += 1;
             }
             let sum = &mut sums[rhs.pack_index[row]];
-            sum.add_product(to, coeff);
-            sum.add_product(-from, coeff);
+            if to != 0.0 {
+                sum.add_product(to, coeff);
+            }
+            if from != 0.0 {
+                sum.add_product(-from, coeff);
+            }
         };
         if col < matrix.num_col {
             for k in matrix.a_start[col]..matrix.a_start[col + 1] {
@@ -1627,7 +1619,7 @@ fn solve_attempt_inner(
         // A structural cold basis needs both FTRAN and pricing on its actual
         // basic costs. Keep identity startup cheap on small or inequality LPs.
         if !unscaled_restart
-            && num_row >= 4096
+            && num_row >= 1024
             && row_lb
                 .iter()
                 .zip(&row_ub)
@@ -1717,7 +1709,30 @@ fn solve_attempt_inner(
                 &mut nonbasic_move,
                 &mut nonbasic_val,
             );
-            crash_factored = false;
+            // Nonzero-cost crash pivots shifted y = B^-T c_B and degraded
+            // the starting dual bound. Retry restricting crash pivots to
+            // zero-cost structural columns so c_B == 0 => y == 0 and the
+            // logical dual bound is preserved identically.
+            crash_factored = crash_start_basis_zero_cost(
+                &matrix,
+                &mut factor,
+                &mut base_index,
+                &mut nonbase_index,
+                &mut inverse_nonbase,
+                &orig_lb,
+                &orig_ub,
+                &orig_cost,
+                &mut nonbasic_move,
+                &mut nonbasic_val,
+                opts,
+                &mut prof,
+            );
+            if crash_factored {
+                debug_assert!(base_index.iter().all(|&j| work_cost[j] == 0.0));
+                for (slot, &j) in nonbase_index.iter().enumerate() {
+                    work_dual[slot] = work_cost[j];
+                }
+            }
         }
     }
 
@@ -2900,9 +2915,28 @@ fn solve_attempt_inner(
 
         // 6b. Update dual values: d_N <- d_N - theta_dual * alphar.
         if theta_dual != 0.0 {
-            for k in 0..alphar.count {
-                let nb_pos = alphar.index[k];
-                work_dual[nb_pos] -= theta_dual * alphar.array[nb_pos];
+            let a_idx = &alphar.index[..alphar.count];
+            let a_arr = &alphar.array[..num_col];
+            let wd = &mut work_dual[..num_col];
+            let (chunks, rem) = a_idx.as_chunks::<4>();
+            // SAFETY: `alphar.index[..alphar.count]` contains distinct slots `< num_col == wd.len() == a_arr.len()`.
+            unsafe {
+                let wd_ptr = wd.as_mut_ptr();
+                let a_ptr = a_arr.as_ptr();
+                for chunk in chunks {
+                    let (i0, i1, i2, i3) = (chunk[0], chunk[1], chunk[2], chunk[3]);
+                    let d0 = *wd_ptr.add(i0) - theta_dual * *a_ptr.add(i0);
+                    let d1 = *wd_ptr.add(i1) - theta_dual * *a_ptr.add(i1);
+                    let d2 = *wd_ptr.add(i2) - theta_dual * *a_ptr.add(i2);
+                    let d3 = *wd_ptr.add(i3) - theta_dual * *a_ptr.add(i3);
+                    *wd_ptr.add(i0) = d0;
+                    *wd_ptr.add(i1) = d1;
+                    *wd_ptr.add(i2) = d2;
+                    *wd_ptr.add(i3) = d3;
+                }
+                for &nb_pos in rem {
+                    *wd_ptr.add(nb_pos) -= theta_dual * *a_ptr.add(nb_pos);
+                }
             }
         } else if work_dual[col_in_nb] != 0.0 {
             // Harris can clip a slightly backwards dual step to zero. Make
@@ -2990,7 +3024,7 @@ fn solve_attempt_inner(
         // each preceding BFRT flip reduces the remaining violation.
         let stationary = theta_dual.abs() * dual_row.work_delta.max(1.0) <= opts.dual_tol;
         prof.degenerate_pivots += usize::from(stationary);
-        stall.record_in_phase(iterations, row_out, stationary, warm.is_some(), phase == 2);
+        stall.record(iterations, row_out, stationary, warm.is_some());
 
         let ft_failed = factor
             .update_precomputed(&aq_mid, &btran_u_ep, row_out)
@@ -5785,35 +5819,68 @@ mod tests {
     }
 
     #[test]
-    fn phase2_long_distinct_row_zero_step_chain_triggers_perturbation_cap() {
-        // Phase 2 distinct-row zero-step chain (no repeated row) triggers
-        // perturbation at 64 consecutive pivots (level 0), while Phase 1
-        // without row repeats does not trigger early.
-        let mut p1 = DualStall::new(200);
-        for i in 1..=128 {
-            p1.record_in_phase(i, i, true, false, false);
+    fn cold_distinct_row_zero_step_chain_does_not_prematurely_perturb() {
+        // Cold distinct-row zero-step face traversal is normal degeneracy,
+        // not cycling; only repeated leaving rows (or warm crossover plateaus)
+        // should escalate cost perturbation.
+        let mut stall = DualStall::new(300);
+        for i in 1..=256 {
+            stall.record(i, i, true, false);
             assert_eq!(
-                p1.take_multiplier(),
+                stall.take_multiplier(),
                 None,
-                "cold Phase 1 without row repeats should not perturb at iter {i}"
+                "cold distinct-row zero-step chain should not perturb at iter {i}"
             );
         }
+        // Revisiting an already-seen row during the same plateau triggers level 0.
+        stall.record(257, 250, true, false);
+        assert_eq!(stall.take_multiplier(), Some(5.0));
+        assert_eq!(stall.take_multiplier(), None);
+    }
 
-        let mut p2 = DualStall::new(300);
-        for i in 1..64 {
-            p2.record_in_phase(i, i, true, false, true);
-            assert_eq!(p2.take_multiplier(), None);
-        }
-        p2.record_in_phase(64, 64, true, false, true);
-        assert_eq!(p2.take_multiplier(), Some(5.0));
-        assert_eq!(p2.take_multiplier(), None);
+    #[test]
+    fn zero_cost_crash_preserves_dual_bound_when_mixed_crash_degrades_it() {
+        // Two equality rows:
+        //   row 0: x0 + x1 = 1  (x0 has cost 100 and degree 1, x1 has cost 0 and degree 2)
+        //   row 1: x1 + x2 = 2  (x2 has cost 0 and degree 1)
+        // General crash picks x0 (degree 1, cost 100) for row 0, shifting y0 = 100
+        // and driving x1's reduced cost negative (degrading the starting dual bound).
+        // Zero-cost crash skips x0 and selects zero-cost structural columns instead,
+        // keeping c_B == 0 and preserving the exact logical dual bound.
+        let matrix = SparseMatrix::from_csc(
+            2,
+            3,
+            vec![0, 1, 3, 4],
+            vec![0, 0, 1, 1],
+            vec![1.0, 1.0, 1.0, 1.0],
+        );
+        let orig_lb = vec![0.0, 0.0, 0.0, -1.0, -2.0];
+        let orig_ub = vec![10.0, 10.0, 10.0, -1.0, -2.0];
+        let orig_cost = vec![100.0, 0.0, 0.0, 0.0, 0.0];
+        let mut base = vec![3, 4];
+        let mut nonbase = vec![0, 1, 2];
+        let mut inv = vec![0, 1, 2, -1, -1];
+        let mut moves = vec![1i8; 3];
+        let mut vals = vec![0.0; 3];
+        let mut factor = LuFactor::new(2);
+        let mut prof = SimplexProfile::default();
+        let opts = DualSimplexOptions::default();
 
-        // At level 1 (shift = 1), consecutive distinct-row cap scales to 128.
-        for i in 65..192 {
-            p2.record_in_phase(i, i, true, false, true);
-            assert_eq!(p2.take_multiplier(), None);
-        }
-        p2.record_in_phase(192, 192, true, false, true);
-        assert_eq!(p2.take_multiplier(), Some(50.0));
+        assert!(crash_start_basis_zero_cost(
+            &matrix,
+            &mut factor,
+            &mut base,
+            &mut nonbase,
+            &mut inv,
+            &orig_lb,
+            &orig_ub,
+            &orig_cost,
+            &mut moves,
+            &mut vals,
+            &opts,
+            &mut prof,
+        ));
+        assert!(base.iter().all(|&j| orig_cost[j] == 0.0));
+        assert!(base.iter().any(|&j| j < 3));
     }
 }
