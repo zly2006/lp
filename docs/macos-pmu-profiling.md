@@ -75,6 +75,18 @@ EOF
 - `SKIP_BUILD=1` — reuse an already-built `--features mem-telemetry` binary.
 - `ZLP_BIN=/custom/path/zlp` — point directly at a specific binary.
 
+### Verified Example Output (Apple Silicon, `--threads 1`)
+```text
+Model: AFIRO (orig=27x32,83 -> red=9x12,32)
+Status: Optimal
+Objective: -4.6475314286e2
+Iterations: 5
+PMU: IPC=0.55 L1d_MPKI=0.71 dTLB_MPKI=0.18 br_MPKI=1.74
+```
+For larger instances, `zlp` emits the exact same single-line format across
+Apple Silicon (`kperf`), Intel Xeon (`perf-event2`), and AMD Zen (`perf-event2`):
+`PMU: IPC=1.89 L1d_MPKI=0.99 dTLB_MPKI=0.08 br_MPKI=1.52`.
+
 ---
 
 ## 3. Optional Alternative: `xcrun xctrace` (Multi-Thread / System-Wide)
