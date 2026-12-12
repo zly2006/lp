@@ -38,11 +38,19 @@ impl Presolver {
         let overdetermined = eq_count > touched_cols;
         let rhs_row = touched_cols;
         let size_new = (touched_cols + 1).max(eq_count);
-        // Speculative sparse LU on huge non-overdetermined equality systems
-        // (e.g. 360k+ cols on wide set-partitioning LPs) can burn 6+ seconds to
+        let avg_eq_len = eq_nnz / eq_count;
+        // Speculative sparse LU on huge or dense non-overdetermined equality systems
+        // (e.g. wide set-partitioning LPs or dense matrices like square47 with avg
+        // row length 2,700+) suffers catastrophic fill-in and burns 500ms+ to
         // remove 0-2 rows, whereas IPM LDLT regularization and Dual Simplex
         // already handle isolated dependent rows natively.
-        if !overdetermined && size_new > 100_000 {
+        if !overdetermined
+            && (size_new > 100_000 || eq_nnz > 500_000 || (eq_nnz > 100_000 && avg_eq_len > 64))
+        {
+            return (LoopOutcome::Continue, false);
+        }
+        // Even overdetermined systems with huge dense rows suffer dense LU blowup.
+        if overdetermined && eq_nnz > 2_000_000 && avg_eq_len > 256 {
             return (LoopOutcome::Continue, false);
         }
         // Budget-driven admission based on estimated sparse-LU workspace bytes

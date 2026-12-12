@@ -45,6 +45,7 @@ pub struct AdaptivePortfolio<const N: usize> {
     tries: [f64; N],
     reward: [f64; N],
     last_round: [usize; N],
+    completed_rounds: usize,
 }
 
 impl<const N: usize> Default for AdaptivePortfolio<N> {
@@ -54,6 +55,7 @@ impl<const N: usize> Default for AdaptivePortfolio<N> {
 }
 
 impl<const N: usize> AdaptivePortfolio<N> {
+    /// Create a new adaptive portfolio with clamped, safe hyperparameters.
     pub fn new(cfg: PortfolioConfig) -> Self {
         Self {
             cfg: PortfolioConfig {
@@ -67,6 +69,7 @@ impl<const N: usize> AdaptivePortfolio<N> {
             tries: [0.0; N],
             reward: [0.0; N],
             last_round: [0; N],
+            completed_rounds: 0,
         }
     }
 
@@ -78,6 +81,7 @@ impl<const N: usize> AdaptivePortfolio<N> {
         arm_rewards: &[(usize, f64)],
         winner: Option<(usize, f64)>,
     ) {
+        self.completed_rounds = self.completed_rounds.saturating_add(1);
         for i in 0..N {
             self.tries[i] *= self.cfg.decay;
             self.reward[i] *= self.cfg.decay;
@@ -174,10 +178,22 @@ impl<const N: usize> AdaptivePortfolio<N> {
         slots
     }
 
+    /// Number of completed rounds recorded so far.
+    pub fn completed_rounds(&self) -> usize {
+        self.completed_rounds
+    }
+
+    /// Next 1-based round index for [`Self::allocate`] and [`Self::record_round`].
+    pub fn next_round(&self) -> usize {
+        self.completed_rounds.saturating_add(1)
+    }
+
+    /// Exponentially-decayed launch count per arm.
     pub fn tries(&self) -> &[f64; N] {
         &self.tries
     }
 
+    /// Exponentially-decayed cumulative reward per arm.
     pub fn rewards(&self) -> &[f64; N] {
         &self.reward
     }
@@ -248,7 +264,9 @@ mod tests {
         for r in 1..=4 {
             p.record_round(r, &[0, 2], &[(2, 0.8)], Some((2, 0.5)));
         }
-        let alloc = p.allocate(5, 16, &mins, &caps, &boosts);
+        assert_eq!(p.completed_rounds(), 4);
+        assert_eq!(p.next_round(), 5);
+        let alloc = p.allocate(p.next_round(), 16, &mins, &caps, &boosts);
         assert_eq!(alloc.iter().sum::<usize>(), 16);
         assert!(alloc[2] >= 8, "winning arm should dominate: {alloc:?}");
         // Untouched arms 1 and 3 get starvation-guard exploration slots.

@@ -22,6 +22,37 @@ fn barrier_profile_enabled() -> bool {
 
 const MAX_FACTOR_RETRIES: usize = 6;
 const RECENTER_AFTER: usize = 5;
+const PAR_VEC_LEN: usize = 65_536;
+
+#[inline]
+fn par_workers(len: usize, threads: usize) -> Option<usize> {
+    (threads > 1 && len >= PAR_VEC_LEN)
+        .then(|| threads.min(rayon::current_num_threads()))
+        .filter(|&w| w > 1)
+}
+
+#[inline]
+fn vec_chunk(len: usize, workers: usize) -> usize {
+    (len / (workers * 4)).clamp(1024, 16_384)
+}
+
+#[derive(Clone, Copy)]
+struct SendMutF64 {
+    ptr: *mut f64,
+    len: usize,
+}
+// SAFETY: Callers using `SendMutF64` partition `[0..len)` into strictly disjoint
+// ranges across Rayon tasks (e.g. `csr.row_chunks`).
+unsafe impl Send for SendMutF64 {}
+unsafe impl Sync for SendMutF64 {}
+
+impl SendMutF64 {
+    #[inline]
+    unsafe fn slice_mut(&self, start: usize, end: usize) -> &mut [f64] {
+        debug_assert!(start <= end && end <= self.len);
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(start), end - start) }
+    }
+}
 
 struct Bounds {
     lower: Vec<usize>,
@@ -40,11 +71,36 @@ impl Bounds {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn diagonal(&self, p: &Interior, h: &mut [f64]) {
-        h.fill(0.0);
-        for (idx, s, z) in [(&self.lower, &p.sl, &p.zl), (&self.upper, &p.su, &p.zu)] {
-            for (k, &j) in idx.iter().enumerate() {
-                h[j] += z[k] / s[k];
+        self.diagonal_par(p, h, 1);
+    }
+
+    fn diagonal_par(&self, p: &Interior, h: &mut [f64], threads: usize) {
+        if let Some(w) = par_workers(h.len(), threads) {
+            let chunk = vec_chunk(h.len(), w);
+            let (lo_idx, hi_idx) = (&self.lower, &self.upper);
+            h.par_chunks_mut(chunk).enumerate().for_each(|(ci, h_ch)| {
+                h_ch.fill(0.0);
+                let j0 = ci * chunk;
+                let j1 = j0 + h_ch.len();
+                let lo0 = lo_idx.partition_point(|&j| j < j0);
+                let lo1 = lo0 + lo_idx[lo0..].partition_point(|&j| j < j1);
+                for k in lo0..lo1 {
+                    h_ch[lo_idx[k] - j0] += p.zl[k] / p.sl[k];
+                }
+                let hi0 = hi_idx.partition_point(|&j| j < j0);
+                let hi1 = hi0 + hi_idx[hi0..].partition_point(|&j| j < j1);
+                for k in hi0..hi1 {
+                    h_ch[hi_idx[k] - j0] += p.zu[k] / p.su[k];
+                }
+            });
+        } else {
+            h.fill(0.0);
+            for (idx, s, z) in [(&self.lower, &p.sl, &p.zl), (&self.upper, &p.su, &p.zu)] {
+                for (k, &j) in idx.iter().enumerate() {
+                    h[j] += z[k] / s[k];
+                }
             }
         }
     }
@@ -56,33 +112,70 @@ fn multiply(f: Form<'_>, x: &[f64], result: &mut [f64]) {
 }
 
 fn multiply_par(f: Form<'_>, x: &[f64], result: &mut [f64], threads: usize) {
-    result.fill(0.0);
+    let mut tmp = Vec::new();
+    multiply_par_buf(f, x, result, None, &mut tmp, threads);
+}
+
+fn multiply_par_buf(
+    f: Form<'_>,
+    x: &[f64],
+    result: &mut [f64],
+    csr: Option<&CsrMatrix>,
+    par_buf: &mut Vec<Vec<f64>>,
+    threads: usize,
+) {
     let (a, m) = (f.structural, result.len());
-    let tasks = spmv_row_tasks(m, a.cols, a.row.len(), threads);
-    if tasks > 1 {
-        let chunk_cols = a.cols.div_ceil(tasks);
-        let partials: Vec<Vec<f64>> = (0..tasks)
-            .into_par_iter()
-            .map(|task| {
-                let start = task * chunk_cols;
-                let end = (start + chunk_cols).min(a.cols);
-                let mut local = vec![0.0; m];
-                for j in start..end {
-                    let xj = x[j];
-                    for k in a.start[j]..a.start[j + 1] {
-                        local[a.row[k] as usize] += a.value[k] * xj;
-                    }
+    if threads > 1
+        && let Some(csr) = csr
+    {
+        let out_send = SendMutF64 {
+            ptr: result.as_mut_ptr(),
+            len: m,
+        };
+        csr.row_chunks.par_iter().for_each(|&(r0, r1)| {
+            // SAFETY: `csr.row_chunks` partitions `0..m` into disjoint ranges.
+            let out = unsafe { out_send.slice_mut(r0, r1) };
+            for (off, dst) in out.iter_mut().enumerate() {
+                let i = r0 + off;
+                let (s, e) = (csr.row_ptr[i], csr.row_ptr[i + 1]);
+                let mut acc = 0.0;
+                for (&j, &v) in csr.col_idx[s..e].iter().zip(&csr.value[s..e]) {
+                    acc = v.mul_add(x[j as usize], acc);
                 }
-                local
-            })
-            .collect();
-        for local in &partials {
-            add(result, local, 1.0);
-        }
+                *dst = acc;
+            }
+        });
     } else {
-        for (j, &xj) in x.iter().take(a.cols).enumerate() {
-            for k in a.start[j]..a.start[j + 1] {
-                result[a.row[k] as usize] += a.value[k] * xj;
+        result.fill(0.0);
+        let tasks = spmv_row_tasks(m, a.cols, a.row.len(), threads);
+        if tasks > 1 {
+            let chunk_cols = a.cols.div_ceil(tasks);
+            let n_chunks = a.cols.div_ceil(chunk_cols);
+            if par_buf.len() < n_chunks {
+                par_buf.resize_with(n_chunks, || vec![0.0; m]);
+            }
+            par_buf[..n_chunks]
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(task, local)| {
+                    local.fill(0.0);
+                    let start = task * chunk_cols;
+                    let end = (start + chunk_cols).min(a.cols);
+                    for j in start..end {
+                        let xj = x[j];
+                        for k in a.start[j]..a.start[j + 1] {
+                            local[a.row[k] as usize] += a.value[k] * xj;
+                        }
+                    }
+                });
+            for local in &par_buf[..n_chunks] {
+                add(result, local, 1.0);
+            }
+        } else {
+            for (j, &xj) in x.iter().take(a.cols).enumerate() {
+                for k in a.start[j]..a.start[j + 1] {
+                    result[a.row[k] as usize] += a.value[k] * xj;
+                }
             }
         }
     }
@@ -130,12 +223,35 @@ fn transpose_par(f: Form<'_>, y: &[f64], result: &mut [f64], threads: usize) {
 
 /// Absolute dot-product scales give componentwise certificate checks. An
 /// absolute epsilon alone would silently discard a small but nonzero column.
-fn row_product_scales(f: Form<'_>, x: &[f64], result: &mut [f64]) {
+fn row_product_scales(f: Form<'_>, x: &[f64], result: &mut [f64], threads: usize) {
     result.fill(0.0);
-    let a = f.structural;
-    for (j, &xj) in x.iter().take(a.cols).enumerate() {
-        for k in a.start[j]..a.start[j + 1] {
-            result[a.row[k] as usize] += (a.value[k] * xj).abs();
+    let (a, m) = (f.structural, result.len());
+    let tasks = spmv_row_tasks(m, a.cols, a.row.len(), threads);
+    if tasks > 1 {
+        let chunk_cols = a.cols.div_ceil(tasks);
+        let partials: Vec<Vec<f64>> = (0..tasks)
+            .into_par_iter()
+            .map(|task| {
+                let start = task * chunk_cols;
+                let end = (start + chunk_cols).min(a.cols);
+                let mut local = vec![0.0; m];
+                for j in start..end {
+                    let xj = x[j];
+                    for k in a.start[j]..a.start[j + 1] {
+                        local[a.row[k] as usize] += (a.value[k] * xj).abs();
+                    }
+                }
+                local
+            })
+            .collect();
+        for local in &partials {
+            add(result, local, 1.0);
+        }
+    } else {
+        for (j, &xj) in x.iter().take(a.cols).enumerate() {
+            for k in a.start[j]..a.start[j + 1] {
+                result[a.row[k] as usize] += (a.value[k] * xj).abs();
+            }
         }
     }
     for (k, &row) in f.logical_row.iter().enumerate() {
@@ -143,50 +259,144 @@ fn row_product_scales(f: Form<'_>, x: &[f64], result: &mut [f64]) {
     }
 }
 
-fn column_product_scales(f: Form<'_>, y: &[f64], result: &mut [f64]) {
+fn column_product_scales(f: Form<'_>, y: &[f64], result: &mut [f64], threads: usize) {
     let a = f.structural;
-    for (j, val) in result.iter_mut().take(a.cols).enumerate() {
-        let mut sum = 0.0;
-        for k in a.start[j]..a.start[j + 1] {
-            sum += (a.value[k] * y[a.row[k] as usize]).abs();
+    if threads > 1 && a.row.len() >= PARALLEL_SPMV_NNZ && a.cols >= 256 {
+        let chunk_cols = (a.cols / (threads.min(rayon::current_num_threads()) * 4)).clamp(64, 4096);
+        result[..a.cols]
+            .par_chunks_mut(chunk_cols)
+            .enumerate()
+            .for_each(|(ci, out)| {
+                let base = ci * chunk_cols;
+                for (off, val) in out.iter_mut().enumerate() {
+                    let j = base + off;
+                    let mut sum = 0.0;
+                    for k in a.start[j]..a.start[j + 1] {
+                        sum += (a.value[k] * y[a.row[k] as usize]).abs();
+                    }
+                    *val = sum;
+                }
+            });
+    } else {
+        for (j, val) in result.iter_mut().take(a.cols).enumerate() {
+            let mut sum = 0.0;
+            for k in a.start[j]..a.start[j + 1] {
+                sum += (a.value[k] * y[a.row[k] as usize]).abs();
+            }
+            *val = sum;
         }
-        *val = sum;
     }
     for (k, &row) in f.logical_row.iter().enumerate() {
         result[a.cols + k] = y[row as usize].abs();
     }
 }
 
-fn componentwise_zero(residual: &[f64], scales: &[f64], tol: f64) -> bool {
-    residual
-        .iter()
-        .zip(scales)
-        .all(|(r, s)| r.is_finite() && s.is_finite() && r.abs() <= tol * s)
+fn componentwise_zero(residual: &[f64], scales: &[f64], tol: f64, threads: usize) -> bool {
+    if let Some(w) = par_workers(residual.len(), threads) {
+        let chunk = vec_chunk(residual.len(), w);
+        residual
+            .par_chunks(chunk)
+            .zip(scales.par_chunks(chunk))
+            .all(|(r_ch, s_ch)| {
+                r_ch.iter()
+                    .zip(s_ch)
+                    .all(|(r, s)| r.is_finite() && s.is_finite() && r.abs() <= tol * s)
+            })
+    } else {
+        residual
+            .iter()
+            .zip(scales)
+            .all(|(r, s)| r.is_finite() && s.is_finite() && r.abs() <= tol * s)
+    }
 }
 
 fn norm(v: &[f64]) -> f64 {
     v.iter().fold(0.0_f64, |a, b| a.max(b.abs()))
 }
 
+fn norm_par(v: &[f64], threads: usize) -> f64 {
+    if let Some(w) = par_workers(v.len(), threads) {
+        let chunk = vec_chunk(v.len(), w);
+        v.par_chunks(chunk).map(norm).reduce(|| 0.0_f64, f64::max)
+    } else {
+        norm(v)
+    }
+}
+
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+fn dot_par(a: &[f64], b: &[f64], threads: usize) -> f64 {
+    if let Some(w) = par_workers(a.len(), threads) {
+        let chunk = vec_chunk(a.len(), w);
+        a.par_chunks(chunk)
+            .zip(b.par_chunks(chunk))
+            .map(|(ac, bc)| dot(ac, bc))
+            .sum()
+    } else {
+        dot(a, b)
+    }
 }
 
 fn finite(v: &[f64]) -> bool {
     v.iter().all(|v| v.is_finite())
 }
 
+fn finite_par(v: &[f64], threads: usize) -> bool {
+    if let Some(w) = par_workers(v.len(), threads) {
+        let chunk = vec_chunk(v.len(), w);
+        v.par_chunks(chunk).all(finite)
+    } else {
+        finite(v)
+    }
+}
+
 fn positive(v: &[f64]) -> bool {
     v.iter().all(|v| v.is_finite() && *v > 0.0)
 }
 
+fn positive_par(v: &[f64], threads: usize) -> bool {
+    if let Some(w) = par_workers(v.len(), threads) {
+        let chunk = vec_chunk(v.len(), w);
+        v.par_chunks(chunk).all(positive)
+    } else {
+        positive(v)
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn usable(p: &Interior) -> bool {
-    finite(&p.x)
-        && finite(&p.y)
-        && positive(&p.sl)
-        && positive(&p.su)
-        && positive(&p.zl)
-        && positive(&p.zu)
+    usable_par(p, 1)
+}
+
+fn usable_par(p: &Interior, threads: usize) -> bool {
+    finite_par(&p.x, threads)
+        && finite_par(&p.y, threads)
+        && positive_par(&p.sl, threads)
+        && positive_par(&p.su, threads)
+        && positive_par(&p.zl, threads)
+        && positive_par(&p.zu, threads)
+}
+
+fn copy_slice_par(dst: &mut [f64], src: &[f64], threads: usize) {
+    if let Some(w) = par_workers(dst.len(), threads) {
+        let chunk = vec_chunk(dst.len(), w);
+        dst.par_chunks_mut(chunk)
+            .zip(src.par_chunks(chunk))
+            .for_each(|(d, s)| d.copy_from_slice(s));
+    } else {
+        dst.copy_from_slice(src);
+    }
+}
+
+fn fill_par(dst: &mut [f64], val: f64, threads: usize) {
+    if let Some(w) = par_workers(dst.len(), threads) {
+        let chunk = vec_chunk(dst.len(), w);
+        dst.par_chunks_mut(chunk).for_each(|d| d.fill(val));
+    } else {
+        dst.fill(val);
+    }
 }
 
 fn stop_status(ctl: &Control<'_>) -> BarrierStatus {
@@ -304,11 +514,19 @@ fn starting_point(
     kkt: &mut dyn NewtonSystem,
     ctl: &Control<'_>,
 ) -> Result<(), KktError> {
-    multiply_par(f, &p.x, rb, ctl.threads);
+    let threads = ctl.threads;
+    multiply_par_buf(
+        f,
+        &p.x,
+        rb,
+        work.refinement.csr.as_ref(),
+        &mut work.refinement.par_rb,
+        threads,
+    );
     for (v, b) in rb.iter_mut().zip(f.b) {
         *v = b - *v;
     }
-    let (dx, reduced, cnorm) = (&mut work.d.x, &mut work.trial.x, norm(f.c));
+    let (dx, reduced, cnorm) = (&mut work.d.x, &mut work.trial.x, norm_par(f.c, threads));
     solve_regularized(kkt, identity, &mut Reg::default(), ctl, |kkt, _, _| {
         kkt.solve(&work.rhs.rc, rb, dx, &mut p.y, ctl)?;
         if cnorm != 0.0 {
@@ -316,63 +534,151 @@ fn starting_point(
         }
         Ok(())
     })?;
-    add(&mut p.x, dx, 1.0);
+    add_par(&mut p.x, dx, 1.0, threads);
     if cnorm == 0.0 {
         p.y.fill(0.0);
-        reduced.fill(0.0);
+        fill_par(reduced, 0.0, threads);
     } else {
-        transpose_par(f, &p.y, reduced, ctl.threads);
-        for (v, c) in reduced.iter_mut().zip(f.c) {
-            *v = c - *v;
+        transpose_par(f, &p.y, reduced, threads);
+        if let Some(w) = par_workers(reduced.len(), threads) {
+            let chunk = vec_chunk(reduced.len(), w);
+            reduced
+                .par_chunks_mut(chunk)
+                .zip(f.c.par_chunks(chunk))
+                .for_each(|(r_ch, c_ch)| {
+                    for (v, &c) in r_ch.iter_mut().zip(c_ch) {
+                        *v = c - *v;
+                    }
+                });
+        } else {
+            for (v, c) in reduced.iter_mut().zip(f.c) {
+                *v = c - *v;
+            }
         }
         // IPX backs away from a nearly complementary dual projection when
         // feasibility still has to be restored. Keep c - A'y consistent.
-        if !(bounds.lower.is_empty() && bounds.upper.is_empty()) && norm(reduced) < 0.05 * cnorm {
+        if !(bounds.lower.is_empty() && bounds.upper.is_empty())
+            && norm_par(reduced, threads) < 0.05 * cnorm
+        {
             for y in &mut p.y {
                 *y *= 0.95;
             }
-            for (v, c) in reduced.iter_mut().zip(f.c) {
-                *v = 0.95 * *v + 0.05 * c;
+            if let Some(w) = par_workers(reduced.len(), threads) {
+                let chunk = vec_chunk(reduced.len(), w);
+                reduced
+                    .par_chunks_mut(chunk)
+                    .zip(f.c.par_chunks(chunk))
+                    .for_each(|(r_ch, c_ch)| {
+                        for (v, &c) in r_ch.iter_mut().zip(c_ch) {
+                            *v = 0.95 * *v + 0.05 * c;
+                        }
+                    });
+            } else {
+                for (v, c) in reduced.iter_mut().zip(f.c) {
+                    *v = 0.95 * *v + 0.05 * c;
+                }
             }
         }
     }
     // A boxed column can absorb either sign. Its reduced cost should not
     // force a large positivity shift onto every other column.
-    for (k, &j) in bounds.lower.iter().enumerate() {
-        p.sl[k] = p.x[j] - f.lower[j];
-        p.zl[k] = if f.upper[j].is_finite() {
-            reduced[j].max(0.0)
-        } else {
-            reduced[j]
-        };
+    if let Some(w) = par_workers(bounds.lower.len(), threads) {
+        let chunk = vec_chunk(bounds.lower.len(), w);
+        p.sl.par_chunks_mut(chunk)
+            .zip(p.zl.par_chunks_mut(chunk))
+            .zip(bounds.lower.par_chunks(chunk))
+            .for_each(|((sl_ch, zl_ch), idx_ch)| {
+                for ((sl, zl), &j) in sl_ch.iter_mut().zip(zl_ch.iter_mut()).zip(idx_ch) {
+                    *sl = p.x[j] - f.lower[j];
+                    *zl = if f.upper[j].is_finite() {
+                        reduced[j].max(0.0)
+                    } else {
+                        reduced[j]
+                    };
+                }
+            });
+    } else {
+        for (k, &j) in bounds.lower.iter().enumerate() {
+            p.sl[k] = p.x[j] - f.lower[j];
+            p.zl[k] = if f.upper[j].is_finite() {
+                reduced[j].max(0.0)
+            } else {
+                reduced[j]
+            };
+        }
     }
-    for (k, &j) in bounds.upper.iter().enumerate() {
-        p.su[k] = f.upper[j] - p.x[j];
-        p.zu[k] = if f.lower[j].is_finite() {
-            (-reduced[j]).max(0.0)
-        } else {
-            -reduced[j]
-        };
+    if let Some(w) = par_workers(bounds.upper.len(), threads) {
+        let chunk = vec_chunk(bounds.upper.len(), w);
+        p.su.par_chunks_mut(chunk)
+            .zip(p.zu.par_chunks_mut(chunk))
+            .zip(bounds.upper.par_chunks(chunk))
+            .for_each(|((su_ch, zu_ch), idx_ch)| {
+                for ((su, zu), &j) in su_ch.iter_mut().zip(zu_ch.iter_mut()).zip(idx_ch) {
+                    *su = f.upper[j] - p.x[j];
+                    *zu = if f.lower[j].is_finite() {
+                        (-reduced[j]).max(0.0)
+                    } else {
+                        -reduced[j]
+                    };
+                }
+            });
+    } else {
+        for (k, &j) in bounds.upper.iter().enumerate() {
+            p.su[k] = f.upper[j] - p.x[j];
+            p.zu[k] = if f.lower[j].is_finite() {
+                (-reduced[j]).max(0.0)
+            } else {
+                -reduced[j]
+            };
+        }
     }
+    let min_zero = |v: &[f64]| {
+        if let Some(w) = par_workers(v.len(), threads) {
+            let chunk = vec_chunk(v.len(), w);
+            v.par_chunks(chunk)
+                .map(|c| c.iter().copied().fold(0.0_f64, f64::min))
+                .reduce(|| 0.0_f64, f64::min)
+        } else {
+            v.iter().copied().fold(0.0_f64, f64::min)
+        }
+    };
+    let shift_slice = |v: &mut [f64], delta: f64| {
+        if let Some(w) = par_workers(v.len(), threads) {
+            let chunk = vec_chunk(v.len(), w);
+            v.par_chunks_mut(chunk).for_each(|c| {
+                for x in c {
+                    *x += delta;
+                }
+            });
+        } else {
+            for x in v {
+                *x += delta;
+            }
+        }
+    };
+    let sum_slice = |v: &[f64]| -> f64 {
+        if let Some(w) = par_workers(v.len(), threads) {
+            let chunk = vec_chunk(v.len(), w);
+            v.par_chunks(chunk).map(|c| c.iter().sum::<f64>()).sum()
+        } else {
+            v.iter().sum()
+        }
+    };
     // Use one shift across both sides, as in HiPO/IPX.
-    let primal_shift = 1.0 - 1.5 * p.sl.iter().chain(&p.su).copied().fold(0.0_f64, f64::min);
-    let dual_shift = 1.0 - 1.5 * p.zl.iter().chain(&p.zu).copied().fold(0.0_f64, f64::min);
-    for v in p.sl.iter_mut().chain(&mut p.su) {
-        *v += primal_shift;
-    }
-    for v in p.zl.iter_mut().chain(&mut p.zu) {
-        *v += dual_shift;
-    }
-    let sum_s = 1.0 + p.sl.iter().chain(&p.su).sum::<f64>();
-    let sum_z = 1.0 + p.zl.iter().chain(&p.zu).sum::<f64>();
-    let products = 1.0 + dot(&p.sl, &p.zl) + dot(&p.su, &p.zu);
-    for v in p.sl.iter_mut().chain(&mut p.su) {
-        *v += 0.5 * products / sum_z;
-    }
-    for v in p.zl.iter_mut().chain(&mut p.zu) {
-        *v += 0.5 * products / sum_s;
-    }
-    if !usable(p) {
+    let primal_shift = 1.0 - 1.5 * min_zero(&p.sl).min(min_zero(&p.su));
+    let dual_shift = 1.0 - 1.5 * min_zero(&p.zl).min(min_zero(&p.zu));
+    shift_slice(&mut p.sl, primal_shift);
+    shift_slice(&mut p.su, primal_shift);
+    shift_slice(&mut p.zl, dual_shift);
+    shift_slice(&mut p.zu, dual_shift);
+    let sum_s = 1.0 + sum_slice(&p.sl) + sum_slice(&p.su);
+    let sum_z = 1.0 + sum_slice(&p.zl) + sum_slice(&p.zu);
+    let products = 1.0 + dot_par(&p.sl, &p.zl, threads) + dot_par(&p.su, &p.zu, threads);
+    shift_slice(&mut p.sl, 0.5 * products / sum_z);
+    shift_slice(&mut p.su, 0.5 * products / sum_z);
+    shift_slice(&mut p.zl, 0.5 * products / sum_s);
+    shift_slice(&mut p.zu, 0.5 * products / sum_s);
+    if !usable_par(p, threads) {
         return Err(KktError::InaccurateSolve {
             residual: f64::INFINITY,
         });
@@ -419,39 +725,157 @@ impl Residuals {
     }
 
     fn evaluate_par(&mut self, f: Form<'_>, bounds: &Bounds, p: &Interior, threads: usize) {
-        multiply_par(f, &p.x, &mut self.rb, threads);
-        for (v, b) in self.rb.iter_mut().zip(f.b) {
-            *v = b - *v;
-        }
-        transpose_par(f, &p.y, &mut self.rc, threads);
-        for (v, c) in self.rc.iter_mut().zip(f.c) {
-            *v = c - *v;
-        }
-        let mut primal = norm(&self.rb) / self.b_scale;
-        let primal_obj = dot(f.c, &p.x);
-        let mut dual_obj = dot(f.b, &p.y);
-        for (sign, idx, bnd, s, z, r_out) in [
-            (1.0_f64, &bounds.lower, f.lower, &p.sl, &p.zl, &mut self.rl),
-            (-1.0_f64, &bounds.upper, f.upper, &p.su, &p.zu, &mut self.ru),
-        ] {
-            for (k, &j) in idx.iter().enumerate() {
-                let scale = 1.0 + bnd[j].abs();
-                r_out[k] = bnd[j] - p.x[j] + sign * s[k];
-                primal = primal
-                    .max(r_out[k].abs() / scale)
-                    .max((sign * (bnd[j] - p.x[j])).max(0.0) / scale);
-                self.rc[j] -= sign * z[k];
-                dual_obj += sign * bnd[j] * z[k];
+        let mut tmp = Vec::new();
+        self.evaluate_par_with_aty(f, bounds, p, None, &mut tmp, None, threads);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_par_with_aty(
+        &mut self,
+        f: Form<'_>,
+        bounds: &Bounds,
+        p: &Interior,
+        csr: Option<&CsrMatrix>,
+        par_rb: &mut Vec<Vec<f64>>,
+        mut aty_out: Option<&mut [f64]>,
+        threads: usize,
+    ) {
+        multiply_par_buf(f, &p.x, &mut self.rb, csr, par_rb, threads);
+        if let Some(w) = par_workers(self.rb.len(), threads) {
+            let chunk = vec_chunk(self.rb.len(), w);
+            self.rb
+                .par_chunks_mut(chunk)
+                .zip(f.b.par_chunks(chunk))
+                .for_each(|(r_ch, b_ch)| {
+                    for (v, &b) in r_ch.iter_mut().zip(b_ch) {
+                        *v = b - *v;
+                    }
+                });
+        } else {
+            for (v, b) in self.rb.iter_mut().zip(f.b) {
+                *v = b - *v;
             }
         }
-        self.dual = norm(&self.rc) / self.c_scale;
+        let aty_slice: &[f64] = if let Some(buf) = aty_out.as_deref_mut() {
+            transpose_par(f, &p.y, buf, threads);
+            buf
+        } else {
+            transpose_par(f, &p.y, &mut self.rc, threads);
+            &[]
+        };
+        let mut primal = norm_par(&self.rb, threads) / self.b_scale;
+        let primal_obj = dot_par(f.c, &p.x, threads);
+        let mut dual_obj = dot_par(f.b, &p.y, threads);
+        let eval_bound_side = |sign: f64,
+                               idx: &[usize],
+                               bnd: &[f64],
+                               s: &[f64],
+                               z: &[f64],
+                               r_out: &mut [f64]|
+         -> (f64, f64) {
+            if let Some(w) = par_workers(idx.len(), threads) {
+                let chunk = vec_chunk(idx.len(), w);
+                r_out
+                    .par_chunks_mut(chunk)
+                    .enumerate()
+                    .map(|(ci, ch)| {
+                        let base = ci * chunk;
+                        let (mut loc_p, mut loc_d) = (0.0_f64, 0.0_f64);
+                        for (off, rv) in ch.iter_mut().enumerate() {
+                            let k = base + off;
+                            let j = idx[k];
+                            let bj = bnd[j];
+                            let scale = 1.0 + bj.abs();
+                            let r = bj - p.x[j] + sign * s[k];
+                            *rv = r;
+                            loc_p = loc_p
+                                .max(r.abs() / scale)
+                                .max((sign * (bj - p.x[j])).max(0.0) / scale);
+                            loc_d += sign * bj * z[k];
+                        }
+                        (loc_p, loc_d)
+                    })
+                    .reduce(|| (0.0_f64, 0.0_f64), |a, b| (a.0.max(b.0), a.1 + b.1))
+            } else {
+                let (mut loc_p, mut loc_d) = (0.0_f64, 0.0_f64);
+                for (k, &j) in idx.iter().enumerate() {
+                    let bj = bnd[j];
+                    let scale = 1.0 + bj.abs();
+                    let r = bj - p.x[j] + sign * s[k];
+                    r_out[k] = r;
+                    loc_p = loc_p
+                        .max(r.abs() / scale)
+                        .max((sign * (bj - p.x[j])).max(0.0) / scale);
+                    loc_d += sign * bj * z[k];
+                }
+                (loc_p, loc_d)
+            }
+        };
+        let (p_lo, d_lo) = eval_bound_side(1.0, &bounds.lower, f.lower, &p.sl, &p.zl, &mut self.rl);
+        let (p_hi, d_hi) =
+            eval_bound_side(-1.0, &bounds.upper, f.upper, &p.su, &p.zu, &mut self.ru);
+        primal = primal.max(p_lo).max(p_hi);
+        dual_obj += d_lo + d_hi;
+        // Fuse `rc = c - A^T y - zl + zu` and `norm(rc)` into one cache-local pass.
+        let rc_norm = if let Some(w) = par_workers(self.rc.len(), threads) {
+            let chunk = vec_chunk(self.rc.len(), w);
+            let (lo_idx, hi_idx) = (&bounds.lower, &bounds.upper);
+            self.rc
+                .par_chunks_mut(chunk)
+                .enumerate()
+                .map(|(ci, rc_ch)| {
+                    let j0 = ci * chunk;
+                    let j1 = j0 + rc_ch.len();
+                    if aty_slice.is_empty() {
+                        for (v, &c) in rc_ch.iter_mut().zip(&f.c[j0..j1]) {
+                            *v = c - *v;
+                        }
+                    } else {
+                        for ((v, &c), &aty) in
+                            rc_ch.iter_mut().zip(&f.c[j0..j1]).zip(&aty_slice[j0..j1])
+                        {
+                            *v = c - aty;
+                        }
+                    }
+                    let lo0 = lo_idx.partition_point(|&j| j < j0);
+                    let lo1 = lo0 + lo_idx[lo0..].partition_point(|&j| j < j1);
+                    for k in lo0..lo1 {
+                        rc_ch[lo_idx[k] - j0] -= p.zl[k];
+                    }
+                    let hi0 = hi_idx.partition_point(|&j| j < j0);
+                    let hi1 = hi0 + hi_idx[hi0..].partition_point(|&j| j < j1);
+                    for k in hi0..hi1 {
+                        rc_ch[hi_idx[k] - j0] += p.zu[k];
+                    }
+                    norm(rc_ch)
+                })
+                .reduce(|| 0.0_f64, f64::max)
+        } else {
+            if aty_slice.is_empty() {
+                for (v, &c) in self.rc.iter_mut().zip(f.c) {
+                    *v = c - *v;
+                }
+            } else {
+                for ((v, &c), &aty) in self.rc.iter_mut().zip(f.c).zip(aty_slice) {
+                    *v = c - aty;
+                }
+            }
+            for (k, &j) in bounds.lower.iter().enumerate() {
+                self.rc[j] -= p.zl[k];
+            }
+            for (k, &j) in bounds.upper.iter().enumerate() {
+                self.rc[j] += p.zu[k];
+            }
+            norm(&self.rc)
+        };
+        self.dual = rc_norm / self.c_scale;
         // The offset cancels from the gap and must not make a bad gap look small.
         self.gap = (primal_obj - dual_obj).abs() / (1.0 + primal_obj.abs() + dual_obj.abs());
         let pairs = bounds.lower.len() + bounds.upper.len();
         self.mu = if pairs == 0 {
             0.0
         } else {
-            (dot(&p.sl, &p.zl) + dot(&p.su, &p.zu)) / pairs as f64
+            (dot_par(&p.sl, &p.zl, threads) + dot_par(&p.su, &p.zu, threads)) / pairs as f64
         };
         self.primal = primal;
         self.primal_obj = primal_obj + f.offset;
@@ -462,11 +886,11 @@ impl Residuals {
         self.primal / tol.primal_tol + self.dual / tol.dual_tol + self.gap / tol.gap_tol
     }
 
-    fn is_finite(&self) -> bool {
-        finite(&self.rb)
-            && finite(&self.rc)
-            && finite(&self.rl)
-            && finite(&self.ru)
+    fn is_finite_par(&self, threads: usize) -> bool {
+        finite_par(&self.rb, threads)
+            && finite_par(&self.rc, threads)
+            && finite_par(&self.rl, threads)
+            && finite_par(&self.ru, threads)
             && finite(&[
                 self.primal,
                 self.dual,
@@ -500,18 +924,18 @@ impl NewtonRhs {
         }
     }
 
-    fn set_linear(&mut self, r: &Residuals) {
-        self.rb.copy_from_slice(&r.rb);
-        self.rc.copy_from_slice(&r.rc);
-        self.rl.copy_from_slice(&r.rl);
-        self.ru.copy_from_slice(&r.ru);
+    fn set_linear(&mut self, r: &Residuals, threads: usize) {
+        copy_slice_par(&mut self.rb, &r.rb, threads);
+        copy_slice_par(&mut self.rc, &r.rc, threads);
+        copy_slice_par(&mut self.rl, &r.rl, threads);
+        copy_slice_par(&mut self.ru, &r.ru, threads);
     }
 
-    fn clear_linear(&mut self) {
-        self.rb.fill(0.0);
-        self.rc.fill(0.0);
-        self.rl.fill(0.0);
-        self.ru.fill(0.0);
+    fn clear_linear(&mut self, threads: usize) {
+        fill_par(&mut self.rb, 0.0, threads);
+        fill_par(&mut self.rc, 0.0, threads);
+        fill_par(&mut self.rl, 0.0, threads);
+        fill_par(&mut self.ru, 0.0, threads);
     }
 
     /// Eliminate the two bound and two complementarity equations, then recover
@@ -525,14 +949,37 @@ impl NewtonRhs {
         kkt: &mut dyn NewtonSystem,
         ctl: &Control<'_>,
     ) -> Result<Duration, KktError> {
-        rx.copy_from_slice(&self.rc);
-        for (k, &j) in bounds.lower.iter().enumerate() {
-            rx[j] -= p.zl[k].mul_add(self.rl[k], self.cl[k]) / p.sl[k];
-        }
-        for (k, &j) in bounds.upper.iter().enumerate() {
-            rx[j] += (-p.zu[k]).mul_add(self.ru[k], self.cu[k]) / p.su[k];
-        }
-        if !finite(rx) {
+        let threads = ctl.threads;
+        let rx_ok = if let Some(w) = par_workers(rx.len(), threads) {
+            let chunk = vec_chunk(rx.len(), w);
+            let (lo_idx, hi_idx) = (&bounds.lower, &bounds.upper);
+            rx.par_chunks_mut(chunk).enumerate().all(|(ci, rx_ch)| {
+                let j0 = ci * chunk;
+                let j1 = j0 + rx_ch.len();
+                rx_ch.copy_from_slice(&self.rc[j0..j1]);
+                let lo0 = lo_idx.partition_point(|&j| j < j0);
+                let lo1 = lo0 + lo_idx[lo0..].partition_point(|&j| j < j1);
+                for k in lo0..lo1 {
+                    rx_ch[lo_idx[k] - j0] -= p.zl[k].mul_add(self.rl[k], self.cl[k]) / p.sl[k];
+                }
+                let hi0 = hi_idx.partition_point(|&j| j < j0);
+                let hi1 = hi0 + hi_idx[hi0..].partition_point(|&j| j < j1);
+                for k in hi0..hi1 {
+                    rx_ch[hi_idx[k] - j0] += (-p.zu[k]).mul_add(self.ru[k], self.cu[k]) / p.su[k];
+                }
+                finite(rx_ch)
+            })
+        } else {
+            rx.copy_from_slice(&self.rc);
+            for (k, &j) in bounds.lower.iter().enumerate() {
+                rx[j] -= p.zl[k].mul_add(self.rl[k], self.cl[k]) / p.sl[k];
+            }
+            for (k, &j) in bounds.upper.iter().enumerate() {
+                rx[j] += (-p.zu[k]).mul_add(self.ru[k], self.cu[k]) / p.su[k];
+            }
+            finite(rx)
+        };
+        if !rx_ok {
             return Err(KktError::InaccurateSolve {
                 residual: f64::INFINITY,
             });
@@ -540,13 +987,45 @@ impl NewtonRhs {
         let start = Instant::now();
         kkt.solve_direct(rx, &self.rb, &mut d.x, &mut d.y, ctl)?;
         let elapsed = start.elapsed();
-        for (k, &j) in bounds.lower.iter().enumerate() {
-            d.sl[k] = d.x[j] - self.rl[k];
-            d.zl[k] = (-p.zl[k]).mul_add(d.sl[k], self.cl[k]) / p.sl[k];
+        if let Some(w) = par_workers(bounds.lower.len(), threads) {
+            let chunk = vec_chunk(bounds.lower.len(), w);
+            d.sl.par_chunks_mut(chunk)
+                .zip(d.zl.par_chunks_mut(chunk))
+                .enumerate()
+                .for_each(|(ci, (sl_ch, zl_ch))| {
+                    let base = ci * chunk;
+                    for (off, (ds, dz)) in sl_ch.iter_mut().zip(zl_ch.iter_mut()).enumerate() {
+                        let k = base + off;
+                        let s_step = d.x[bounds.lower[k]] - self.rl[k];
+                        *ds = s_step;
+                        *dz = (-p.zl[k]).mul_add(s_step, self.cl[k]) / p.sl[k];
+                    }
+                });
+        } else {
+            for (k, &j) in bounds.lower.iter().enumerate() {
+                d.sl[k] = d.x[j] - self.rl[k];
+                d.zl[k] = (-p.zl[k]).mul_add(d.sl[k], self.cl[k]) / p.sl[k];
+            }
         }
-        for (k, &j) in bounds.upper.iter().enumerate() {
-            d.su[k] = self.ru[k] - d.x[j];
-            d.zu[k] = (-p.zu[k]).mul_add(d.su[k], self.cu[k]) / p.su[k];
+        if let Some(w) = par_workers(bounds.upper.len(), threads) {
+            let chunk = vec_chunk(bounds.upper.len(), w);
+            d.su.par_chunks_mut(chunk)
+                .zip(d.zu.par_chunks_mut(chunk))
+                .enumerate()
+                .for_each(|(ci, (su_ch, zu_ch))| {
+                    let base = ci * chunk;
+                    for (off, (ds, dz)) in su_ch.iter_mut().zip(zu_ch.iter_mut()).enumerate() {
+                        let k = base + off;
+                        let s_step = self.ru[k] - d.x[bounds.upper[k]];
+                        *ds = s_step;
+                        *dz = (-p.zu[k]).mul_add(s_step, self.cu[k]) / p.su[k];
+                    }
+                });
+        } else {
+            for (k, &j) in bounds.upper.iter().enumerate() {
+                d.su[k] = self.ru[k] - d.x[j];
+                d.zu[k] = (-p.zu[k]).mul_add(d.su[k], self.cu[k]) / p.su[k];
+            }
         }
         Ok(elapsed)
     }
@@ -625,22 +1104,58 @@ struct Refinement {
 }
 
 impl Refinement {
-    fn new(f: Form<'_>, bounds: &Bounds, p: &Interior, threads: usize) -> Self {
-        let mut row_norms = vec![CoefficientNorms::default(); f.num_rows()];
-        let mut col_norms = vec![CoefficientNorms::default(); f.num_vars()];
-        for (j, col) in col_norms.iter_mut().take(f.structural.cols).enumerate() {
-            for k in f.structural.start[j]..f.structural.start[j + 1] {
-                let a = f.structural.value[k];
-                col.include(a);
-                row_norms[f.structural.row[k] as usize].include(a);
+    fn new(f: Form<'_>, bounds: &Bounds, p: &Interior, ctl: &Control<'_>) -> Self {
+        let threads = ctl.threads;
+        let a = f.structural;
+        let (mut row_norms, mut col_norms) = (
+            vec![CoefficientNorms::default(); f.num_rows()],
+            vec![CoefficientNorms::default(); f.num_vars()],
+        );
+        let row_tasks = spmv_row_tasks(f.num_rows(), a.cols, a.row.len(), threads);
+        if row_tasks > 1 {
+            let chunk_cols = a.cols.div_ceil(row_tasks);
+            let m = f.num_rows();
+            let partials: Vec<Vec<CoefficientNorms>> = col_norms[..a.cols]
+                .par_chunks_mut(chunk_cols)
+                .enumerate()
+                .map(|(ci, col_ch)| {
+                    let base = ci * chunk_cols;
+                    let mut loc_rows = vec![CoefficientNorms::default(); m];
+                    for (off, col) in col_ch.iter_mut().enumerate() {
+                        let j = base + off;
+                        for k in a.start[j]..a.start[j + 1] {
+                            let v = a.value[k];
+                            col.include(v);
+                            loc_rows[a.row[k] as usize].include(v);
+                        }
+                    }
+                    loc_rows
+                })
+                .collect();
+            for loc in &partials {
+                for (dst, src) in row_norms.iter_mut().zip(loc) {
+                    dst.sum += src.sum;
+                    dst.max = dst.max.max(src.max);
+                }
+            }
+        } else {
+            for (j, col) in col_norms.iter_mut().take(a.cols).enumerate() {
+                for k in a.start[j]..a.start[j + 1] {
+                    let v = a.value[k];
+                    col.include(v);
+                    row_norms[a.row[k] as usize].include(v);
+                }
             }
         }
         for (k, &i) in f.logical_row.iter().enumerate() {
-            col_norms[f.structural.cols + k].include(1.0);
+            col_norms[a.cols + k].include(1.0);
             row_norms[i as usize].include(1.0);
         }
-        let csr = (threads > 1 && f.structural.row.len() >= PARALLEL_SPMV_NNZ)
-            .then(|| CsrMatrix::from_csc(f.structural));
+        let csr = if CsrMatrix::should_build(a, threads) {
+            CsrMatrix::from_csc_checked(a, ctl).ok()
+        } else {
+            None
+        };
         Self {
             defect: NewtonRhs::new(f, bounds),
             candidate: p.clone(),
@@ -663,6 +1178,7 @@ struct NewtonEquations<'a> {
     options: &'a KktOptions,
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn eval_bound_residual<const UPPER: bool>(
     idx: &[usize],
@@ -675,8 +1191,6 @@ fn eval_bound_residual<const UPPER: bool>(
     dz: &[f64],
     out_r: &mut [f64],
     out_c: &mut [f64],
-    rc: &mut [f64],
-    abs_cols: &mut [f64],
     dir_norm: f64,
     tau: f64,
     par_workers: Option<usize>,
@@ -712,7 +1226,7 @@ fn eval_bound_residual<const UPPER: bool>(
         }
         loc
     };
-    let err = match par_workers {
+    match par_workers {
         Some(w) if !idx.is_empty() => {
             let chunk = (idx.len() / (w * 4)).clamp(256, 8192);
             out_r
@@ -723,16 +1237,12 @@ fn eval_bound_residual<const UPPER: bool>(
                 .reduce(BackwardError::default, BackwardError::merge)
         }
         _ => chunk_fn(0, out_r, out_c),
-    };
-    for (k, &j) in idx.iter().enumerate() {
-        rc[j] += if UPPER { dz[k] } else { -dz[k] };
-        abs_cols[j] += dz[k].abs();
     }
-    err
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn eval_linear_residual<const DUAL_COL: bool>(
+fn eval_row_residual(
     out: &mut [f64],
     rhs: &[f64],
     delta: &[f64],
@@ -743,18 +1253,13 @@ fn eval_linear_residual<const DUAL_COL: bool>(
     tau: f64,
     par_workers: Option<usize>,
 ) -> BackwardError {
-    let reg_coef = if DUAL_COL { reg } else { -reg };
     let chunk_fn = |base: usize, ch: &mut [f64]| {
         let mut loc = BackwardError::default();
         for (off, val) in ch.iter_mut().enumerate() {
             let i = base + off;
-            *val = reg_coef.mul_add(delta[i], *val);
+            *val = (-reg).mul_add(delta[i], *val);
             let mut n = norms[i];
             n.include(reg);
-            if DUAL_COL {
-                n.sum += 2.0;
-                n.max = n.max.max(1.0);
-            }
             loc.update(
                 *val,
                 rhs[i],
@@ -775,6 +1280,66 @@ fn eval_linear_residual<const DUAL_COL: bool>(
                 .reduce(BackwardError::default, BackwardError::merge)
         }
         None => chunk_fn(0, out),
+    }
+}
+
+/// Fuse bound dual-step scatter (`-dzl` / `+dzu`) with stationarity defect
+/// evaluation in one cache-local parallel pass over `rc` and `abs_cols`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn eval_dual_col_residual(
+    out: &mut [f64],
+    abs_cols: &mut [f64],
+    rhs: &[f64],
+    dx: &[f64],
+    bounds: &Bounds,
+    dzl: &[f64],
+    dzu: &[f64],
+    norms: &[CoefficientNorms],
+    reg: f64,
+    dir_norm: f64,
+    tau: f64,
+    par_workers: Option<usize>,
+) -> BackwardError {
+    let (lo_idx, hi_idx) = (&bounds.lower, &bounds.upper);
+    let chunk_fn = |j0: usize, rc_ch: &mut [f64], ac_ch: &mut [f64]| {
+        let j1 = j0 + rc_ch.len();
+        let lo0 = lo_idx.partition_point(|&j| j < j0);
+        let lo1 = lo0 + lo_idx[lo0..].partition_point(|&j| j < j1);
+        for k in lo0..lo1 {
+            let off = lo_idx[k] - j0;
+            rc_ch[off] -= dzl[k];
+            ac_ch[off] += dzl[k].abs();
+        }
+        let hi0 = hi_idx.partition_point(|&j| j < j0);
+        let hi1 = hi0 + hi_idx[hi0..].partition_point(|&j| j < j1);
+        for k in hi0..hi1 {
+            let off = hi_idx[k] - j0;
+            rc_ch[off] += dzu[k];
+            ac_ch[off] += dzu[k].abs();
+        }
+        let mut loc = BackwardError::default();
+        for (off, (val, &ap)) in rc_ch.iter_mut().zip(ac_ch.iter()).enumerate() {
+            let i = j0 + off;
+            *val = reg.mul_add(dx[i], *val);
+            let mut n = norms[i];
+            n.include(reg);
+            n.sum += 2.0;
+            n.max = n.max.max(1.0);
+            loc.update(*val, rhs[i], ap + (reg * dx[i]).abs(), n, dir_norm, tau);
+        }
+        loc
+    };
+    match par_workers {
+        Some(w) => {
+            let chunk = (out.len() / (w * 4)).clamp(256, 8192);
+            out.par_chunks_mut(chunk)
+                .zip(abs_cols.par_chunks_mut(chunk))
+                .enumerate()
+                .map(|(ci, (rc_ch, ac_ch))| chunk_fn(ci * chunk, rc_ch, ac_ch))
+                .reduce(BackwardError::default, BackwardError::merge)
+        }
+        None => chunk_fn(0, out, abs_cols),
     }
 }
 
@@ -802,13 +1367,7 @@ impl NewtonRhs {
         } = equations;
         let dir_norm = [&d.x, &d.y, &d.sl, &d.su, &d.zl, &d.zu]
             .into_iter()
-            .map(|v| {
-                if threads > 1 && f.num_vars() >= 250_000 && v.len() >= 250_000 {
-                    v.par_chunks(8192).map(norm).reduce(|| 0.0_f64, f64::max)
-                } else {
-                    norm(v)
-                }
-            })
+            .map(|v| norm_par(v, threads))
             .fold(0.0, f64::max);
         let tau = 1e-13 * (5.0 * f.num_vars() as f64 + f.num_rows() as f64);
         let (a, m) = (f.structural, f.num_rows());
@@ -816,30 +1375,35 @@ impl NewtonRhs {
             && let Some(csr) = csr
         {
             let w = threads.min(rayon::current_num_threads()).max(1);
-            let row_chunk = (m / (w * 4)).clamp(64, 4096);
             let col_chunk = (a.cols / (w * 4)).clamp(64, 4096);
+            let rb_send = SendMutF64 {
+                ptr: self.rb.as_mut_ptr(),
+                len: m,
+            };
+            let ar_send = SendMutF64 {
+                ptr: abs_rows.as_mut_ptr(),
+                len: m,
+            };
             rayon::join(
                 || {
-                    self.rb
-                        .par_chunks_mut(row_chunk)
-                        .zip(abs_rows.par_chunks_mut(row_chunk))
-                        .enumerate()
-                        .for_each(|(ci, (rb_ch, ar_ch))| {
-                            let base = ci * row_chunk;
-                            for (off, (rb_i, ar_i)) in
-                                rb_ch.iter_mut().zip(ar_ch.iter_mut()).enumerate()
-                            {
-                                let i = base + off;
-                                let (mut r, mut ar) = (rhs.rb[i], 0.0);
-                                let (s, e) = (csr.row_ptr[i], csr.row_ptr[i + 1]);
-                                for (&j, &val) in csr.col_idx[s..e].iter().zip(&csr.value[s..e]) {
-                                    let dxj = d.x[j as usize];
-                                    r = (-val).mul_add(dxj, r);
-                                    ar += (val * dxj).abs();
-                                }
-                                (*rb_i, *ar_i) = (r, ar);
+                    csr.row_chunks.par_iter().for_each(|&(r0, r1)| {
+                        // SAFETY: `csr.row_chunks` partitions `0..m` into disjoint ranges.
+                        let rb_ch = unsafe { rb_send.slice_mut(r0, r1) };
+                        let ar_ch = unsafe { ar_send.slice_mut(r0, r1) };
+                        for (off, (rb_i, ar_i)) in
+                            rb_ch.iter_mut().zip(ar_ch.iter_mut()).enumerate()
+                        {
+                            let i = r0 + off;
+                            let (mut r, mut ar) = (rhs.rb[i], 0.0);
+                            let (s, e) = (csr.row_ptr[i], csr.row_ptr[i + 1]);
+                            for (&j, &val) in csr.col_idx[s..e].iter().zip(&csr.value[s..e]) {
+                                let dxj = d.x[j as usize];
+                                r = (-val).mul_add(dxj, r);
+                                ar += (val * dxj).abs();
                             }
-                        });
+                            (*rb_i, *ar_i) = (r, ar);
+                        }
+                    });
                 },
                 || {
                     self.rc[..a.cols]
@@ -864,16 +1428,18 @@ impl NewtonRhs {
                 },
             );
         } else {
-            self.rb.copy_from_slice(&rhs.rb);
-            self.rc[..a.cols].copy_from_slice(&rhs.rc[..a.cols]);
-            abs_rows.fill(0.0);
-            abs_cols[..a.cols].fill(0.0);
+            copy_slice_par(&mut self.rb, &rhs.rb, threads);
+            copy_slice_par(&mut self.rc[..a.cols], &rhs.rc[..a.cols], threads);
+            fill_par(abs_rows, 0.0, threads);
+            fill_par(&mut abs_cols[..a.cols], 0.0, threads);
             let row_tasks = spmv_row_tasks(m, a.cols, a.row.len(), threads);
             if row_tasks > 1 {
                 let chunk_cols = a.cols.div_ceil(row_tasks);
                 let n_chunks = a.cols.div_ceil(chunk_cols);
                 if par_rb.len() < n_chunks {
                     par_rb.resize_with(n_chunks, || vec![0.0; m]);
+                }
+                if par_ar.len() < n_chunks {
                     par_ar.resize_with(n_chunks, || vec![0.0; m]);
                 }
                 self.rc[..a.cols]
@@ -925,9 +1491,8 @@ impl NewtonRhs {
             abs_rows[i] += d.x[j].abs();
             abs_cols[j] = d.y[i].abs();
         }
-        let par_w = (threads > 1 && m + f.num_vars() >= 300_000)
-            .then(|| threads.min(rayon::current_num_threads()).max(1));
-        let e_rb = eval_linear_residual::<false>(
+        let par_w = par_workers(m + f.num_vars(), threads);
+        let e_rb = eval_row_residual(
             &mut self.rb,
             &rhs.rb,
             &d.y,
@@ -936,7 +1501,7 @@ impl NewtonRhs {
             reg.dual,
             dir_norm,
             tau,
-            par_w,
+            par_workers(m, threads),
         );
         let e_lo = eval_bound_residual::<false>(
             &bounds.lower,
@@ -949,8 +1514,6 @@ impl NewtonRhs {
             &d.zl,
             &mut self.rl,
             &mut self.cl,
-            &mut self.rc,
-            abs_cols,
             dir_norm,
             tau,
             par_w,
@@ -966,17 +1529,18 @@ impl NewtonRhs {
             &d.zu,
             &mut self.ru,
             &mut self.cu,
-            &mut self.rc,
-            abs_cols,
             dir_norm,
             tau,
             par_w,
         );
-        let e_rc = eval_linear_residual::<true>(
+        let e_rc = eval_dual_col_residual(
             &mut self.rc,
+            abs_cols,
             &rhs.rc,
             &d.x,
-            abs_cols,
+            bounds,
+            &d.zl,
+            &d.zu,
             col_norms,
             reg.primal,
             dir_norm,
@@ -1060,7 +1624,7 @@ impl Refinement {
             previous = omega;
             self.defect
                 .solve(bounds, p, &mut self.rx, &mut self.candidate, kkt, ctl)?;
-            add_interior(&mut self.candidate, d, 1.0, 1.0);
+            add_interior_par(&mut self.candidate, d, 1.0, 1.0, ctl.threads);
         }
         // Trigger barrier regularization retry when 6-block backward error
         // remains > inaccurate_tol after outer refinement (1e-8 for crossover,
@@ -1085,23 +1649,52 @@ struct Blocker {
 }
 
 impl Blocker {
-    fn find(sides: [(&[f64], &[f64], &[f64], &[f64]); 2]) -> Self {
-        let mut hit = Self {
+    #[inline]
+    fn merge(a: Self, b: Self) -> Self {
+        // Keep the tighter step; on ties preserve the later element to match
+        // the sequential `>=` tie-break.
+        if b.value > 0.0 && (a.value == 0.0 || b.alpha <= a.alpha) {
+            b
+        } else {
+            a
+        }
+    }
+
+    fn find_side(v: &[f64], dv: &[f64], partner: &[f64], dp: &[f64], mut hit: Self) -> Self {
+        for (i, (&v, &dv)) in v.iter().zip(dv).enumerate() {
+            if dv < 0.0 && -hit.alpha * dv >= v {
+                hit = Self {
+                    alpha: -v / dv,
+                    value: v,
+                    partner: partner[i],
+                    partner_delta: dp[i],
+                };
+            }
+        }
+        hit
+    }
+
+    fn find_par(sides: [(&[f64], &[f64], &[f64], &[f64]); 2], threads: usize) -> Self {
+        let init = Self {
             alpha: 1.0,
             value: 0.0,
             partner: 0.0,
             partner_delta: 0.0,
         };
+        let mut hit = init;
         for (v, dv, partner, dp) in sides {
-            for (i, (&v, &dv)) in v.iter().zip(dv).enumerate() {
-                if dv < 0.0 && -hit.alpha * dv >= v {
-                    hit = Self {
-                        alpha: -v / dv,
-                        value: v,
-                        partner: partner[i],
-                        partner_delta: dp[i],
-                    };
-                }
+            if let Some(w) = par_workers(v.len(), threads) {
+                let chunk = vec_chunk(v.len(), w);
+                let side_hit = v
+                    .par_chunks(chunk)
+                    .zip(dv.par_chunks(chunk))
+                    .zip(partner.par_chunks(chunk))
+                    .zip(dp.par_chunks(chunk))
+                    .map(|(((vc, dvc), pc), dpc)| Self::find_side(vc, dvc, pc, dpc, init))
+                    .reduce(|| init, Self::merge);
+                hit = Self::merge(hit, side_hit);
+            } else {
+                hit = Self::find_side(v, dv, partner, dp, hit);
             }
         }
         hit
@@ -1127,25 +1720,52 @@ impl Blocker {
     }
 }
 
-fn blockers(p: &Interior, d: &Interior) -> (Blocker, Blocker) {
+fn blockers_par(p: &Interior, d: &Interior, threads: usize) -> (Blocker, Blocker) {
     (
-        Blocker::find([(&p.sl, &d.sl, &p.zl, &d.zl), (&p.su, &d.su, &p.zu, &d.zu)]),
-        Blocker::find([(&p.zl, &d.zl, &p.sl, &d.sl), (&p.zu, &d.zu, &p.su, &d.su)]),
+        Blocker::find_par(
+            [(&p.sl, &d.sl, &p.zl, &d.zl), (&p.su, &d.su, &p.zu, &d.zu)],
+            threads,
+        ),
+        Blocker::find_par(
+            [(&p.zl, &d.zl, &p.sl, &d.sl), (&p.zu, &d.zu, &p.su, &d.su)],
+            threads,
+        ),
     )
 }
 
-fn trial_mu(p: &Interior, d: &Interior, ap: f64, ad: f64) -> f64 {
+fn trial_mu_par(p: &Interior, d: &Interior, ap: f64, ad: f64, threads: usize) -> f64 {
     let count = p.sl.len() + p.su.len();
     if count == 0 {
         return 0.0;
     }
-    p.sl.iter()
-        .zip(&p.zl)
-        .zip(d.sl.iter().zip(&d.zl))
-        .chain(p.su.iter().zip(&p.zu).zip(d.su.iter().zip(&d.zu)))
-        .map(|((s, z), (ds, dz))| ap.mul_add(*ds, *s).max(0.0) * ad.mul_add(*dz, *z).max(0.0))
-        .sum::<f64>()
-        / count as f64
+    let side_sum = |s: &[f64], z: &[f64], ds: &[f64], dz: &[f64]| -> f64 {
+        if let Some(w) = par_workers(s.len(), threads) {
+            let chunk = vec_chunk(s.len(), w);
+            s.par_chunks(chunk)
+                .zip(z.par_chunks(chunk))
+                .zip(ds.par_chunks(chunk))
+                .zip(dz.par_chunks(chunk))
+                .map(|(((sc, zc), dsc), dzc)| {
+                    sc.iter()
+                        .zip(zc)
+                        .zip(dsc.iter().zip(dzc))
+                        .map(|((s, z), (ds, dz))| {
+                            ap.mul_add(*ds, *s).max(0.0) * ad.mul_add(*dz, *z).max(0.0)
+                        })
+                        .sum::<f64>()
+                })
+                .sum()
+        } else {
+            s.iter()
+                .zip(z)
+                .zip(ds.iter().zip(dz))
+                .map(|((s, z), (ds, dz))| {
+                    ap.mul_add(*ds, *s).max(0.0) * ad.mul_add(*dz, *z).max(0.0)
+                })
+                .sum()
+        }
+    };
+    (side_sum(&p.sl, &p.zl, &d.sl, &d.zl) + side_sum(&p.su, &p.zu, &d.su, &d.zu)) / count as f64
 }
 
 fn add(a: &mut [f64], b: &[f64], weight: f64) {
@@ -1154,16 +1774,28 @@ fn add(a: &mut [f64], b: &[f64], weight: f64) {
     }
 }
 
-fn add_interior(dst: &mut Interior, src: &Interior, wp: f64, wd: f64) {
-    add(&mut dst.x, &src.x, wp);
-    add(&mut dst.sl, &src.sl, wp);
-    add(&mut dst.su, &src.su, wp);
-    add(&mut dst.y, &src.y, wd);
-    add(&mut dst.zl, &src.zl, wd);
-    add(&mut dst.zu, &src.zu, wd);
+fn add_par(a: &mut [f64], b: &[f64], weight: f64, threads: usize) {
+    if let Some(w) = par_workers(a.len(), threads) {
+        let chunk = vec_chunk(a.len(), w);
+        a.par_chunks_mut(chunk)
+            .zip(b.par_chunks(chunk))
+            .for_each(|(ac, bc)| add(ac, bc, weight));
+    } else {
+        add(a, b, weight);
+    }
 }
 
-fn centrality_rhs(
+fn add_interior_par(dst: &mut Interior, src: &Interior, wp: f64, wd: f64, threads: usize) {
+    add_par(&mut dst.x, &src.x, wp, threads);
+    add_par(&mut dst.sl, &src.sl, wp, threads);
+    add_par(&mut dst.su, &src.su, wp, threads);
+    add_par(&mut dst.y, &src.y, wd, threads);
+    add_par(&mut dst.zl, &src.zl, wd, threads);
+    add_par(&mut dst.zu, &src.zu, wd, threads);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn centrality_rhs_par(
     s: &[f64],
     z: &[f64],
     ds: &[f64],
@@ -1172,19 +1804,33 @@ fn centrality_rhs(
     ad: f64,
     target: f64,
     out: &mut [f64],
+    threads: usize,
 ) {
-    for (i, v) in out.iter_mut().enumerate() {
-        let slack = ap.mul_add(ds[i], s[i]);
-        let dual = ad.mul_add(dz[i], z[i]);
-        // The lookahead can cross both boundaries. A positive product of
-        // two negative components must not trigger a downward correction.
-        let product = if slack < 0.0 && dual < 0.0 {
-            0.0
-        } else {
-            slack * dual
-        };
-        // Limit removal of large products, following HiPO's MCC safeguard.
-        *v = (product.clamp(0.1 * target, 10.0 * target) - product).max(-10.0 * target);
+    let chunk_fn = |sc: &[f64], zc: &[f64], dsc: &[f64], dzc: &[f64], oc: &mut [f64]| {
+        for (i, v) in oc.iter_mut().enumerate() {
+            let slack = ap.mul_add(dsc[i], sc[i]);
+            let dual = ad.mul_add(dzc[i], zc[i]);
+            // The lookahead can cross both boundaries. A positive product of
+            // two negative components must not trigger a downward correction.
+            let product = if slack < 0.0 && dual < 0.0 {
+                0.0
+            } else {
+                slack * dual
+            };
+            // Limit removal of large products, following HiPO's MCC safeguard.
+            *v = (product.clamp(0.1 * target, 10.0 * target) - product).max(-10.0 * target);
+        }
+    };
+    if let Some(w) = par_workers(out.len(), threads) {
+        let chunk = vec_chunk(out.len(), w);
+        out.par_chunks_mut(chunk)
+            .zip(s.par_chunks(chunk))
+            .zip(z.par_chunks(chunk))
+            .zip(ds.par_chunks(chunk))
+            .zip(dz.par_chunks(chunk))
+            .for_each(|((((oc, sc), zc), dsc), dzc)| chunk_fn(sc, zc, dsc, dzc, oc));
+    } else {
+        chunk_fn(s, z, ds, dz, out);
     }
 }
 
@@ -1217,8 +1863,9 @@ fn correctors(
     ctl: &Control<'_>,
 ) -> Result<(), KktError> {
     let p = equations.p;
-    rhs.clear_linear();
-    let (bp, bd) = blockers(p, d);
+    let threads = ctl.threads;
+    rhs.clear_linear(threads);
+    let (bp, bd) = blockers_par(p, d, threads);
     let (mut ap, mut ad) = (bp.alpha, bd.alpha);
     for _ in 0..budget {
         if ap >= 0.95 && ad >= 0.95 {
@@ -1226,12 +1873,32 @@ fn correctors(
         }
         // A short blocked step can leave much larger products than sigma*mu.
         // Measure the neighborhood at the feasible step before looking ahead.
-        let target = target.max(0.1 * trial_mu(p, d, ap, ad));
+        let target = target.max(0.1 * trial_mu_par(p, d, ap, ad, threads));
         // Probe a quarter step beyond the current blocker. Only a measured
         // improvement in the feasible boundary can accept this correction.
         let (tp, td) = ((ap + 0.25).min(1.0), (ad + 0.25).min(1.0));
-        centrality_rhs(&p.sl, &p.zl, &d.sl, &d.zl, tp, td, target, &mut rhs.cl);
-        centrality_rhs(&p.su, &p.zu, &d.su, &d.zu, tp, td, target, &mut rhs.cu);
+        centrality_rhs_par(
+            &p.sl,
+            &p.zl,
+            &d.sl,
+            &d.zl,
+            tp,
+            td,
+            target,
+            &mut rhs.cl,
+            threads,
+        );
+        centrality_rhs_par(
+            &p.su,
+            &p.zu,
+            &d.su,
+            &d.zu,
+            tp,
+            td,
+            target,
+            &mut rhs.cu,
+            threads,
+        );
         // Optional Gondzio centrality correctors are line-searched; accept pass-0
         // whenever backward error <= corr_tol and cap rescue refinement to 1 pass.
         let corr_steps = equations.options.max_refinement_steps.min(1);
@@ -1255,7 +1922,7 @@ fn correctors(
         // Evaluate all 5 candidate weights in a single fused scan over each vector.
         let weights = [1.0, 0.75, 0.5, 0.25, ap * ad];
         let (mut cp_all, mut cd_all) = ([1.0_f64; 5], [1.0_f64; 5]);
-        let fused_scan = |v: &[f64], dv: &[f64], dc: &[f64], alphas: &mut [f64; 5]| {
+        let scan_slice = |v: &[f64], dv: &[f64], dc: &[f64], alphas: &mut [f64; 5]| {
             for ((&v, &dv), &dc) in v.iter().zip(dv).zip(dc) {
                 for idx in 0..5 {
                     let step = weights[idx].mul_add(dc, dv);
@@ -1263,6 +1930,29 @@ fn correctors(
                         alphas[idx] = -v / step;
                     }
                 }
+            }
+        };
+        let fused_scan = |v: &[f64], dv: &[f64], dc: &[f64], alphas: &mut [f64; 5]| {
+            if let Some(w) = par_workers(v.len(), threads) {
+                let chunk = vec_chunk(v.len(), w);
+                let loc = v
+                    .par_chunks(chunk)
+                    .zip(dv.par_chunks(chunk))
+                    .zip(dc.par_chunks(chunk))
+                    .map(|((vc, dvc), dcc)| {
+                        let mut a = [1.0_f64; 5];
+                        scan_slice(vc, dvc, dcc, &mut a);
+                        a
+                    })
+                    .reduce(
+                        || [1.0_f64; 5],
+                        |a, b| std::array::from_fn(|i| a[i].min(b[i])),
+                    );
+                for i in 0..5 {
+                    alphas[i] = alphas[i].min(loc[i]);
+                }
+            } else {
+                scan_slice(v, dv, dc, alphas);
             }
         };
         fused_scan(&p.sl, &d.sl, &correction.sl, &mut cp_all);
@@ -1284,7 +1974,7 @@ fn correctors(
         if wp == 0.0 && wd == 0.0 {
             break;
         }
-        add_interior(d, correction, wp, wd);
+        add_interior_par(d, correction, wp, wd, threads);
         (ap, ad) = (best_ap, best_ad);
     }
     Ok(())
@@ -1292,19 +1982,32 @@ fn correctors(
 
 /// Backtrack each component before changing the accepted iterate. This also
 /// checks x/y for overflow, which positivity checks on bound pairs cannot catch.
-fn update(p: &mut Interior, d: &Interior, trial: &mut Interior) -> bool {
-    let (bp, bd) = blockers(p, d);
+fn update(p: &mut Interior, d: &Interior, trial: &mut Interior, threads: usize) -> bool {
+    let (bp, bd) = blockers_par(p, d, threads);
     let target = if bp.value > 0.0 || bd.value > 0.0 {
-        0.1 * trial_mu(p, d, bp.alpha, bd.alpha)
+        0.1 * trial_mu_par(p, d, bp.alpha, bd.alpha, threads)
     } else {
         0.0
     };
     let (mut ap, mut ad) = (bp.damped(bd.alpha, target), bd.damped(bp.alpha, target));
     let stage = |out: &mut [f64], v: &[f64], d: &[f64], alpha: f64, strict: bool| {
-        out.iter_mut().zip(v).zip(d).all(|((out, v), d)| {
-            *out = alpha.mul_add(*d, *v);
-            out.is_finite() && (!strict || *out > 0.0)
-        })
+        if let Some(w) = par_workers(out.len(), threads) {
+            let chunk = vec_chunk(out.len(), w);
+            out.par_chunks_mut(chunk)
+                .zip(v.par_chunks(chunk))
+                .zip(d.par_chunks(chunk))
+                .all(|((oc, vc), dc)| {
+                    oc.iter_mut().zip(vc).zip(dc).all(|((out, v), d)| {
+                        *out = alpha.mul_add(*d, *v);
+                        out.is_finite() && (!strict || *out > 0.0)
+                    })
+                })
+        } else {
+            out.iter_mut().zip(v).zip(d).all(|((out, v), d)| {
+                *out = alpha.mul_add(*d, *v);
+                out.is_finite() && (!strict || *out > 0.0)
+            })
+        }
     };
     for _ in 0..32 {
         let p_ok = stage(&mut trial.x, &p.x, &d.x, ap, false)
@@ -1335,19 +2038,31 @@ struct CertificateWork<'a> {
     scales: &'a mut [f64],
 }
 
-fn normalize_vec(candidate: &[f64], out: &mut [f64]) -> bool {
-    let scale = norm(candidate);
+fn normalize_vec_par(candidate: &[f64], out: &mut [f64], threads: usize) -> Option<f64> {
+    let scale = norm_par(candidate, threads);
     if !scale.is_finite() || scale == 0.0 {
-        return false;
+        return None;
     }
-    for (o, &v) in out.iter_mut().zip(candidate) {
-        *o = v / scale;
+    if let Some(w) = par_workers(out.len(), threads) {
+        let chunk = vec_chunk(out.len(), w);
+        out.par_chunks_mut(chunk)
+            .zip(candidate.par_chunks(chunk))
+            .for_each(|(oc, cc)| {
+                for (o, &v) in oc.iter_mut().zip(cc) {
+                    *o = v / scale;
+                }
+            });
+    } else {
+        for (o, &v) in out.iter_mut().zip(candidate) {
+            *o = v / scale;
+        }
     }
-    true
+    Some(scale)
 }
 
 /// Validate a Farkas multiplier in the supplied (unregularized) LP. Choosing
 /// bound multipliers from -E^T y removes cancellation between large z_l/z_u.
+#[cfg_attr(not(test), allow(dead_code))]
 fn primal_certificate(
     f: Form<'_>,
     bounds: &Bounds,
@@ -1356,44 +2071,168 @@ fn primal_certificate(
     work: &mut CertificateWork<'_>,
     threads: usize,
 ) -> bool {
-    if !normalize_vec(candidate, work.y) {
+    primal_certificate_with_aty(f, bounds, candidate, tol, work, false, threads)
+}
+
+fn primal_certificate_with_aty(
+    f: Form<'_>,
+    bounds: &Bounds,
+    candidate: &[f64],
+    tol: f64,
+    work: &mut CertificateWork<'_>,
+    precomputed_aty_in_work_x: bool,
+    threads: usize,
+) -> bool {
+    let Some(scale) = normalize_vec_par(candidate, work.y, threads) else {
         return false;
-    }
+    };
     let (y, st) = (&*work.y, &mut *work.x);
-    transpose_par(f, y, st, threads);
-    let mut margin = dot(f.b, y);
-    let mut mag: f64 = f.b.iter().zip(y).map(|(b, y)| (b * y).abs()).sum();
-    for (sign, idx, bnd) in [
-        (1.0_f64, &bounds.lower, f.lower),
-        (-1.0_f64, &bounds.upper, f.upper),
-    ] {
-        for &j in idx {
-            let z = (-sign * st[j]).max(0.0);
-            margin += sign * bnd[j] * z;
-            mag += (bnd[j] * z).abs();
-            st[j] += sign * z;
+    let reused_aty = if precomputed_aty_in_work_x && scale <= 1e100 {
+        if let Some(w) = par_workers(st.len(), threads) {
+            let chunk = vec_chunk(st.len(), w);
+            st.par_chunks_mut(chunk).all(|ch| {
+                let mut ok = true;
+                for v in ch {
+                    *v /= scale;
+                    ok &= v.is_finite();
+                }
+                ok
+            })
+        } else {
+            let mut ok = true;
+            for v in st.iter_mut() {
+                *v /= scale;
+                ok &= v.is_finite();
+            }
+            ok
+        }
+    } else {
+        false
+    };
+    if !reused_aty {
+        transpose_par(f, y, st, threads);
+    }
+    let mut margin = dot_par(f.b, y, threads);
+    let mut mag: f64 = if let Some(w) = par_workers(f.b.len(), threads) {
+        let chunk = vec_chunk(f.b.len(), w);
+        f.b.par_chunks(chunk)
+            .zip(y.par_chunks(chunk))
+            .map(|(bc, yc)| bc.iter().zip(yc).map(|(b, y)| (b * y).abs()).sum::<f64>())
+            .sum()
+    } else {
+        f.b.iter().zip(y).map(|(b, y)| (b * y).abs()).sum()
+    };
+    if let Some(w) = par_workers(st.len(), threads) {
+        let chunk = vec_chunk(st.len(), w);
+        let (lo_idx, hi_idx) = (&bounds.lower, &bounds.upper);
+        let (b_margin, b_mag) = st
+            .par_chunks_mut(chunk)
+            .enumerate()
+            .map(|(ci, st_ch)| {
+                let j0 = ci * chunk;
+                let j1 = j0 + st_ch.len();
+                let (mut loc_margin, mut loc_mag) = (0.0_f64, 0.0_f64);
+                let lo0 = lo_idx.partition_point(|&j| j < j0);
+                let lo1 = lo0 + lo_idx[lo0..].partition_point(|&j| j < j1);
+                for &j in &lo_idx[lo0..lo1] {
+                    let s = &mut st_ch[j - j0];
+                    let z = (-*s).max(0.0);
+                    loc_margin += f.lower[j] * z;
+                    loc_mag += (f.lower[j] * z).abs();
+                    *s += z;
+                }
+                let hi0 = hi_idx.partition_point(|&j| j < j0);
+                let hi1 = hi0 + hi_idx[hi0..].partition_point(|&j| j < j1);
+                for &j in &hi_idx[hi0..hi1] {
+                    let s = &mut st_ch[j - j0];
+                    let z = (*s).max(0.0);
+                    loc_margin -= f.upper[j] * z;
+                    loc_mag += (f.upper[j] * z).abs();
+                    *s -= z;
+                }
+                (loc_margin, loc_mag)
+            })
+            .reduce(|| (0.0_f64, 0.0_f64), |a, b| (a.0 + b.0, a.1 + b.1));
+        margin += b_margin;
+        mag += b_mag;
+    } else {
+        for (sign, idx, bnd) in [
+            (1.0_f64, &bounds.lower, f.lower),
+            (-1.0_f64, &bounds.upper, f.upper),
+        ] {
+            for &j in idx {
+                let z = (-sign * st[j]).max(0.0);
+                margin += sign * bnd[j] * z;
+                mag += (bnd[j] * z).abs();
+                st[j] += sign * z;
+            }
         }
     }
     if !margin.is_finite() || !mag.is_finite() || margin <= tol * (1.0 + mag) {
         return false;
     }
     let scales = &mut work.scales[..st.len()];
-    column_product_scales(f, y, scales);
-    componentwise_zero(st, scales, tol)
+    column_product_scales(f, y, scales, threads);
+    componentwise_zero(st, scales, tol, threads)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn primal_feasible(f: Form<'_>, bounds: &Bounds, x: &[f64], rb: &[f64], tol: f64) -> bool {
-    rb.iter()
-        .zip(f.b)
-        .all(|(r, b)| r.abs() <= tol * (1.0 + b.abs()))
-        && bounds
+    primal_feasible_par(f, bounds, x, rb, tol, 1)
+}
+
+fn primal_feasible_par(
+    f: Form<'_>,
+    bounds: &Bounds,
+    x: &[f64],
+    rb: &[f64],
+    tol: f64,
+    threads: usize,
+) -> bool {
+    let rb_ok = if let Some(w) = par_workers(rb.len(), threads) {
+        let chunk = vec_chunk(rb.len(), w);
+        rb.par_chunks(chunk)
+            .zip(f.b.par_chunks(chunk))
+            .all(|(rc, bc)| {
+                rc.iter()
+                    .zip(bc)
+                    .all(|(r, b)| r.abs() <= tol * (1.0 + b.abs()))
+            })
+    } else {
+        rb.iter()
+            .zip(f.b)
+            .all(|(r, b)| r.abs() <= tol * (1.0 + b.abs()))
+    };
+    if !rb_ok {
+        return false;
+    }
+    let lo_ok = if let Some(w) = par_workers(bounds.lower.len(), threads) {
+        let chunk = vec_chunk(bounds.lower.len(), w);
+        bounds.lower.par_chunks(chunk).all(|ic| {
+            ic.iter()
+                .all(|&j| x[j] >= f.lower[j] - tol * (1.0 + f.lower[j].abs()))
+        })
+    } else {
+        bounds
             .lower
             .iter()
             .all(|&j| x[j] >= f.lower[j] - tol * (1.0 + f.lower[j].abs()))
-        && bounds
+    };
+    if !lo_ok {
+        return false;
+    }
+    if let Some(w) = par_workers(bounds.upper.len(), threads) {
+        let chunk = vec_chunk(bounds.upper.len(), w);
+        bounds.upper.par_chunks(chunk).all(|ic| {
+            ic.iter()
+                .all(|&j| x[j] <= f.upper[j] + tol * (1.0 + f.upper[j].abs()))
+        })
+    } else {
+        bounds
             .upper
             .iter()
             .all(|&j| x[j] <= f.upper[j] + tol * (1.0 + f.upper[j].abs()))
+    }
 }
 
 /// Count accepted steps within a 1% band, starting only once all three
@@ -1436,35 +2275,71 @@ fn ready_after_dropping(
     p: &Interior,
     opts: &IpmOptions,
     trial: &mut Interior,
+    csr: Option<&CsrMatrix>,
+    par_rb: &mut Vec<Vec<f64>>,
     threads: usize,
 ) -> bool {
     let primal_tol = crossover_tolerance(opts.tol.primal_tol);
-    let dual_limit = crossover_tolerance(opts.tol.dual_tol) * (1.0 + norm(f.c));
+    let dual_limit = crossover_tolerance(opts.tol.dual_tol) * (1.0 + norm_par(f.c, threads));
     let dropped = &mut trial.x;
     transpose_par(f, &p.y, dropped, threads);
-    for (j, value) in dropped.iter_mut().enumerate() {
-        let reduced = f.c[j] - *value;
-        if !reduced.is_finite() {
-            return false;
+    let drop_ok = if let Some(w) = par_workers(dropped.len(), threads) {
+        let chunk = vec_chunk(dropped.len(), w);
+        dropped.par_chunks_mut(chunk).enumerate().all(|(ci, ch)| {
+            let base = ci * chunk;
+            for (off, value) in ch.iter_mut().enumerate() {
+                let j = base + off;
+                let reduced = f.c[j] - *value;
+                if !reduced.is_finite() {
+                    return false;
+                }
+                let bound = if reduced >= 0.0 {
+                    f.lower[j]
+                } else {
+                    f.upper[j]
+                };
+                if bound.is_finite() && (p.x[j] - bound).abs() <= reduced.abs() {
+                    *value = bound;
+                } else if reduced.abs() <= dual_limit {
+                    *value = p.x[j];
+                } else {
+                    return false;
+                }
+            }
+            true
+        })
+    } else {
+        let mut ok = true;
+        for (j, value) in dropped.iter_mut().enumerate() {
+            let reduced = f.c[j] - *value;
+            if !reduced.is_finite() {
+                ok = false;
+                break;
+            }
+            let bound = if reduced >= 0.0 {
+                f.lower[j]
+            } else {
+                f.upper[j]
+            };
+            if bound.is_finite() && (p.x[j] - bound).abs() <= reduced.abs() {
+                *value = bound;
+            } else if reduced.abs() <= dual_limit {
+                *value = p.x[j];
+            } else {
+                ok = false;
+                break;
+            }
         }
-        let bound = if reduced >= 0.0 {
-            f.lower[j]
-        } else {
-            f.upper[j]
-        };
-        if bound.is_finite() && (p.x[j] - bound).abs() <= reduced.abs() {
-            *value = bound;
-        } else if reduced.abs() <= dual_limit {
-            *value = p.x[j];
-        } else {
-            return false;
-        }
+        ok
+    };
+    if !drop_ok {
+        return false;
     }
-    multiply_par(f, dropped, &mut trial.y, threads);
+    multiply_par_buf(f, dropped, &mut trial.y, csr, par_rb, threads);
     for (act, b) in trial.y.iter_mut().zip(f.b) {
         *act -= b;
     }
-    primal_feasible(f, bounds, dropped, &trial.y, primal_tol)
+    primal_feasible_par(f, bounds, dropped, &trial.y, primal_tol, threads)
 }
 
 fn dual_certificate(
@@ -1475,35 +2350,54 @@ fn dual_certificate(
     work: &mut CertificateWork<'_>,
     threads: usize,
 ) -> bool {
-    if !normalize_vec(candidate, work.x) {
+    if normalize_vec_par(candidate, work.x, threads).is_none() {
         return false;
     }
     let ray = &mut *work.x;
     // Project out forbidden signs before checking E*d = 0. In particular a
     // boxed variable has exactly zero recession direction, however small its
     // computed direction was compared with an unbounded variable.
-    for &j in &bounds.lower {
-        ray[j] = ray[j].max(0.0);
+    if let Some(w) = par_workers(ray.len(), threads) {
+        let chunk = vec_chunk(ray.len(), w);
+        let (lo_idx, hi_idx) = (&bounds.lower, &bounds.upper);
+        ray.par_chunks_mut(chunk).enumerate().for_each(|(ci, ch)| {
+            let j0 = ci * chunk;
+            let j1 = j0 + ch.len();
+            let lo0 = lo_idx.partition_point(|&j| j < j0);
+            let lo1 = lo0 + lo_idx[lo0..].partition_point(|&j| j < j1);
+            for &j in &lo_idx[lo0..lo1] {
+                ch[j - j0] = ch[j - j0].max(0.0);
+            }
+            let hi0 = hi_idx.partition_point(|&j| j < j0);
+            let hi1 = hi0 + hi_idx[hi0..].partition_point(|&j| j < j1);
+            for &j in &hi_idx[hi0..hi1] {
+                ch[j - j0] = ch[j - j0].min(0.0);
+            }
+        });
+    } else {
+        for &j in &bounds.lower {
+            ray[j] = ray[j].max(0.0);
+        }
+        for &j in &bounds.upper {
+            ray[j] = ray[j].min(0.0);
+        }
     }
-    for &j in &bounds.upper {
-        ray[j] = ray[j].min(0.0);
-    }
-    if !(dot(f.c, ray) < -tol * (1.0 + norm(f.c))) {
+    if !(dot_par(f.c, ray, threads) < -tol * (1.0 + norm_par(f.c, threads))) {
         return false;
     }
     multiply_par(f, ray, work.y, threads);
     let scales = &mut work.scales[..work.y.len()];
-    row_product_scales(f, ray, scales);
-    componentwise_zero(work.y, scales, tol)
+    row_product_scales(f, ray, scales, threads);
+    componentwise_zero(work.y, scales, tol, threads)
 }
 
-fn copy_iterate(out: &mut Interior, src: &Interior) {
-    out.x.copy_from_slice(&src.x);
-    out.y.copy_from_slice(&src.y);
-    out.sl.copy_from_slice(&src.sl);
-    out.su.copy_from_slice(&src.su);
-    out.zl.copy_from_slice(&src.zl);
-    out.zu.copy_from_slice(&src.zu);
+fn copy_iterate(out: &mut Interior, src: &Interior, threads: usize) {
+    copy_slice_par(&mut out.x, &src.x, threads);
+    copy_slice_par(&mut out.y, &src.y, threads);
+    copy_slice_par(&mut out.sl, &src.sl, threads);
+    copy_slice_par(&mut out.su, &src.su, threads);
+    copy_slice_par(&mut out.zl, &src.zl, threads);
+    copy_slice_par(&mut out.zu, &src.zu, threads);
 }
 
 struct StepWork {
@@ -1515,12 +2409,12 @@ struct StepWork {
 }
 
 impl StepWork {
-    fn new(f: Form<'_>, bounds: &Bounds, p: &Interior, threads: usize) -> Self {
+    fn new(f: Form<'_>, bounds: &Bounds, p: &Interior, ctl: &Control<'_>) -> Self {
         Self {
             d: p.clone(),
             trial: p.clone(),
             rhs: NewtonRhs::new(f, bounds),
-            refinement: Refinement::new(f, bounds, p, threads),
+            refinement: Refinement::new(f, bounds, p, ctl),
             scales: vec![0.0; f.num_rows().max(f.num_vars())],
         }
     }
@@ -1564,12 +2458,25 @@ impl StepWork {
             options,
             ..
         } = *equations;
-        rhs.set_linear(r);
+        let threads = ctl.threads;
+        rhs.set_linear(r, threads);
         let recenter = stalled_steps == RECENTER_AFTER;
         let center = if recenter { 0.5 * r.mu } else { 0.0 };
         for (out, s, z) in [(&mut rhs.cl, &p.sl, &p.zl), (&mut rhs.cu, &p.su, &p.zu)] {
-            for (i, v) in out.iter_mut().enumerate() {
-                *v = center - s[i] * z[i];
+            if let Some(w) = par_workers(out.len(), threads) {
+                let chunk = vec_chunk(out.len(), w);
+                out.par_chunks_mut(chunk)
+                    .zip(s.par_chunks(chunk))
+                    .zip(z.par_chunks(chunk))
+                    .for_each(|((oc, sc), zc)| {
+                        for ((v, &sv), &zv) in oc.iter_mut().zip(sc).zip(zc) {
+                            *v = center - sv * zv;
+                        }
+                    });
+            } else {
+                for (i, v) in out.iter_mut().enumerate() {
+                    *v = center - s[i] * z[i];
+                }
             }
         }
         let affine_time =
@@ -1585,7 +2492,7 @@ impl StepWork {
                     y: &mut trial.y,
                     scales,
                 },
-                ctl.threads,
+                threads,
             )
         {
             return Ok(true);
@@ -1593,10 +2500,10 @@ impl StepWork {
         if recenter || (rhs.cl.is_empty() && rhs.cu.is_empty()) {
             return Ok(false);
         }
-        let (bp, bd) = blockers(p, d);
+        let (bp, bd) = blockers_par(p, d, threads);
         // Zero mu is possible when every product underflows in a degenerate tail.
         let sigma = if r.mu > 0.0 {
-            (trial_mu(p, d, bp.alpha, bd.alpha) / r.mu)
+            (trial_mu_par(p, d, bp.alpha, bd.alpha, threads) / r.mu)
                 .powi(3)
                 .clamp(1e-4, 0.5)
         } else {
@@ -1604,8 +2511,20 @@ impl StepWork {
         };
         let target = sigma * r.mu;
         for (out, ds, dz) in [(&mut rhs.cl, &d.sl, &d.zl), (&mut rhs.cu, &d.su, &d.zu)] {
-            for (i, v) in out.iter_mut().enumerate() {
-                *v += target - ds[i] * dz[i];
+            if let Some(w) = par_workers(out.len(), threads) {
+                let chunk = vec_chunk(out.len(), w);
+                out.par_chunks_mut(chunk)
+                    .zip(ds.par_chunks(chunk))
+                    .zip(dz.par_chunks(chunk))
+                    .for_each(|((oc, dsc), dzc)| {
+                        for ((v, &dsv), &dzv) in oc.iter_mut().zip(dsc).zip(dzc) {
+                            *v += target - dsv * dzv;
+                        }
+                    });
+            } else {
+                for (i, v) in out.iter_mut().enumerate() {
+                    *v += target - ds[i] * dz[i];
+                }
             }
         }
         // Keep the affine predictor in the spare direction. On a stall, the
@@ -1615,10 +2534,11 @@ impl StepWork {
         let corrector_time =
             refinement.direction(equations, rhs, d, kkt, ctl, ref_tol, inaccurate_tol)?;
         if stalled_steps >= 2 {
-            let (cp, cd) = blockers(p, d);
+            let (cp, cd) = blockers_par(p, d, threads);
             if bp.alpha >= cp.alpha
                 && bd.alpha >= cd.alpha
-                && trial_mu(p, trial, bp.alpha, bd.alpha) < trial_mu(p, d, cp.alpha, cd.alpha)
+                && trial_mu_par(p, trial, bp.alpha, bd.alpha, threads)
+                    < trial_mu_par(p, d, cp.alpha, cd.alpha, threads)
             {
                 std::mem::swap(d, trial);
             }
@@ -1664,7 +2584,7 @@ fn finish(
     threads: usize,
 ) -> BarrierExit {
     r.evaluate_par(f, bounds, &p, threads);
-    bounds.diagonal(&p, &mut h);
+    bounds.diagonal_par(&p, &mut h, threads);
     BarrierExit {
         status,
         iterations,
@@ -1711,7 +2631,7 @@ pub fn run_barrier(
     }
     // The bound-projected seed is also valid if initialization is interrupted.
     let mut best = p.clone();
-    let mut work = StepWork::new(f, &bounds, &p, ctl.threads);
+    let mut work = StepWork::new(f, &bounds, &p, ctl);
     let (prof, t_all, t_sp) = (barrier_profile_enabled(), Instant::now(), Instant::now());
     if let Err(err) = starting_point(f, &bounds, &mut p, &mut work, &mut r.rb, &h, kkt, ctl) {
         return finish(
@@ -1767,10 +2687,20 @@ pub fn run_barrier(
     let mut iteration = 0usize;
     let status = loop {
         let t0 = Instant::now();
-        r.evaluate_par(f, &bounds, &p, ctl.threads);
-        bounds.diagonal(&p, &mut h);
+        // Save A^T y into `work.trial.x` so `primal_certificate_with_aty` reuses
+        // it without paying for a second full A^T y SpMV every iteration.
+        r.evaluate_par_with_aty(
+            f,
+            &bounds,
+            &p,
+            work.refinement.csr.as_ref(),
+            &mut work.refinement.par_rb,
+            Some(&mut work.trial.x),
+            ctl.threads,
+        );
+        bounds.diagonal_par(&p, &mut h, ctl.threads);
         dt_eval += t0.elapsed().as_secs_f64();
-        if !r.is_finite() || !finite(&h) {
+        if !r.is_finite_par(ctl.threads) || !finite_par(&h, ctl.threads) {
             break BarrierStatus::NumericalError;
         }
         if iteration == 0 {
@@ -1778,7 +2708,7 @@ pub fn run_barrier(
         }
         let score = r.score(&tol);
         if score < best_score {
-            copy_iterate(&mut best, &p);
+            copy_iterate(&mut best, &p, ctl.threads);
             best_score = score;
         }
         if ctl.is_stopped() {
@@ -1791,17 +2721,19 @@ pub fn run_barrier(
             break BarrierStatus::OptimalInterior;
         }
         let t_c = Instant::now();
-        if primal_certificate(
+        if primal_certificate_with_aty(
             f,
             &bounds,
             &p.y,
             cert_tol,
             &mut work.certificates(),
+            true,
             ctl.threads,
         ) {
             break BarrierStatus::PrimalInfeasible;
         }
-        let mut feasible = primal_feasible(f, &bounds, &p.x, &r.rb, opts.tol.primal_tol);
+        let mut feasible =
+            primal_feasible_par(f, &bounds, &p.x, &r.rb, opts.tol.primal_tol, ctl.threads);
         if feasible
             && dual_certificate(
                 f,
@@ -1819,7 +2751,16 @@ pub fn run_barrier(
             break BarrierStatus::MaxIterations;
         }
         if crossover_window.stalled(&r, opts, score)
-            && ready_after_dropping(f, &bounds, &p, opts, &mut work.trial, ctl.threads)
+            && ready_after_dropping(
+                f,
+                &bounds,
+                &p,
+                opts,
+                &mut work.trial,
+                work.refinement.csr.as_ref(),
+                &mut work.refinement.par_rb,
+                ctl.threads,
+            )
         {
             // Pass the checked iterate to the driver's verified crossover.
             // OptimalInterior remains reserved for the requested tolerances.
@@ -1842,10 +2783,19 @@ pub fn run_barrier(
         // Dropping the second-order product avoids repeating the blocked step.
         if stalled == RECENTER_AFTER {
             crossover_window = CrossoverWindow::default();
-            copy_iterate(&mut p, &best);
-            r.evaluate_par(f, &bounds, &p, ctl.threads);
-            bounds.diagonal(&p, &mut h);
-            feasible = primal_feasible(f, &bounds, &p.x, &r.rb, opts.tol.primal_tol);
+            copy_iterate(&mut p, &best, ctl.threads);
+            r.evaluate_par_with_aty(
+                f,
+                &bounds,
+                &p,
+                work.refinement.csr.as_ref(),
+                &mut work.refinement.par_rb,
+                None,
+                ctl.threads,
+            );
+            bounds.diagonal_par(&p, &mut h, ctl.threads);
+            feasible =
+                primal_feasible_par(f, &bounds, &p.x, &r.rb, opts.tol.primal_tol, ctl.threads);
         }
         let mut reg = regularization(&r, initial_mu, previous_reg, prev_retried, &p.y);
         let t_st = Instant::now();
@@ -1877,7 +2827,7 @@ pub fn run_barrier(
             Err(e) => break error_status(e, ctl),
         }
         let t_u = Instant::now();
-        if !update(&mut p, &work.d, &mut work.trial) {
+        if !update(&mut p, &work.d, &mut work.trial, ctl.threads) {
             break BarrierStatus::NumericalError;
         }
         dt_upd += t_u.elapsed().as_secs_f64();
@@ -2590,6 +3540,8 @@ mod tests {
             &p,
             &IpmOptions::default(),
             &mut p.clone(),
+            None,
+            &mut Vec::new(),
             1
         ));
     }
@@ -2597,7 +3549,7 @@ mod tests {
     #[test]
     fn double_boundary_crossing_requests_positive_centrality_correction() {
         let mut correction = [0.0];
-        centrality_rhs(
+        centrality_rhs_par(
             &[1e-5],
             &[1e-5],
             &[-3e-5],
@@ -2606,6 +3558,7 @@ mod tests {
             1.0,
             1e-12,
             &mut correction,
+            1,
         );
         assert!(correction[0] > 0.0);
     }
@@ -2809,8 +3762,8 @@ mod tests {
         let mut rhs = NewtonRhs::new(f, &bounds);
         rhs.cl.copy_from_slice(&cl);
         rhs.cu.copy_from_slice(&cu);
-        rhs.set_linear(&r);
-        Refinement::new(f, &bounds, &initial, 1)
+        rhs.set_linear(&r, 1);
+        Refinement::new(f, &bounds, &initial, &ctl)
             .direction(
                 &NewtonEquations {
                     f,
@@ -2888,7 +3841,7 @@ mod tests {
         assert_eq!(d.x, [1.0, -1.0]);
         assert_eq!((d.zl[0], d.zu[0]), (0.0, 0.0));
 
-        Refinement::new(f, &bounds, &p, 1)
+        Refinement::new(f, &bounds, &p, &ctl)
             .direction(
                 &NewtonEquations {
                     f,
@@ -3018,17 +3971,17 @@ mod tests {
             zl: vec![1.0],
             zu: vec![-10.0],
         };
-        let (bp, bd) = blockers(&p, &d);
+        let (bp, bd) = blockers_par(&p, &d, 1);
         assert_eq!((bp.alpha, bd.alpha), (0.25, 0.5));
         let mut trial = p.clone();
-        assert!(update(&mut p, &d, &mut trial));
+        assert!(update(&mut p, &d, &mut trial, 1));
         assert_eq!(p.x[0], 0.25 * (1.0 - 1e-8));
         assert_eq!(p.y[0], -0.5 * (1.0 - 1e-8));
         assert!(usable(&p));
         let before = p.clone();
         let mut bad = d;
         bad.x[0] = f64::NAN;
-        assert!(!update(&mut p, &bad, &mut trial));
+        assert!(!update(&mut p, &bad, &mut trial, 1));
         assert_eq!(p.x, before.x);
         assert_eq!(p.sl, before.sl);
         assert_eq!(p.zl, before.zl);
@@ -3120,7 +4073,11 @@ mod tests {
             zu: vec![-0.05; bounds.upper.len()],
         };
         let rhs = NewtonRhs::new(f, &bounds);
-        let rf = Refinement::new(f, &bounds, &p, 4);
+        let par_ctl = Control {
+            threads: 4,
+            ..Control::default()
+        };
+        let rf = Refinement::new(f, &bounds, &p, &par_ctl);
         let eq = NewtonEquations {
             f,
             bounds: &bounds,
@@ -3174,5 +4131,185 @@ mod tests {
         for (a, b) in def_seq.rc.iter().zip(&def_par.rc) {
             assert_eq!(a.to_bits(), b.to_bits());
         }
+    }
+
+    #[test]
+    fn wide_parallel_barrier_kernels_match_serial() {
+        // n = 70_000 >= PAR_VEC_LEN exercises every parallel O(n) vector kernel
+        // in barrier.rs (diagonal, residuals, A^T y certificate reuse, blockers,
+        // trial_mu, centrality_rhs, update, and 4T end-to-end barrier solve).
+        use crate::kkt::analyze_kkt;
+        let m = 64usize;
+        let cols = 70_000usize;
+        let mut start = Vec::with_capacity(cols + 1);
+        let mut row = Vec::with_capacity(cols * 3);
+        let mut value = Vec::with_capacity(cols * 3);
+        start.push(0);
+        for j in 0..cols {
+            let r0 = (j % m) as u32;
+            let r1 = ((j * 7 + 3) % m) as u32;
+            if r0 == r1 {
+                row.push(r0);
+                value.push(1.0);
+            } else {
+                let (lo, hi) = if r0 < r1 { (r0, r1) } else { (r1, r0) };
+                row.push(lo);
+                value.push(1.0);
+                row.push(hi);
+                value.push(0.25);
+            }
+            start.push(row.len());
+        }
+        let logical = Vec::new();
+        let n = cols;
+        let lower: Vec<f64> = (0..n)
+            .map(|j| if j % 11 == 0 { f64::NEG_INFINITY } else { 0.0 })
+            .collect();
+        let upper: Vec<f64> = (0..n)
+            .map(|j| if j % 7 == 0 { f64::INFINITY } else { 2.0 })
+            .collect();
+        let c: Vec<f64> = (0..n)
+            .map(|j| ((j * 13 % 29) as f64 - 14.0) * 0.1)
+            .collect();
+        let mut b = vec![0.0; m];
+        for j in 0..cols {
+            for k in start[j]..start[j + 1] {
+                b[row[k] as usize] += value[k] * 0.5;
+            }
+        }
+        let f = Form {
+            structural: Csc {
+                rows: m,
+                cols,
+                start: &start,
+                row: &row,
+                value: &value,
+            },
+            logical_row: &logical,
+            b: &b,
+            c: &c,
+            lower: &lower,
+            upper: &upper,
+            offset: 0.0,
+        };
+        let bounds = Bounds::new(f);
+        assert!(bounds.lower.len() >= PAR_VEC_LEN - 10_000);
+        let p = Interior {
+            x: (0..n).map(|j| 0.4 + (j % 5) as f64 * 0.1).collect(),
+            y: (0..m).map(|i| (i % 7) as f64 * 0.2 - 0.5).collect(),
+            sl: vec![0.6; bounds.lower.len()],
+            zl: vec![1.2; bounds.lower.len()],
+            su: vec![1.4; bounds.upper.len()],
+            zu: vec![0.8; bounds.upper.len()],
+        };
+        let d = Interior {
+            x: (0..n).map(|j| ((j % 9) as f64 - 4.0) * 0.05).collect(),
+            y: (0..m).map(|i| ((i % 5) as f64 - 2.0) * 0.1).collect(),
+            sl: (0..bounds.lower.len())
+                .map(|k| if k % 3 == 0 { -0.3 } else { 0.1 })
+                .collect(),
+            zl: (0..bounds.lower.len())
+                .map(|k| if k % 5 == 0 { -0.4 } else { 0.2 })
+                .collect(),
+            su: (0..bounds.upper.len())
+                .map(|k| if k % 4 == 0 { -0.5 } else { 0.15 })
+                .collect(),
+            zu: (0..bounds.upper.len())
+                .map(|k| if k % 6 == 0 { -0.25 } else { 0.05 })
+                .collect(),
+        };
+        let workers = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+
+        let (mut h_seq, mut h_par) = (vec![0.0; n], vec![0.0; n]);
+        bounds.diagonal_par(&p, &mut h_seq, 1);
+        workers.install(|| bounds.diagonal_par(&p, &mut h_par, 4));
+        assert_eq!(h_seq, h_par);
+
+        let mut r_seq = Residuals::new(f, &bounds);
+        let mut r_par = Residuals::new(f, &bounds);
+        let mut aty_buf = vec![0.0; n];
+        let mut par_rb = Vec::new();
+        r_seq.evaluate_par(f, &bounds, &p, 1);
+        workers.install(|| {
+            r_par.evaluate_par_with_aty(f, &bounds, &p, None, &mut par_rb, Some(&mut aty_buf), 4)
+        });
+        assert!((r_seq.primal - r_par.primal).abs() <= 1e-12 * (1.0 + r_seq.primal));
+        assert!((r_seq.dual - r_par.dual).abs() <= 1e-12 * (1.0 + r_seq.dual));
+        assert!((r_seq.gap - r_par.gap).abs() <= 1e-12 * (1.0 + r_seq.gap));
+        assert!((r_seq.mu - r_par.mu).abs() <= 1e-12 * (1.0 + r_seq.mu));
+
+        // Verify reused A^T y certificate matches fresh computation.
+        let mut cw_seq = CertificateWork {
+            x: &mut vec![0.0; n],
+            y: &mut vec![0.0; m],
+            scales: &mut vec![0.0; n],
+        };
+        let mut cw_par = CertificateWork {
+            x: &mut aty_buf,
+            y: &mut vec![0.0; m],
+            scales: &mut vec![0.0; n],
+        };
+        let c_seq = primal_certificate_with_aty(f, &bounds, &p.y, 1e-9, &mut cw_seq, false, 1);
+        let c_par = workers
+            .install(|| primal_certificate_with_aty(f, &bounds, &p.y, 1e-9, &mut cw_par, true, 4));
+        assert_eq!(c_seq, c_par);
+
+        // Blockers, trial_mu, centrality_rhs, update parity.
+        let (bp_s, bd_s) = blockers_par(&p, &d, 1);
+        let (bp_p, bd_p) = workers.install(|| blockers_par(&p, &d, 4));
+        assert_eq!(bp_s.alpha.to_bits(), bp_p.alpha.to_bits());
+        assert_eq!(bd_s.alpha.to_bits(), bd_p.alpha.to_bits());
+        let mu_s = trial_mu_par(&p, &d, bp_s.alpha, bd_s.alpha, 1);
+        let mu_p = workers.install(|| trial_mu_par(&p, &d, bp_p.alpha, bd_p.alpha, 4));
+        assert!((mu_s - mu_p).abs() <= 1e-12 * (1.0 + mu_s));
+
+        let mut p_s = p.clone();
+        let mut p_p = p.clone();
+        let mut tr_s = p.clone();
+        let mut tr_p = p.clone();
+        assert!(update(&mut p_s, &d, &mut tr_s, 1));
+        assert!(workers.install(|| update(&mut p_p, &d, &mut tr_p, 4)));
+        assert_eq!(p_s.x, p_p.x);
+        assert_eq!(p_s.sl, p_p.sl);
+        assert_eq!(p_s.zl, p_p.zl);
+
+        // End-to-end 4T barrier solve on a boxed wide LP matches 1T objective.
+        let lb_box = vec![0.0; n];
+        let ub_box = vec![2.0; n];
+        let f_box = Form {
+            lower: &lb_box,
+            upper: &ub_box,
+            ..f
+        };
+        let opts = IpmOptions {
+            max_iter: 4,
+            max_correctors: 1,
+            run_crossover: false,
+            ..Default::default()
+        };
+        let seq_ctl = Control {
+            threads: 1,
+            ..Default::default()
+        };
+        let par_ctl = Control {
+            threads: 4,
+            ..Default::default()
+        };
+        let mut kkt_seq = analyze_kkt(f_box, &opts.kkt, &seq_ctl).unwrap();
+        let res_seq = run_barrier(f_box, &mut *kkt_seq, &opts, &seq_ctl);
+        let res_par = workers.install(|| {
+            let mut kkt_par = analyze_kkt(f_box, &opts.kkt, &par_ctl).unwrap();
+            run_barrier(f_box, &mut *kkt_par, &opts, &par_ctl)
+        });
+        assert!(
+            (res_seq.primal_obj - res_par.primal_obj).abs()
+                <= 1e-8 * (1.0 + res_seq.primal_obj.abs()),
+            "wide barrier 4T vs 1T objective mismatch: seq={} par={}",
+            res_seq.primal_obj,
+            res_par.primal_obj
+        );
     }
 }

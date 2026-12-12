@@ -2063,3 +2063,56 @@ fn test_implied_bounds_tightening() {
     assert_eq!(res.reduced_model.obj_offset, -5.5);
     solve_and_check(&res, &m);
 }
+
+#[test]
+fn dense_matrix_presolve_completes_rapidly() {
+    // Synthetic 500 x 5000 dense equality matrix (~1,000,000 nonzeros, avg 2,000 nnz/row,
+    // 200 nnz/col), mirroring square47's dense structure that previously triggered
+    // multi-second blowups in aggregator, dependent_eq, parallel, and queue rescans.
+    let num_row = 500usize;
+    let num_col = 5000usize;
+    let col_deg = 200usize;
+    let nnz = num_col * col_deg;
+
+    let mut a_start = Vec::with_capacity(num_col + 1);
+    let mut a_index = Vec::with_capacity(nnz);
+    let mut a_value = Vec::with_capacity(nnz);
+    a_start.push(0);
+    for c in 0..num_col {
+        let base = (c * 37) % num_row;
+        let mut rows: Vec<usize> = (0..col_deg).map(|k| (base + k * 2) % num_row).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        for (i, &r) in rows.iter().enumerate() {
+            a_index.push(r);
+            a_value.push(if (c + i) % 5 == 0 { 2.0 } else { 1.0 });
+        }
+        a_start.push(a_index.len());
+    }
+    let model = LpModel {
+        name: "dense_500x5000".to_string(),
+        num_row,
+        num_col,
+        obj_offset: 0.0,
+        col_cost: (0..num_col).map(|c| 1.0 + (c % 17) as f64).collect(),
+        col_lb: vec![0.0; num_col],
+        col_ub: vec![1.0; num_col],
+        col_is_int: vec![false; num_col],
+        row_lb: vec![50.0; num_row],
+        row_ub: vec![50.0; num_row],
+        a_start,
+        a_index,
+        a_value,
+    };
+
+    let t0 = Instant::now();
+    let res = presolve(&model);
+    let elapsed = t0.elapsed().as_secs_f64();
+    assert_eq!(res.status, PresolveStatus::Reduced);
+    assert_eq!(res.stats.red_rows, num_row);
+    assert_eq!(res.stats.red_cols, num_col);
+    assert!(
+        elapsed < 2.0,
+        "dense 500x5000 presolve took {elapsed:.3}s (expected < 2.0s)"
+    );
+}

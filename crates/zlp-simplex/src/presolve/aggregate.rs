@@ -2,7 +2,11 @@ use super::{
     AGGREGATION_MAX_FILL, AGGREGATION_PIVOT_THRESHOLD, Entry, INF, LoopOutcome, PostsolveOp,
     Presolver, PriceRounding, TightenedSides, exact_product, exact_sum, expired, has_lb, has_ub,
 };
-use std::collections::HashMap;
+
+/// Maximum Markowitz fill product `(row_len - 1) * (col_len - 1)` for non-doubleton,
+/// non-singleton pivots; dense pivots cannot satisfy `AGGREGATION_MAX_FILL == 0`
+/// without scanning and probing hundreds of thousands of entries.
+const MAX_AGG_MARKOWITZ: usize = 4096;
 
 impl Presolver {
     /// Compare the row side directly with the extremal activity at the column
@@ -100,6 +104,13 @@ impl Presolver {
             }
             let Some((entry, rhs)) = face else { continue };
             let r = entry.row as usize;
+            let row_len = self.row_entries[r].len();
+            if degree > 1
+                && row_len > 2
+                && (row_len - 1).saturating_mul(degree - 1) > MAX_AGG_MARKOWITZ
+            {
+                continue;
+            }
             // A column singleton in a doubleton inequality row linking to a
             // multi-row partner (`partner_degree >= 2`) only needs the
             // improving-direction bound to be implied on the tight face; the
@@ -299,18 +310,24 @@ impl Presolver {
                         || exact_sum(self.row_ub[row_idx], -shift).is_some());
             }
             // A doubleton pivot needs one lookup per surviving row. Small
-            // supports are also cheaper to scan directly than to hash.
-            let support = (terms.len() > 1 && self.row_entries[row_idx].len() > 4).then(|| {
-                self.row_entries[row_idx]
-                    .iter()
-                    .map(|&e| (self.entries[e as usize].col, e))
-                    .collect::<HashMap<_, _>>()
-            });
+            // supports are also cheaper to scan directly than to scatter into
+            // the reusable dense column scratch buffer.
+            let use_scratch = terms.len() > 1 && self.row_entries[row_idx].len() > 4;
+            if use_scratch {
+                if self.col_entry_scratch.len() < self.num_col {
+                    self.col_entry_scratch.resize(self.num_col, u32::MAX);
+                }
+                for &e in &self.row_entries[row_idx] {
+                    self.col_entry_scratch[self.entries[e as usize].col as usize] = e;
+                }
+            }
             let mut entries = Vec::with_capacity(terms.len());
             for &(k, a) in &terms {
-                let old = match &support {
-                    Some(index) => index.get(&k).copied(),
-                    None => self.find_entry(row, k),
+                let old = if use_scratch {
+                    let e = self.col_entry_scratch[k as usize];
+                    (e != u32::MAX).then_some(e)
+                } else {
+                    self.find_entry(row, k)
                 };
                 let base = old.map_or(0.0, |e| self.entries[e as usize].val);
                 let value = (-coefficient / pivot).mul_add(a, base);
@@ -325,6 +342,11 @@ impl Presolver {
                     delta_nnz -= 1;
                 }
                 entries.push((k, old, value));
+            }
+            if use_scratch {
+                for &e in &self.row_entries[row_idx] {
+                    self.col_entry_scratch[self.entries[e as usize].col as usize] = u32::MAX;
+                }
             }
             remaining_cancellations -= terms
                 .len()
@@ -448,11 +470,19 @@ impl Presolver {
         let mut candidates = Vec::new();
         let mut row_maxima = vec![0.0; self.num_row];
         let active_nnz = self.entries.len() - self.free_entries.len();
-        // Fund one candidate batch in full. On large matrices, start with
-        // four visits per nonzero and release more work only for successful
-        // substitutions. All credits come from the same linear pass budget.
-        let limit = active_nnz.saturating_mul(32).max(1024);
-        let mut budget = active_nnz.saturating_mul(4).max(32 * BATCH_SIZE).min(limit);
+        // Fund one candidate batch in full. On large matrices, bound speculative
+        // scans tightly and release more work only for successful substitutions.
+        // All credits come from the same linear pass budget.
+        let limit = if active_nnz > 250_000 {
+            active_nnz.saturating_mul(8).min(16_000_000)
+        } else {
+            active_nnz.saturating_mul(32).max(1024)
+        };
+        let mut budget = if active_nnz > 250_000 {
+            active_nnz.saturating_mul(2).min(4_000_000).min(limit)
+        } else {
+            active_nnz.saturating_mul(4).max(32 * BATCH_SIZE).min(limit)
+        };
         let mut reserve = limit - budget;
         let mut changed = false;
         let mut next_row = 0;
@@ -477,14 +507,20 @@ impl Presolver {
                 }
                 let row_max = row_maxima[r];
                 let end = row.len().min(next_entry + (BATCH_SIZE - candidates.len()));
+                let row_len = row.len();
                 for &e in &row[next_entry..end] {
                     let entry = self.entries[e as usize];
                     if entry.val.abs() < AGGREGATION_PIVOT_THRESHOLD * row_max {
                         self.stats.aggregation_rejected_pivot += 1;
                         continue;
                     }
-                    let product = (row.len() - 1)
-                        .saturating_mul(self.col_entries[entry.col as usize].len() - 1);
+                    let col_len = self.col_entries[entry.col as usize].len();
+                    let product = (row_len - 1).saturating_mul(col_len.saturating_sub(1));
+                    // Always allow doubleton equalities and column singletons;
+                    // filter dense multi-entry pivots before sorting or proving.
+                    if row_len > 2 && col_len > 1 && product > MAX_AGG_MARKOWITZ {
+                        continue;
+                    }
                     candidates.push((product, r as u32, entry.col));
                 }
                 next_entry = end;
@@ -493,7 +529,11 @@ impl Presolver {
                     next_entry = 0;
                 }
             }
+            if candidates.is_empty() {
+                break;
+            }
             candidates.sort_unstable();
+            let mut batch_attempted = false;
             for (_, r, c) in candidates.drain(..) {
                 let (r, c) = (r as usize, c as usize);
                 if expired(self.deadline) {
@@ -504,6 +544,7 @@ impl Presolver {
                 if row_len < 2 || col_len == 0 || row_len.saturating_mul(col_len) > budget {
                     continue;
                 }
+                batch_attempted = true;
                 budget -= row_len.min(col_len);
                 let Some(e) = self.find_entry(r as u32, c as u32) else {
                     continue;
@@ -565,6 +606,9 @@ impl Presolver {
                     }
                     changed = true;
                 }
+            }
+            if !batch_attempted && budget < 4 {
+                break;
             }
         }
         (LoopOutcome::Continue, changed)

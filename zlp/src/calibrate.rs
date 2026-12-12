@@ -220,8 +220,9 @@ impl HardwareProfile {
         let cpu = CpuInfo::detect();
         if cpu.is_amd_avx512() {
             // Verified AMD Zen 4/5 AVX-512 empirical defaults (higher 512-bit FMA,
-            // DDR5 bandwidth, SpMV, and lower indefinite pivoting overhead).
-            let mut p = Self::from_measurements(82.0, 21.0, 0.70, 62.0, 12.0, 2100.0, 1.95, 53.0);
+            // DDR5 bandwidth, SpMV, parallel Cholesky scaling gamma=0.73, and
+            // lower indefinite pivoting overhead).
+            let mut p = Self::from_measurements(82.0, 21.0, 0.73, 62.0, 12.0, 2100.0, 1.95, 53.0);
             p.calibrated_at_unix = 0;
             p
         } else {
@@ -399,6 +400,7 @@ impl HardwareProfile {
     pub fn print_report(&self, elapsed_secs: f64, saved_path: Option<&Path>) {
         println!(
             "=== zlp Hardware Calibration Report ({elapsed_secs:.2}s) ===\n\
+             Build: {}\n\
              Host: vendor={:?} brand=\"{}\" arch={} os={} avx512={} logical_cpus={}\n\
              Measured Physical Kernel Rates:\n\
                Dense Cholesky 512 (1T)  : {:7.2} GFLOP/s\n\
@@ -413,6 +415,7 @@ impl HardwareProfile {
                kappa_chol={:.3e}..{:.3e}  kappa_mem={:.3e} (rand={:.3e})\n\
                kappa_asm={:.3e}  kappa_xo={:.3e}  omega_aug={:.2}  gamma={:.3}\n\
                beta1={:.3e}  beta2={:.3e}",
+            crate::VERSION_LINE,
             self.cpu_vendor,
             self.cpu_brand,
             self.arch,
@@ -473,13 +476,19 @@ pub fn run_calibration() -> (HardwareProfile, f64) {
 }
 
 fn make_spd_mat(n: usize) -> Mat<f64> {
-    Mat::from_fn(n, n, |i, j| {
-        if i == j {
-            (n as f64) + 1.0
-        } else {
-            1.0 / (1.0 + i.abs_diff(j) as f64)
-        }
-    })
+    let inv: Vec<f64> = (0..n).map(|d| 1.0 / (1.0 + d as f64)).collect();
+    let diag = (n as f64) + 1.0;
+    Mat::from_fn(n, n, |i, j| if i == j { diag } else { inv[i.abs_diff(j)] })
+}
+
+/// Choose a dense Cholesky dimension `np` (multiple of 64 in `1536..=3584`)
+/// from the measured 1T Cholesky throughput so 1T factorization takes ~100 ms,
+/// keeping 4T Rayon/OS scheduling jitter negligible when measuring `gamma`.
+fn adaptive_gamma_matrix_dim(chol_gflops_1t: f64) -> usize {
+    let target_flops = chol_gflops_1t.max(1.0) * 1.0e9 * 0.10;
+    let raw = (3.0 * target_flops).cbrt().round() as usize;
+    let rounded = ((raw + 32) / 64) * 64;
+    rounded.clamp(1536, 3584)
 }
 
 fn time_llt_1t(n: usize, min_secs: f64, min_iters: u64) -> (f64, f64) {
@@ -523,13 +532,14 @@ fn bench_cholesky_and_lblt() -> (f64, f64, f64, f64) {
 
     let cpus = CpuInfo::detect().logical_cpus;
     let gamma = if cpus >= 4 {
-        let np = 1536usize;
+        let np = adaptive_gamma_matrix_dim(chol_1t);
         let base = make_spd_mat(np);
         let params = Default::default();
         let t_par = |par: Par| {
             let mut mem =
                 MemBuffer::new(dense_llt::cholesky_in_place_scratch::<f64>(np, par, params));
             let mut w = base.clone();
+            // 1 warmup factorization to prime caches and Rayon worker pool.
             let _ = dense_llt::cholesky_in_place(
                 w.as_mut(),
                 Default::default(),
@@ -600,35 +610,88 @@ fn bench_cholesky_and_lblt() -> (f64, f64, f64, f64) {
     (chol_1t, chol_small, gamma, aug_ratio)
 }
 
+const RAND_GATHER_BITS: u32 = 24;
+const RAND_GATHER_LEN: usize = 1 << RAND_GATHER_BITS; // 16,777,216 u64 = 128 MiB
+const RAND_GATHER_MASK: usize = RAND_GATHER_LEN - 1;
+const PERM_M1: usize = 0x9E_3779; // odd 24-bit golden-ratio multiplier
+const PERM_M2: usize = 0x85_EBCB; // odd 24-bit Murmur-style multiplier
+
+/// Modular multiplicative inverse of an odd integer modulo `2^24` (Newton iteration).
+const fn inv_mod_2_24(a: usize) -> usize {
+    let mut inv = 1usize;
+    let mut k = 0;
+    while k < 5 {
+        inv = inv.wrapping_mul(2usize.wrapping_sub(a.wrapping_mul(inv))) & RAND_GATHER_MASK;
+        k += 1;
+    }
+    inv
+}
+
+const PERM_M1_INV: usize = inv_mod_2_24(PERM_M1);
+const PERM_M2_INV: usize = inv_mod_2_24(PERM_M2);
+
+const _: () = assert!((PERM_M1.wrapping_mul(PERM_M1_INV)) & RAND_GATHER_MASK == 1);
+const _: () = assert!((PERM_M2.wrapping_mul(PERM_M2_INV)) & RAND_GATHER_MASK == 1);
+
+/// Full-avalanche invertible 24-bit bijection on `0..2^24`.
+#[inline]
+const fn permute_24(mut x: usize) -> usize {
+    x &= RAND_GATHER_MASK;
+    x = (x ^ (x >> 12)) & RAND_GATHER_MASK;
+    x = x.wrapping_mul(PERM_M1) & RAND_GATHER_MASK;
+    x = (x ^ (x >> 12)) & RAND_GATHER_MASK;
+    x = x.wrapping_mul(PERM_M2) & RAND_GATHER_MASK;
+    (x ^ (x >> 12)) & RAND_GATHER_MASK
+}
+
+/// Exact inverse of [`permute_24`]: `inv_permute_24(permute_24(x)) == x` for all `x < 2^24`.
+#[inline]
+const fn inv_permute_24(mut x: usize) -> usize {
+    x &= RAND_GATHER_MASK;
+    x = (x ^ (x >> 12)) & RAND_GATHER_MASK;
+    x = x.wrapping_mul(PERM_M2_INV) & RAND_GATHER_MASK;
+    x = (x ^ (x >> 12)) & RAND_GATHER_MASK;
+    x = x.wrapping_mul(PERM_M1_INV) & RAND_GATHER_MASK;
+    (x ^ (x >> 12)) & RAND_GATHER_MASK
+}
+
 fn bench_random_gather() -> f64 {
-    // 128 MiB table (16M f64) with 1M distinct random probes so even large idle
-    // server LLCs (35–64 MiB) genuinely exercise DRAM random-gather latency.
-    let table_len = 16 * 1024 * 1024usize;
-    let mask = table_len - 1;
-    let data: Vec<f64> = (0..table_len)
-        .map(|i| ((i % 1021) as f64) * 1e-3 + 1.0)
-        .collect();
-    let idx_len = 1024 * 1024usize;
-    let mut idx = Vec::with_capacity(idx_len);
-    let mut state = 0xA076_1D64_78BD_642Fu64;
-    for _ in 0..idx_len {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        idx.push(((state >> 20) as usize) & mask);
+    // 128 MiB table (16,777,216 u64 = 2^24 entries) initialized sequentially as a
+    // single full-period Hamiltonian cycle: `next[i] = h((h^{-1}(i) + 1) mod 2^24)`.
+    // Every slot in the 128 MiB working set is visited once before any repeat
+    // (bypassing 35.75 MiB Xeon L3 and 96 MiB AMD 3D V-Cache), with zero extra
+    // index-array traffic and a strict load-to-address dependency that prevents
+    // out-of-order prefetching across cache misses.
+    let mut next = vec![0u64; RAND_GATHER_LEN];
+    for (i, slot) in next.iter_mut().enumerate() {
+        let ord = inv_permute_24(i);
+        *slot = permute_24(ord.wrapping_add(1)) as u64;
     }
+
+    let mut cur = permute_24(0);
+    for _ in 0..16_384 {
+        cur = (next[cur] as usize) & RAND_GATHER_MASK;
+    }
+    black_box(cur);
+
+    const CHUNK: usize = 65_536;
     let t0 = Instant::now();
-    let (mut sweeps, mut acc, mut dep) = (0u64, 0.0f64, 0usize);
-    while t0.elapsed() < Duration::from_millis(80) || sweeps < 2 {
-        for &k in &idx {
-            let v = data[(k ^ dep) & mask];
-            acc += v;
-            dep = (v.to_bits() as usize) & 0xFF;
+    let mut hops = 0u64;
+    while t0.elapsed() < Duration::from_millis(100) || hops < 524_288 {
+        for _ in 0..(CHUNK / 8) {
+            cur = (next[cur] as usize) & RAND_GATHER_MASK;
+            cur = (next[cur] as usize) & RAND_GATHER_MASK;
+            cur = (next[cur] as usize) & RAND_GATHER_MASK;
+            cur = (next[cur] as usize) & RAND_GATHER_MASK;
+            cur = (next[cur] as usize) & RAND_GATHER_MASK;
+            cur = (next[cur] as usize) & RAND_GATHER_MASK;
+            cur = (next[cur] as usize) & RAND_GATHER_MASK;
+            cur = (next[cur] as usize) & RAND_GATHER_MASK;
         }
-        black_box(acc);
-        sweeps += 1;
+        hops += CHUNK as u64;
     }
-    ((idx_len as f64) * (sweeps as f64)) / t0.elapsed().as_secs_f64().max(1e-9) / 1e6
+    black_box(cur);
+    (hops as f64) / t0.elapsed().as_secs_f64().max(1e-9) / 1e6
 }
 
 fn bench_memory_bandwidth() -> f64 {
@@ -804,5 +867,61 @@ mod tests {
         assert!((p.omega_aug - REF_OMEGA_AUG).abs() < 1e-6);
         assert!((p.simplex_beta1 - REF_SIMPLEX_BETA1).abs() < 1e-12);
         assert!((p.simplex_beta2 - REF_SIMPLEX_BETA2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn adaptive_gamma_matrix_dim_scales_with_chol_speed_and_aligns_to_64() {
+        for (chol_1t, min_dim, max_dim) in [
+            (5.0, 1536, 1536),   // slow CPU clamped to 1536
+            (25.0, 1920, 2048),  // M1 Pro / modest 1T
+            (45.0, 2304, 2432),  // Xeon 6230R (~2368)
+            (82.0, 2816, 3008),  // AMD Zen 5 (~2880)
+            (250.0, 3584, 3584), // upper clamp
+        ] {
+            let np = adaptive_gamma_matrix_dim(chol_1t);
+            assert_eq!(np % 64, 0, "np={np} must be a multiple of 64");
+            assert!(
+                (min_dim..=max_dim).contains(&np),
+                "chol_1t={chol_1t} -> np={np} outside [{min_dim}, {max_dim}]"
+            );
+        }
+    }
+
+    #[test]
+    fn random_gather_permutation_is_full_period_bijection_across_128_mib() {
+        // Verify exact invertibility over the full 2^24 domain (guarantees a
+        // single Hamiltonian cycle of length 16,777,216 with zero short cycles).
+        for x in 0..RAND_GATHER_LEN {
+            let y = permute_24(x);
+            assert_eq!(inv_permute_24(y), x);
+        }
+        // Verify consecutive cycle hops jump across distinct 64-byte cache lines
+        // and span the entire 128 MiB address range.
+        let mut cur = permute_24(0);
+        let (mut same_line, mut min_idx, mut max_idx) = (0usize, usize::MAX, 0usize);
+        for step in 1..=10_000usize {
+            let nxt = permute_24(inv_permute_24(cur).wrapping_add(1));
+            assert_eq!(nxt, permute_24(step));
+            if (cur >> 3) == (nxt >> 3) {
+                same_line += 1;
+            }
+            min_idx = min_idx.min(nxt);
+            max_idx = max_idx.max(nxt);
+            cur = nxt;
+        }
+        assert!(same_line <= 2, "too many same-cacheline hops: {same_line}");
+        assert!(min_idx < 10_000 && max_idx > RAND_GATHER_LEN - 10_000);
+    }
+
+    #[test]
+    fn amd_zen5_defaults_produce_consistent_roofline_constants() {
+        let p =
+            HardwareProfile::from_measurements(82.0, 21.0, 0.73, 62.0, 12.0, 2100.0, 1.95, 53.0);
+        p.validate().unwrap();
+        assert!((p.chol_scaling_gamma - 0.73).abs() < 1e-12);
+        assert!((p.parallel_gamma - 0.73).abs() < 1e-12);
+        assert!(p.kappa_chol_peak > p.kappa_chol * 4.0);
+        assert!(p.kappa_mem > p.kappa_mem_rand);
+        assert!(p.omega_aug < REF_OMEGA_AUG);
     }
 }

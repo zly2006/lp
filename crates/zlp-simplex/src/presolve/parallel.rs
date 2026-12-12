@@ -3,6 +3,40 @@ use super::{
     exact_sum, expired, has_lb, has_ub, splitmix64,
 };
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Identity hasher for keys that are already `splitmix64`-mixed `u64` digests.
+#[derive(Default)]
+struct IdentityU64Hasher(u64);
+
+impl Hasher for IdentityU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(8) ^ b as u64;
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+type DigestMap<V> = HashMap<u64, V, BuildHasherDefault<IdentityU64Hasher>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParallelMatch {
+    Exact,
+    /// Support matches and values are approximately proportional, so the
+    /// reciprocal orientation `(candidate, rep)` may still have an exact scale.
+    NeedsReverse,
+    /// Different support or non-proportional values: reverse cannot match either.
+    Mismatch,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ParallelAxis {
@@ -82,32 +116,56 @@ impl Presolver {
         other: usize,
         alpha: f64,
         scratch: &mut [f64],
-    ) -> bool {
+    ) -> ParallelMatch {
         let rep = axis.support(self, keep);
         let candidate = axis.support(self, other);
         if candidate.len() != rep.len() || !(1e-6..=1e6).contains(&alpha.abs()) {
-            return false;
+            return ParallelMatch::Mismatch;
         }
+        let mut cost_inexact = false;
         if axis == ParallelAxis::Column
             && !exact_product(alpha, self.col_cost[keep], self.col_cost[other])
         {
-            return false;
+            let ck = self.col_cost[keep];
+            let co = self.col_cost[other];
+            let approx_ok = (alpha * ck - co).abs() <= 1e-11 * co.abs().max(1.0);
+            if !approx_ok {
+                return ParallelMatch::Mismatch;
+            }
+            cost_inexact = true;
         }
         for &e in rep {
             let entry = self.entries[e as usize];
             scratch[axis.coordinate(entry)] = entry.val;
         }
-        let matches = candidate.iter().all(|&e| {
+        let mut exact = !cost_inexact;
+        let mut mismatch = false;
+        for &e in candidate {
             let entry = self.entries[e as usize];
             let value = std::mem::take(&mut scratch[axis.coordinate(entry)]);
-            value != 0.0 && exact_product(alpha, value, entry.val)
-        });
-        if !matches {
+            if value == 0.0 {
+                mismatch = true;
+                break;
+            }
+            if !exact_product(alpha, value, entry.val) {
+                exact = false;
+                if (alpha * value - entry.val).abs() > 1e-11 * entry.val.abs().max(1.0) {
+                    mismatch = true;
+                    break;
+                }
+            }
+        }
+        if mismatch {
             for &e in rep {
                 scratch[axis.coordinate(self.entries[e as usize])] = 0.0;
             }
+            return ParallelMatch::Mismatch;
         }
-        matches
+        if exact {
+            ParallelMatch::Exact
+        } else {
+            ParallelMatch::NeedsReverse
+        }
     }
 
     pub(super) fn merge_parallel_rows(
@@ -216,13 +274,17 @@ impl Presolver {
         rep: (usize, f64),
         candidate: (usize, f64),
         scratch: &mut [f64],
+        work: &mut usize,
     ) -> (LoopOutcome, Option<(usize, f64)>) {
         // One orientation can have an exact scale or endpoint when the
         // reciprocal direction requires a nonrepresentable quotient.
-        for (keep, other) in [(rep, candidate), (candidate, rep)] {
+        for (idx, (keep, other)) in [(rep, candidate), (candidate, rep)].into_iter().enumerate() {
             let scale = other.1 / keep.1;
-            if !self.parallel_matches(axis, keep.0, other.0, scale, scratch) {
-                continue;
+            *work = work.saturating_add(axis.support(self, keep.0).len().saturating_mul(2));
+            match self.parallel_matches(axis, keep.0, other.0, scale, scratch) {
+                ParallelMatch::Exact => {}
+                ParallelMatch::NeedsReverse if idx == 0 => continue,
+                ParallelMatch::NeedsReverse | ParallelMatch::Mismatch => break,
             }
             let (out, merged) = match axis {
                 ParallelAxis::Row => self.merge_parallel_rows(keep.0, other.0, scale),
@@ -306,22 +368,34 @@ impl Presolver {
     }
 
     pub(super) fn run_parallel(&mut self, axis: ParallelAxis) -> (LoopOutcome, bool) {
-        let (count, dimension) = match axis {
-            ParallelAxis::Row => (self.num_row, self.num_col),
-            ParallelAxis::Column => (self.num_col, self.num_row),
+        let (count, dimension, active_count) = match axis {
+            ParallelAxis::Row => (self.num_row, self.num_col, self.active_rows),
+            ParallelAxis::Column => (self.num_col, self.num_row, self.active_cols),
         };
-        let mut supports = HashMap::new();
-        let mut normalized = HashMap::new();
+        let active_nnz = self.entries.len() - self.free_entries.len();
+        // Deterministic work budget prevents quadratic blowups when many dense
+        // rows or columns share an identical support hash.
+        let work_budget = active_nnz.saturating_mul(8).max(2_000_000);
+        let mut work = 0usize;
+        let mut supports: DigestMap<(usize, f64)> =
+            DigestMap::with_capacity_and_hasher(active_count, BuildHasherDefault::default());
+        let mut normalized: DigestMap<(usize, f64)> = DigestMap::default();
         let mut dominance_pairs = Vec::new();
         let mut scratch = Vec::new();
         let mut changed = false;
+        let min_len = if axis == ParallelAxis::Row { 2 } else { 1 };
         for i in 0..count {
             if i % 256 == 0 && expired(self.deadline) {
                 return (LoopOutcome::TimeLimit, changed);
             }
-            if axis.support(self, i).len() < if axis == ParallelAxis::Row { 2 } else { 1 } {
+            let sup_len = axis.support(self, i).len();
+            if sup_len < min_len {
                 continue;
             }
+            if work > work_budget {
+                break;
+            }
+            work = work.saturating_add(sup_len);
             let Some((hash, pivot)) = self.parallel_support(axis, i) else {
                 continue;
             };
@@ -331,7 +405,8 @@ impl Presolver {
                 continue;
             }
             scratch.resize(dimension, 0.0);
-            let (out, keep) = self.try_parallel_pair(axis, *first, candidate, &mut scratch);
+            let (out, keep) =
+                self.try_parallel_pair(axis, *first, candidate, &mut scratch, &mut work);
             if out != LoopOutcome::Continue {
                 return (out, changed);
             }
@@ -343,10 +418,12 @@ impl Presolver {
 
             // Normalize only a contested support. The second index also
             // finds compatible pairs hidden behind an unmergeable first box.
+            work = work.saturating_add(sup_len);
             let signature = self.parallel_signature(axis, i, pivot);
             let rep = normalized.entry(signature).or_insert(candidate);
             if rep.0 != i {
-                let (out, keep) = self.try_parallel_pair(axis, *rep, candidate, &mut scratch);
+                let (out, keep) =
+                    self.try_parallel_pair(axis, *rep, candidate, &mut scratch, &mut work);
                 if out != LoopOutcome::Continue {
                     return (out, changed);
                 }
@@ -367,10 +444,15 @@ impl Presolver {
             if expired(self.deadline) {
                 return (LoopOutcome::TimeLimit, changed);
             }
+            if work > work_budget {
+                break;
+            }
             if !self.row_active[source.0] || !self.row_active[target.0] {
                 continue;
             }
+            let rlen = self.row_entries[source.0].len();
             for (keep, other) in [(source, target), (target, source)] {
+                work = work.saturating_add(rlen.saturating_mul(2));
                 if self.row_dominates(keep.0, other.0, other.1 / keep.1, &mut scratch) {
                     self.delete_row(other.0);
                     self.stats.redundant_rows += 1;

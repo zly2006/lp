@@ -529,6 +529,17 @@ impl DualStall {
     }
 
     pub(crate) fn record(&mut self, iteration: usize, row: usize, stationary: bool, warm: bool) {
+        self.record_in_phase(iteration, row, stationary, warm, true);
+    }
+
+    pub(crate) fn record_in_phase(
+        &mut self,
+        iteration: usize,
+        row: usize,
+        stationary: bool,
+        warm: bool,
+        in_phase2: bool,
+    ) {
         if self.level == Self::MULTIPLIERS.len() {
             return;
         }
@@ -544,9 +555,13 @@ impl DualStall {
             }
             let shift = self.level.min(3);
             // A crossover vertex also merits a perturbation after a longer
-            // plateau across entirely distinct rows.
+            // plateau across entirely distinct rows. In Phase 2, cap long
+            // distinct-row zero-step chains (64 << shift) so degenerate LPs
+            // such as satellites2-40 perturb deterministically even before a
+            // single leaving row repeats.
             self.pending = (repeated && self.consecutive >= (8 << shift))
-                || (warm && self.consecutive >= (16 << shift));
+                || (warm && self.consecutive >= (16 << shift))
+                || (in_phase2 && self.consecutive >= (64 << shift));
             self.last_pivot[row] = iteration;
         } else {
             self.consecutive = 0;
@@ -1765,7 +1780,6 @@ fn solve_attempt_inner(
     let mut phase1_cleaned = false;
     let mut stall = DualStall::new(num_row);
     let mut plateau = WarmDualPlateau::default();
-    let policy = stall_bailout.unwrap_or_default();
     let mut window: Option<StallWindow> = None;
 
     macro_rules! refresh_primal {
@@ -2513,57 +2527,55 @@ fn solve_attempt_inner(
 
         // With Ax + s = 0 the working dual objective (apart from its constant
         // offset) is the sum of nonbasic reduced costs times their bound values.
-        // Sample only the endpoints, after any flips, shifts and recomputations.
-        if window
-            .as_ref()
-            .is_none_or(|prev| iterations - prev.iteration >= policy.min_pivots.max(1))
-            && StallWindow::observe(
-                &mut window,
-                &policy,
-                iterations,
-                t0.unwrap_or_else(Instant::now),
-                || {
-                    work_dual
-                        .iter()
-                        .zip(&nonbasic_val)
-                        .map(|(d, x)| d * x)
-                        .sum()
-                },
-                &mut prof,
-            )
-            && stall_bailout.is_some()
-        {
-            prof.stall_bailout = true;
-            break;
-        }
+        // Sample only when the outer Step-0 stall guard is enabled so normal
+        // `solve_lp` / `solve_dual_from_basis` execute zero wall-clock branches.
+        if let Some(policy) = stall_bailout.as_ref() {
+            if window
+                .as_ref()
+                .is_none_or(|prev| iterations - prev.iteration >= policy.min_pivots.max(1))
+                && StallWindow::observe(
+                    &mut window,
+                    policy,
+                    iterations,
+                    t0.unwrap_or_else(Instant::now),
+                    || {
+                        work_dual
+                            .iter()
+                            .zip(&nonbasic_val)
+                            .map(|(d, x)| d * x)
+                            .sum()
+                    },
+                    &mut prof,
+                )
+            {
+                prof.stall_bailout = true;
+                break;
+            }
 
-        // Online hyper-sparse Simplex micro-probe (#5): once past initial LU setup
-        // (>= 250 pivots and >= 0.15s), measure real observed pivot throughput R_obs
-        // and BTRAN density to calibrate total Simplex wall time online, and bail out
-        // early if a non-hypersparse LP is projecting >1.8x slower than Step-0 IPM.
-        if policy.online_est_pivots > 0.0
-            && iterations >= 250
-            && (iterations & 127) == 0
-            && stall_bailout.is_some()
-        {
-            let elapsed = t_all.elapsed().as_secs_f64();
-            if elapsed >= 0.15 {
-                let pivot_secs = (elapsed - prof.setup_secs).max(0.02);
-                let rate = (iterations as f64) / pivot_secs;
-                let est_total = prof.setup_secs + policy.online_est_pivots / rate.max(1e-3);
-                if prof.online_calibrated_secs == 0.0 {
-                    prof.online_calibrated_secs = est_total;
-                    prof.observed_btran_density = history_density_btran;
-                }
-                if policy.online_ipm_price_secs > 0.0
-                    && elapsed >= 0.30
-                    && history_density_btran > 0.03
-                    && est_total > 1.8 * policy.online_ipm_price_secs
-                {
-                    prof.online_calibrated_secs = est_total;
-                    prof.observed_btran_density = history_density_btran;
-                    prof.stall_bailout = true;
-                    break;
+            // Online hyper-sparse Simplex micro-probe (#5): once past initial LU setup
+            // (>= 250 pivots and >= 0.15s), measure real observed pivot throughput R_obs
+            // and BTRAN density to calibrate total Simplex wall time online, and bail out
+            // early if a non-hypersparse LP is projecting >1.8x slower than Step-0 IPM.
+            if policy.online_est_pivots > 0.0 && iterations >= 250 && (iterations & 127) == 0 {
+                let elapsed = t_all.elapsed().as_secs_f64();
+                if elapsed >= 0.15 {
+                    let pivot_secs = (elapsed - prof.setup_secs).max(0.02);
+                    let rate = (iterations as f64) / pivot_secs;
+                    let est_total = prof.setup_secs + policy.online_est_pivots / rate.max(1e-3);
+                    if prof.online_calibrated_secs == 0.0 {
+                        prof.online_calibrated_secs = est_total;
+                        prof.observed_btran_density = history_density_btran;
+                    }
+                    if policy.online_ipm_price_secs > 0.0
+                        && elapsed >= 0.30
+                        && history_density_btran > 0.03
+                        && est_total > 1.8 * policy.online_ipm_price_secs
+                    {
+                        prof.online_calibrated_secs = est_total;
+                        prof.observed_btran_density = history_density_btran;
+                        prof.stall_bailout = true;
+                        break;
+                    }
                 }
             }
         }
@@ -2978,7 +2990,7 @@ fn solve_attempt_inner(
         // each preceding BFRT flip reduces the remaining violation.
         let stationary = theta_dual.abs() * dual_row.work_delta.max(1.0) <= opts.dual_tol;
         prof.degenerate_pivots += usize::from(stationary);
-        stall.record(iterations, row_out, stationary, warm.is_some());
+        stall.record_in_phase(iterations, row_out, stationary, warm.is_some(), phase == 2);
 
         let ft_failed = factor
             .update_precomputed(&aq_mid, &btran_u_ep, row_out)
@@ -3058,7 +3070,8 @@ fn solve_attempt_inner(
         start.basis.nonbasic_move = nonbasic_move;
     }
     result.profile.observed_btran_density = history_density_btran;
-    if result.profile.online_calibrated_secs == 0.0
+    if let Some(policy) = stall_bailout.as_ref()
+        && result.profile.online_calibrated_secs == 0.0
         && policy.online_est_pivots > 0.0
         && iterations >= 10
     {
@@ -5769,5 +5782,38 @@ mod tests {
         );
         let (_, bad_ok) = original_primal_certificate(&lp_bal, &[1.0 + 1e-5, 1.0], CERTIFICATE_TOL);
         assert!(!bad_ok, "1e3 residual on 1e8 balance row must be rejected");
+    }
+
+    #[test]
+    fn phase2_long_distinct_row_zero_step_chain_triggers_perturbation_cap() {
+        // Phase 2 distinct-row zero-step chain (no repeated row) triggers
+        // perturbation at 64 consecutive pivots (level 0), while Phase 1
+        // without row repeats does not trigger early.
+        let mut p1 = DualStall::new(200);
+        for i in 1..=128 {
+            p1.record_in_phase(i, i, true, false, false);
+            assert_eq!(
+                p1.take_multiplier(),
+                None,
+                "cold Phase 1 without row repeats should not perturb at iter {i}"
+            );
+        }
+
+        let mut p2 = DualStall::new(300);
+        for i in 1..64 {
+            p2.record_in_phase(i, i, true, false, true);
+            assert_eq!(p2.take_multiplier(), None);
+        }
+        p2.record_in_phase(64, 64, true, false, true);
+        assert_eq!(p2.take_multiplier(), Some(5.0));
+        assert_eq!(p2.take_multiplier(), None);
+
+        // At level 1 (shift = 1), consecutive distinct-row cap scales to 128.
+        for i in 65..192 {
+            p2.record_in_phase(i, i, true, false, true);
+            assert_eq!(p2.take_multiplier(), None);
+        }
+        p2.record_in_phase(192, 192, true, false, true);
+        assert_eq!(p2.take_multiplier(), Some(50.0));
     }
 }

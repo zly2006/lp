@@ -1,7 +1,43 @@
 use super::{INF_THRESH, Instant, exact_product, expired, splitmix64};
 use crate::mps::LpModel;
 use std::collections::{HashMap, VecDeque};
-use std::hash::Hash;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        splitmix64(self.0)
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517cc1b727220a95;
+        let mut h = self.0;
+        let mut b = bytes;
+        while b.len() >= 8 {
+            let w = u64::from_ne_bytes(b[..8].try_into().unwrap());
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+            b = &b[8..];
+        }
+        for &byte in b {
+            h = (h.rotate_left(5) ^ byte as u64).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        const K: u64 = 0x517cc1b727220a95;
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(K);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 struct RowCsr {
     start: Vec<usize>,
@@ -58,9 +94,10 @@ struct Partition {
 
 impl Partition {
     fn new<K: Eq + Hash>(keys: impl Iterator<Item = K>, deadline: Option<Instant>) -> Option<Self> {
-        let mut seen = HashMap::new();
+        let hint = keys.size_hint().0;
+        let mut seen = FastHashMap::default();
         let mut representatives = Vec::new();
-        let mut colors = Vec::with_capacity(keys.size_hint().0);
+        let mut colors = Vec::with_capacity(hint);
         for (node, key) in keys.enumerate() {
             if node % 1024 == 0 && expired(deadline) {
                 return None;
@@ -92,17 +129,24 @@ pub(super) fn fold(model: &LpModel, deadline: Option<Instant>) -> Option<FoldedM
     if expired(deadline) {
         return None;
     }
-    let rows = Partition::new(
-        model
-            .row_lb
-            .iter()
-            .zip(&model.row_ub)
-            .map(|(&lb, &ub)| (lb.to_bits(), ub.to_bits())),
-        deadline,
-    )?;
+    let nnz = model.a_value.len();
+    // Skip equitable folding on large dense matrices where refinement
+    // pushes and sorts millions of dense edge signatures before failing.
+    if nnz > 500_000 {
+        let avg_row_deg = nnz / model.num_row.max(1);
+        let avg_col_deg = nnz / model.num_col.max(1);
+        if model.num_row < 2000 || avg_row_deg > 128 || avg_col_deg > 128 {
+            return None;
+        }
+    }
+    // Partition columns first (including exact column degree, which every
+    // equitable partition preserves) so non-symmetric models bail out before
+    // partitioning rows or constructing RowCsr.
+    let max_columns = model.num_col * 3 / 4;
     let columns = Partition::new(
         (0..model.num_col).map(|c| {
             (
+                model.a_start[c + 1] - model.a_start[c],
                 model.col_lb[c].to_bits(),
                 model.col_ub[c].to_bits(),
                 model.col_cost[c].to_bits(),
@@ -111,10 +155,17 @@ pub(super) fn fold(model: &LpModel, deadline: Option<Instant>) -> Option<FoldedM
         }),
         deadline,
     )?;
-    let max_columns = model.num_col * 3 / 4;
     if columns.count() > max_columns {
         return None;
     }
+    let rows = Partition::new(
+        model
+            .row_lb
+            .iter()
+            .zip(&model.row_ub)
+            .map(|(&lb, &ub)| (lb.to_bits(), ub.to_bits())),
+        deadline,
+    )?;
 
     let row_entries = RowCsr::from_model(model, deadline)?;
 
@@ -151,6 +202,10 @@ fn refine(
     let mut sig_hash2 = vec![0u64; color.len()];
     let mut touched = Vec::new();
     let mut new_groups = Vec::new();
+    // Deterministic linear work cap so non-foldable large graphs abort early
+    // instead of spending O(nnz log n) sorting multiset signatures.
+    let work_budget = model.a_value.len().saturating_mul(8).max(2_000_000);
+    let mut work = 0usize;
 
     while let Some(splitter) = pending.pop_front() {
         if expired(deadline) {
@@ -173,6 +228,10 @@ fn refine(
             if node < model.num_row {
                 let beg = row_entries.start[node];
                 let end = row_entries.start[node + 1];
+                work = work.saturating_add(end - beg);
+                if work > work_budget {
+                    return None;
+                }
                 for p in beg..end {
                     add_edge(
                         model.num_row + row_entries.col[p] as usize,
@@ -181,7 +240,13 @@ fn refine(
                 }
             } else {
                 let c = node - model.num_row;
-                for k in model.a_start[c]..model.a_start[c + 1] {
+                let beg = model.a_start[c];
+                let end = model.a_start[c + 1];
+                work = work.saturating_add(end - beg);
+                if work > work_budget {
+                    return None;
+                }
+                for k in beg..end {
                     add_edge(model.a_index[k], model.a_value[k]);
                 }
             }
@@ -218,6 +283,10 @@ fn refine(
                 let bucket = &mut touched[bstart..bstart + blen];
                 for (i, &node) in bucket.iter().enumerate() {
                     if i % 256 == 0 && expired(deadline) {
+                        return None;
+                    }
+                    work = work.saturating_add(signatures[node].len());
+                    if work > work_budget {
                         return None;
                     }
                     signatures[node].sort_unstable();

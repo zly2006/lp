@@ -146,7 +146,11 @@ impl PresolveContext for Presolver {
         if round > 0 {
             // Revisit optional local proofs on the smaller matrix. Each
             // round still has a linear coefficient-visit budget.
-            self.substitution_scan_budget = before.active_nnz.saturating_mul(4);
+            self.substitution_scan_budget = if before.active_nnz > 1_000_000 {
+                before.active_nnz.saturating_mul(4).min(8_000_000)
+            } else {
+                before.active_nnz.saturating_mul(4)
+            };
         }
     }
 

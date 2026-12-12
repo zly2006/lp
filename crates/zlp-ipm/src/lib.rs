@@ -608,6 +608,11 @@ pub fn solve_simplex_with_dual(
     solve_simplex_with_stall_policy(lp, opts, ctl, None)
 }
 
+/// Deterministic iteration allowance for the initial simplex attempt before
+/// falling back to batched incremental dual simplex when a raw cancel flag
+/// is passed without thread-local simplex cancellation active.
+const SIMPLEX_INITIAL_ITER_SLICE: usize = 256;
+
 /// As above, optionally yielding to the auto router on a measured dual stall.
 pub fn solve_simplex_with_stall_policy(
     lp: &LpModel,
@@ -621,7 +626,7 @@ pub fn solve_simplex_with_stall_policy(
         lp,
         opts,
         ctl,
-        Duration::from_millis(25),
+        SIMPLEX_INITIAL_ITER_SLICE,
         policy,
         &mut dual,
     );
@@ -644,7 +649,7 @@ fn solve_simplex_controlled_with_slice(
     lp: &LpModel,
     opts: &DualSimplexOptions,
     ctl: &Control<'_>,
-    initial_budget: Duration,
+    initial_iter_slice: usize,
     policy: Option<StallBailoutOptions>,
     certified_dual: &mut Option<Vec<f64>>,
 ) -> LpSolution {
@@ -673,26 +678,25 @@ fn solve_simplex_controlled_with_slice(
     let start = Instant::now();
     let deadline = local.deadline;
     let expired = || ctl.is_stopped() || deadline.is_some_and(|e| Instant::now() >= e);
-    let slice = Instant::now() + initial_budget;
-    local.deadline = Some(deadline.map_or(slice, |e| e.min(slice)));
-    let initial = solve_checked(
-        &local,
-        &Control {
-            deadline: local.deadline,
-            ..*ctl
-        },
-    );
-    if expired() {
-        return stopped_result(LpStatus::TimeLimit, initial.iterations);
-    }
-    if initial.status != LpStatus::TimeLimit
-        && !(initial.status == LpStatus::NumericalError
-            && local.deadline.is_some_and(|e| Instant::now() >= e))
-    {
-        return initial;
+    let mut iters = 0usize;
+    if initial_iter_slice > 0 {
+        local.max_iter = opts.max_iter.min(initial_iter_slice);
+        let initial = solve_checked(
+            &local,
+            &Control {
+                deadline: local.deadline,
+                ..*ctl
+            },
+        );
+        if expired() {
+            return stopped_result(LpStatus::TimeLimit, initial.iterations);
+        }
+        if initial.status != LpStatus::MaxIterations || initial.iterations >= opts.max_iter {
+            return initial;
+        }
+        iters = initial.iterations;
     }
     use zlp_simplex::incremental::{IncLpStatus, IncrementalDualSimplex};
-    let mut iters = initial.iterations;
     if iters >= opts.max_iter {
         return stopped_result(LpStatus::MaxIterations, iters);
     }
@@ -858,7 +862,7 @@ mod tests {
                     lp,
                     &Default::default(),
                     &control,
-                    Duration::ZERO,
+                    0,
                     None,
                     &mut None,
                 ),
@@ -1416,7 +1420,7 @@ mod tests {
             &lp,
             &DualSimplexOptions::default(),
             &ctl,
-            Duration::ZERO,
+            0,
             None,
             &mut None,
         );
@@ -1428,8 +1432,7 @@ mod tests {
             max_iter: 1,
             ..Default::default()
         };
-        let res =
-            solve_simplex_controlled_with_slice(&lp, &opts, &ctl, Duration::ZERO, None, &mut None);
+        let res = solve_simplex_controlled_with_slice(&lp, &opts, &ctl, 0, None, &mut None);
         assert_eq!(res.status, LpStatus::MaxIterations);
         assert_eq!(res.iterations, 1);
     }

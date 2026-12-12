@@ -11,16 +11,20 @@ use zlp::solver::{
 
 fn print_usage() {
     println!(
-        "Usage:\n\
+        "{}\n\n\
+         Usage:\n\
          \x20 zlp <mps-file> [--method auto|dual|primal|ipm|concurrent] [--threads N]\n\
          \x20                [--nopresolve] [--noscale] [--maxiter|--max-iter N]\n\
          \x20                [--time-limit|--tl <secs>] [--hw-profile <path>]\n\
-         \x20 zlp --calibrate [--save] [--save-hw-profile <path>]\n\n\
+         \x20 zlp --calibrate [--save] [--save-hw-profile <path>]\n\
+         \x20 zlp --version | -V\n\n\
          Hardware calibration:\n\
          \x20 --calibrate                 Run built-in ~1.5s hardware micro-benchmarks\n\
          \x20 --save                      Save calibrated profile to ~/.config/zlp/hw_profile.json\n\
          \x20 --save-hw-profile <path>    Save calibrated profile to a custom JSON path\n\
-         \x20 --hw-profile <path>         Load hardware profile (or set ZLP_HW_PROFILE)"
+         \x20 --hw-profile <path>         Load hardware profile (or set ZLP_HW_PROFILE)\n\
+         \x20 --version, -V               Print solver version and Git commit hash",
+        zlp::VERSION_LINE
     );
 }
 
@@ -67,6 +71,10 @@ fn main() {
     }
     if matches!(args[1].as_str(), "--help" | "-h") {
         print_usage();
+        return;
+    }
+    if matches!(args[1].as_str(), "--version" | "-V") {
+        println!("{}", zlp::VERSION_LINE);
         return;
     }
     if args[1] == "--calibrate" {

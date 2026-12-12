@@ -3,7 +3,7 @@
 //! verification, and original-space recovery.
 
 use crate::calibrate::active_hw_profile;
-use crate::portfolio::{LpArm, global_lp_portfolio, run_in_cached_pool};
+use crate::portfolio::{AdaptivePortfolio, LpArm, global_lp_portfolio, run_in_cached_pool};
 use std::env;
 use std::sync::{
     Arc,
@@ -45,6 +45,10 @@ pub struct SolveOptions {
     pub simplex: DualSimplexOptions,
     pub enable_presolve: bool,
     pub threads: usize,
+    /// Optional cooperative cancellation flag shared with an enclosing solver (e.g. MIP/LNS).
+    pub cancel: Option<Arc<AtomicBool>>,
+    /// Optional hard memory budget in bytes (defaults to host-aware RAM admission).
+    pub max_bytes: Option<usize>,
 }
 
 impl Default for SolveOptions {
@@ -57,6 +61,8 @@ impl Default for SolveOptions {
             },
             enable_presolve: true,
             threads: 1,
+            cancel: None,
+            max_bytes: None,
         }
     }
 }
@@ -65,27 +71,263 @@ impl Default for SolveOptions {
 #[derive(Debug)]
 pub struct SolveOutcome {
     pub result: SolveResult,
+    /// Unscaled original-space row dual multipliers when available.
+    pub row_dual: Option<Vec<f64>>,
+    /// Rigorous weak-duality certified lower bound in original objective units when available.
+    pub certified_dual_bound: Option<f64>,
     pub presolve_stats: Option<PresolveStats>,
     pub presolve_secs: f64,
     pub postsolve_secs: f64,
 }
 
+/// Rigorous weak-duality lower bound for `min c^T x + obj_offset` subject to
+/// `row_lb <= A x <= row_ub`, `col_lb <= x <= col_ub`. Valid for ANY finite
+/// approximate `raw_row_dual` once unsupported one-sided row signs are clamped.
+pub fn certified_weak_dual_bound(lp: &LpModel, raw_row_dual: &[f64]) -> f64 {
+    if raw_row_dual.len() != lp.num_row {
+        return f64::NEG_INFINITY;
+    }
+    let big = zlp_simplex::dual_row::INF * 0.5;
+    let mut y = vec![0.0f64; lp.num_row];
+    let mut dual_val = lp.obj_offset;
+    for r in 0..lp.num_row {
+        let mut yr = raw_row_dual[r];
+        if !yr.is_finite() {
+            return f64::NEG_INFINITY;
+        }
+        if yr > 0.0 {
+            if lp.row_lb[r] <= -big {
+                yr = 0.0;
+            } else {
+                dual_val += yr * lp.row_lb[r];
+            }
+        } else if yr < 0.0 {
+            if lp.row_ub[r] >= big {
+                yr = 0.0;
+            } else {
+                dual_val += yr * lp.row_ub[r];
+            }
+        }
+        y[r] = yr;
+    }
+    for j in 0..lp.num_col {
+        let mut aty = 0.0f64;
+        for k in lp.a_start[j]..lp.a_start[j + 1] {
+            aty += lp.a_value[k] * y[lp.a_index[k]];
+        }
+        let rc = lp.col_cost[j] - aty;
+        if rc > 0.0 {
+            if lp.col_lb[j] <= -big {
+                return f64::NEG_INFINITY;
+            }
+            dual_val += rc * lp.col_lb[j];
+        } else if rc < 0.0 {
+            if lp.col_ub[j] >= big {
+                return f64::NEG_INFINITY;
+            }
+            dual_val += rc * lp.col_ub[j];
+        }
+    }
+    if dual_val.is_finite() {
+        dual_val
+    } else {
+        f64::NEG_INFINITY
+    }
+}
+
+/// Options for [`solve_barrier_only`]: multi-threaded Barrier IPM without crossover,
+/// designed for MIP root relaxations, LNS/dive LPs, and weak-duality bound certification.
+#[derive(Clone, Debug)]
+pub struct BarrierOnlyOptions {
+    pub ipm: IpmOptions,
+    pub enable_presolve: bool,
+    pub enable_scaling: bool,
+    pub threads: usize,
+    pub deadline: Option<Instant>,
+    pub cancel: Option<Arc<AtomicBool>>,
+    pub max_bytes: Option<usize>,
+}
+
+impl Default for BarrierOnlyOptions {
+    fn default() -> Self {
+        Self {
+            ipm: IpmOptions {
+                run_crossover: false,
+                ..Default::default()
+            },
+            enable_presolve: true,
+            enable_scaling: true,
+            threads: 1,
+            deadline: None,
+            cancel: None,
+            max_bytes: None,
+        }
+    }
+}
+
+/// Structured output returned by [`solve_barrier_only`].
+#[derive(Debug)]
+pub struct BarrierOnlyOutcome {
+    pub status: BarrierStatus,
+    pub col_value: Vec<f64>,
+    pub row_dual: Vec<f64>,
+    pub primal_obj: f64,
+    pub certified_dual_bound: f64,
+    pub primal_residual: f64,
+    pub dual_residual: f64,
+    pub rel_gap: f64,
+    pub iterations: usize,
+}
+
+/// Run multi-threaded Barrier IPM without crossover (with optional presolve,
+/// automatic `NormalEquations -> Augmented` fallback, postsolve primal/dual recovery,
+/// and rigorous weak-duality lower bound certification).
+pub fn solve_barrier_only(orig: &LpModel, opts: &BarrierOnlyOptions) -> Option<BarrierOnlyOutcome> {
+    let now = Instant::now();
+    if opts.deadline.is_some_and(|dl| now >= dl)
+        || opts
+            .cancel
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Relaxed))
+    {
+        return None;
+    }
+    let pre = if opts.enable_presolve {
+        presolve_with_deadline(orig, Some(presolve_deadline(opts.deadline, now)))
+    } else {
+        None
+    };
+    let (red, postsolve) = match &pre {
+        Some(p) => match p.status {
+            PresolveStatus::Infeasible | PresolveStatus::Unbounded => return None,
+            PresolveStatus::EmptyOptimal => {
+                let x = p.postsolve.recover_primal(&[]);
+                let primal_obj = orig.obj_offset
+                    + orig
+                        .col_cost
+                        .iter()
+                        .zip(&x)
+                        .map(|(&c, &v)| c * v)
+                        .sum::<f64>();
+                let y = vec![0.0; orig.num_row];
+                let cert = p.reduced_model.obj_offset;
+                return Some(BarrierOnlyOutcome {
+                    status: BarrierStatus::OptimalInterior,
+                    col_value: x,
+                    row_dual: y,
+                    primal_obj,
+                    certified_dual_bound: cert,
+                    primal_residual: 0.0,
+                    dual_residual: 0.0,
+                    rel_gap: 0.0,
+                    iterations: 0,
+                });
+            }
+            PresolveStatus::Reduced => (&p.reduced_model, Some(&p.postsolve)),
+        },
+        None => (orig, None),
+    };
+
+    let host_ctl = Control::default_for_host();
+    let threads = opts.threads.max(1);
+    let ctl = Control {
+        deadline: opts.deadline,
+        cancel: opts.cancel.as_deref(),
+        threads,
+        max_bytes: opts.max_bytes.unwrap_or(host_ctl.max_bytes),
+    };
+    let mut ipm_opts = opts.ipm.clone();
+    ipm_opts.run_crossover = false;
+
+    let (prepared, exit) = run_in_cached_pool(threads, || {
+        let prepared = PreparedForm::prepare(red, opts.enable_scaling, &ctl).ok()?;
+        let probed = match probe_kkt_plan(prepared.form(), &ipm_opts.kkt, &ctl) {
+            Ok(p) => p,
+            Err(_) if ipm_opts.kkt.formulation == KktFormulation::NormalEquations => {
+                ipm_opts.kkt.formulation = KktFormulation::Auto;
+                probe_kkt_plan(prepared.form(), &ipm_opts.kkt, &ctl).ok()?
+            }
+            Err(_) => return None,
+        };
+        let was_aug = probed.summary.selected_augmented;
+        let mut exit = {
+            let mut solver =
+                zlp_ipm::kkt::materialize_kkt(prepared.form(), &ipm_opts.kkt, &ctl, probed).ok()?;
+            zlp_ipm::barrier::run_barrier(prepared.form(), &mut *solver, &ipm_opts, &ctl)
+        };
+        if exit.status == BarrierStatus::NumericalError
+            && !ctl.is_stopped()
+            && !was_aug
+            && (exit.primal_residual > 1e-4 || exit.dual_residual > 1e-4 || exit.rel_gap > 1e-3)
+        {
+            let mut aug_opts = ipm_opts.clone();
+            aug_opts.kkt.formulation = KktFormulation::Augmented;
+            if let Ok(aug_probed) = probe_kkt_plan(prepared.form(), &aug_opts.kkt, &ctl)
+                && let Ok(mut aug_solver) =
+                    zlp_ipm::kkt::materialize_kkt(prepared.form(), &aug_opts.kkt, &ctl, aug_probed)
+            {
+                exit = zlp_ipm::barrier::run_barrier(
+                    prepared.form(),
+                    &mut *aug_solver,
+                    &aug_opts,
+                    &ctl,
+                );
+            }
+        }
+        Some((prepared, exit))
+    })?;
+
+    let seed = prepared.crossover_seed(&exit);
+    let x_red = &seed.primal[..red.num_col];
+    let y_red = &seed.row_dual;
+    let cert_red = certified_weak_dual_bound(red, y_red);
+    let (col_value, row_dual, certified_dual_bound) = match postsolve {
+        Some(ps) => {
+            let x = ps.recover_primal(x_red);
+            let (y, _) = ps.recover_dual(red, x_red, y_red);
+            let cert_orig = certified_weak_dual_bound(orig, &y);
+            (x, y, cert_orig.max(cert_red))
+        }
+        None => (x_red.to_vec(), y_red.to_vec(), cert_red),
+    };
+    let primal_obj = orig.obj_offset
+        + orig
+            .col_cost
+            .iter()
+            .zip(&col_value)
+            .map(|(&c, &v)| c * v)
+            .sum::<f64>();
+    Some(BarrierOnlyOutcome {
+        status: exit.status,
+        col_value,
+        row_dual,
+        primal_obj,
+        certified_dual_bound,
+        primal_residual: exit.primal_residual,
+        dual_residual: exit.dual_residual,
+        rel_gap: exit.rel_gap,
+        iterations: exit.iterations,
+    })
+}
+
 /// High-level entry point for solving an [`LpModel`] using the full `zlp`
 /// pipeline (presolve, Step-0 Roofline routing, parallel portfolio, postsolve).
 pub fn solve_model(orig: &LpModel, opts: &SolveOptions) -> SolveOutcome {
-    let (result, presolve_stats, presolve_secs, postsolve_secs) =
-        solve_model_with_method_and_threads(
+    let run = || {
+        solve_model_controlled(
             orig,
             &opts.simplex,
             opts.enable_presolve,
             opts.method,
             opts.threads,
-        );
-    SolveOutcome {
-        result,
-        presolve_stats,
-        presolve_secs,
-        postsolve_secs,
+            opts.cancel.as_deref(),
+            opts.max_bytes,
+        )
+    };
+    if opts.cancel.is_some() {
+        with_cancel_flag(opts.cancel.clone(), run)
+    } else {
+        run()
     }
 }
 
@@ -317,6 +559,141 @@ fn solve_once(
     }
 }
 
+/// Fast deterministic check (`O(min(nnz, 65_536))`) for severe matrix or cost
+/// dynamic range (`>= 1e7`) where an unscaled Dual Simplex worker (`DualAlt`)
+/// provides real diversification value alongside equilibrated Dual Simplex.
+fn is_badly_scaled_lp(lp: &LpModel) -> bool {
+    let nnz = lp.a_value.len();
+    if nnz > 0 {
+        let step = (nnz / 65_536).max(1);
+        let (mut min_a, mut max_a) = (f64::INFINITY, 0.0_f64);
+        let mut k = 0;
+        while k < nnz {
+            let v = lp.a_value[k].abs();
+            if v > 0.0 && v.is_finite() {
+                min_a = min_a.min(v);
+                max_a = max_a.max(v);
+            }
+            k += step;
+        }
+        if min_a.is_finite() && max_a / min_a >= 1.0e7 {
+            return true;
+        }
+    }
+    let n = lp.col_cost.len();
+    if n > 0 {
+        let step = (n / 32_768).max(1);
+        let (mut min_c, mut max_c) = (f64::INFINITY, 0.0_f64);
+        let mut j = 0;
+        while j < n {
+            let v = lp.col_cost[j].abs();
+            if v > 0.0 && v.is_finite() {
+                min_c = min_c.min(v);
+                max_c = max_c.max(v);
+            }
+            j += step;
+        }
+        if min_c.is_finite() && max_c / min_c >= 1.0e7 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Concrete worker split and memory partition for [`solve_auto_parallel`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ParallelPortfolioPlan {
+    round: usize,
+    use_dual: bool,
+    use_primal: bool,
+    use_dual_alt: bool,
+    ipm_threads: usize,
+    simplex_budget: usize,
+    ipm_budget: usize,
+}
+
+fn plan_parallel_portfolio(
+    portfolio: &AdaptivePortfolio<{ LpArm::COUNT }>,
+    threads: usize,
+    max_bytes: usize,
+    num_row: usize,
+    plan: &AutoPlan,
+    ill_scaled: bool,
+) -> ParallelPortfolioPlan {
+    let round = portfolio.next_round();
+    let simplex_budget = plan.simplex_bytes.max(max_bytes / 4).min(max_bytes / 2);
+    let can_primal = threads >= 8
+        && plan.simplex_bytes <= max_bytes / 4
+        && max_bytes.saturating_sub(simplex_budget.saturating_mul(2)) >= plan.ipm_bytes;
+    let dual_alt_mem_ok = can_primal
+        && num_row <= 250_000
+        && max_bytes.saturating_sub(simplex_budget.saturating_mul(3)) >= plan.ipm_bytes;
+
+    // On repeated solves (e.g. MIP/LNS node LP streams), let DualAlt enter at
+    // 14-17T if Simplex arms have been outperforming ParallelIpm in history.
+    let rewards = portfolio.rewards();
+    let simplex_reward = rewards[LpArm::DualSimplex as usize]
+        + rewards[LpArm::PrimalSimplex as usize]
+        + rewards[LpArm::DualSimplexAlt as usize];
+    let ipm_reward = rewards[LpArm::ParallelIpm as usize];
+    let portfolio_boosts_dual_alt =
+        round > 1 && (rewards[LpArm::DualSimplexAlt as usize] > 0.0 || simplex_reward > ipm_reward);
+
+    // At 16T, spawning unscaled DualAlt on well-scaled LPs steals a core and
+    // L3/DRAM bandwidth from Parallel IPM (13T vs 14T) with minimal win rate.
+    // Restrict DualAlt to >=18T, badly scaled models, or Simplex-favored streams.
+    let can_dual_alt = dual_alt_mem_ok
+        && (threads >= 18 || (threads >= 14 && (ill_scaled || portfolio_boosts_dual_alt)));
+
+    let mut mins = [0usize; LpArm::COUNT];
+    let mut caps = [0usize; LpArm::COUNT];
+    let mut boosts = [0.0_f64; LpArm::COUNT];
+
+    mins[LpArm::DualSimplex as usize] = 1;
+    caps[LpArm::DualSimplex as usize] = 1;
+
+    if can_primal {
+        // Single-shot CLI guarantees Primal at >=8T; repeated solves allow the
+        // adaptive portfolio to reclaim Primal's core for IPM when IPM dominates.
+        mins[LpArm::PrimalSimplex as usize] = usize::from(round == 1);
+        caps[LpArm::PrimalSimplex as usize] = 1;
+    }
+
+    mins[LpArm::ParallelIpm as usize] = 1;
+    caps[LpArm::ParallelIpm as usize] = threads.saturating_sub(1).max(1);
+    if plan.use_ipm {
+        boosts[LpArm::ParallelIpm as usize] += 0.25;
+    }
+
+    if can_dual_alt {
+        caps[LpArm::DualSimplexAlt as usize] = 1;
+        if ill_scaled {
+            boosts[LpArm::DualSimplexAlt as usize] += 0.30;
+        }
+    }
+
+    let slots = portfolio.allocate(round, threads, &mins, &caps, &boosts);
+    let use_dual = slots[LpArm::DualSimplex as usize] > 0;
+    let use_primal = slots[LpArm::PrimalSimplex as usize] > 0;
+    let use_dual_alt = slots[LpArm::DualSimplexAlt as usize] > 0;
+    let simplex_workers =
+        usize::from(use_dual) + usize::from(use_primal) + usize::from(use_dual_alt);
+    let ipm_threads = slots[LpArm::ParallelIpm as usize]
+        .max(threads.saturating_sub(simplex_workers))
+        .max(1);
+    let ipm_budget = max_bytes.saturating_sub(simplex_budget.saturating_mul(simplex_workers));
+
+    ParallelPortfolioPlan {
+        round,
+        use_dual,
+        use_primal,
+        use_dual_alt,
+        ipm_threads,
+        simplex_budget,
+        ipm_budget,
+    }
+}
+
 fn solve_auto_parallel(
     lp: &LpModel,
     opts: &DualSimplexOptions,
@@ -329,31 +706,15 @@ fn solve_auto_parallel(
     if ctl.is_stopped() {
         return SolveAttempt::without_ipm((terminal_result(LpStatus::TimeLimit), None));
     }
-    let simplex_budget = plan
-        .simplex_bytes
-        .max(ctl.max_bytes / 4)
-        .min(ctl.max_bytes / 2);
-    let can_primal = threads >= 8
-        && plan.simplex_bytes <= ctl.max_bytes / 4
-        && ctl
-            .max_bytes
-            .saturating_sub(simplex_budget.saturating_mul(2))
-            >= plan.ipm_bytes;
-    // At >=14 threads, add a diversified Dual Simplex worker (alternate scaling)
-    // when memory allows so degenerate/ill-scaled LPs never trap a single path,
-    // while keeping 11-17 threads dedicated to SupernodalEtree Parallel IPM.
-    let can_dual_alt = can_primal
-        && threads >= 14
-        && lp.num_row <= 250_000
-        && ctl
-            .max_bytes
-            .saturating_sub(simplex_budget.saturating_mul(3))
-            >= plan.ipm_bytes;
-    let simplex_workers = 1 + usize::from(can_primal) + usize::from(can_dual_alt);
-    let ipm_threads = threads.saturating_sub(simplex_workers).max(1);
-    let ipm_budget = ctl
-        .max_bytes
-        .saturating_sub(simplex_budget.saturating_mul(simplex_workers));
+    let ill_scaled = is_badly_scaled_lp(lp);
+    let par_plan = {
+        let guard = global_lp_portfolio()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        plan_parallel_portfolio(&guard, threads, ctl.max_bytes, lp.num_row, plan, ill_scaled)
+    };
+    let simplex_budget = par_plan.simplex_budget;
+    let ipm_budget = par_plan.ipm_budget;
     let cancel = Arc::new(AtomicBool::new(false));
 
     enum Worker {
@@ -363,15 +724,17 @@ fn solve_auto_parallel(
         Ipm(usize),
     }
 
-    let mut workers = Vec::with_capacity(simplex_workers + 1);
-    workers.push(Worker::Dual);
-    if can_primal {
+    let mut workers = Vec::with_capacity(LpArm::COUNT);
+    if par_plan.use_dual {
+        workers.push(Worker::Dual);
+    }
+    if par_plan.use_primal {
         workers.push(Worker::Primal);
     }
-    if can_dual_alt {
+    if par_plan.use_dual_alt {
         workers.push(Worker::DualAlt);
     }
-    workers.push(Worker::Ipm(ipm_threads));
+    workers.push(Worker::Ipm(par_plan.ipm_threads));
     let launched_arms: Vec<usize> = workers
         .iter()
         .map(|w| match w {
@@ -439,6 +802,16 @@ fn solve_auto_parallel(
                                 threads: n_threads,
                                 max_bytes: ipm_budget,
                             };
+                            if wctl.is_stopped() {
+                                return (
+                                    LpArm::ParallelIpm as usize,
+                                    format!("IPM({n_threads}T)"),
+                                    SolveAttempt::from_ipm(
+                                        terminal_result(LpStatus::TimeLimit),
+                                        IpmReport::default(),
+                                    ),
+                                );
+                            }
                             let ipm_opts = IpmOptions {
                                 max_iter: opts.max_iter.min(200),
                                 tol: tolerances(opts),
@@ -496,8 +869,16 @@ fn solve_auto_parallel(
         }
     });
 
-    if let Ok(mut guard) = global_lp_portfolio().try_lock() {
-        guard.record_round(1, &launched_arms, &[], win_arm.map(|a| (a, 1.0)));
+    {
+        let mut guard = global_lp_portfolio()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.record_round(
+            par_plan.round,
+            &launched_arms,
+            &[],
+            win_arm.map(|a| (a, 1.0)),
+        );
     }
 
     if outcome.result.status == LpStatus::NumericalError
@@ -798,11 +1179,25 @@ fn probe_dualize_candidate(
     if !dualize_eligible(lp) || ctl.is_stopped() {
         return None;
     }
-    let dualized = DualizedLp::build(lp)?;
+    let dualized = DualizedLp::build_with_cancel(lp, ctl.cancel)?;
+    if ctl.is_stopped() {
+        return None;
+    }
     let d_ctl = bounded_probe_ctl(ctl, cap_bounds.0, cap_bounds.1);
+    if d_ctl.is_stopped() {
+        return None;
+    }
     let (prepared, probed) = PreparedForm::prepare(&dualized.dual_model, scaling, &d_ctl)
-        .and_then(|prep| probe_kkt_plan(prep.form(), &ipm_opts.kkt, &d_ctl).map(|p| (prep, p)))
+        .and_then(|prep| {
+            if d_ctl.is_stopped() {
+                return Err(KktError::Interrupted);
+            }
+            probe_kkt_plan(prep.form(), &ipm_opts.kkt, &d_ctl).map(|p| (prep, p))
+        })
         .ok()?;
+    if ctl.is_stopped() {
+        return None;
+    }
     let d_sum = probed.summary;
     let d_price = estimate_ipm_price_secs(
         dualized.dual_model.num_row,
@@ -856,6 +1251,15 @@ fn solve_probed_dualized(
     probe_time: Duration,
     reason_prefix: &str,
 ) -> (SolveResult, IpmReport) {
+    if ctl.is_stopped() {
+        return (
+            terminal_result(LpStatus::TimeLimit),
+            IpmReport {
+                barrier_time: probe_time,
+                ..Default::default()
+            },
+        );
+    }
     let mut d_opts = ipm_opts.clone();
     d_opts.kkt.formulation = if plan.probed.summary.selected_augmented {
         KktFormulation::Augmented
@@ -904,12 +1308,27 @@ fn solve_parallel_ipm_maybe_dualize(
     ctl: &Control<'_>,
     scaling: bool,
 ) -> (SolveResult, IpmReport) {
-    if dualize_eligible(lp) && !ctl.is_stopped() {
+    if ctl.is_stopped() {
+        return (terminal_result(LpStatus::TimeLimit), IpmReport::default());
+    }
+    if dualize_eligible(lp) {
         let start = Instant::now();
         let probe_ctl = bounded_probe_ctl(ctl, 5, 15);
         let primal_probe = PreparedForm::prepare(lp, scaling, &probe_ctl).and_then(|prep| {
+            if probe_ctl.is_stopped() {
+                return Err(KktError::Interrupted);
+            }
             probe_kkt_plan(prep.form(), &ipm_opts.kkt, &probe_ctl).map(|p| (prep, p))
         });
+        if ctl.is_stopped() {
+            return (
+                terminal_result(LpStatus::TimeLimit),
+                IpmReport {
+                    barrier_time: start.elapsed(),
+                    ..Default::default()
+                },
+            );
+        }
         match primal_probe {
             Ok((prepared, probed)) => {
                 let cost = probed.summary;
@@ -937,6 +1356,15 @@ fn solve_parallel_ipm_maybe_dualize(
                         scaling,
                         start.elapsed(),
                         "dualized-parallel-ipm-status",
+                    );
+                }
+                if ctl.is_stopped() {
+                    return (
+                        terminal_result(LpStatus::TimeLimit),
+                        IpmReport {
+                            barrier_time: start.elapsed(),
+                            ..Default::default()
+                        },
                     );
                 }
                 let mut p_opts = ipm_opts.clone();
@@ -970,8 +1398,20 @@ fn solve_parallel_ipm_maybe_dualize(
                         "dualized-parallel-ipm-status",
                     );
                 }
+                if ctl.is_stopped() {
+                    return (
+                        terminal_result(LpStatus::TimeLimit),
+                        IpmReport {
+                            barrier_time: start.elapsed(),
+                            ..Default::default()
+                        },
+                    );
+                }
             }
         }
+    }
+    if ctl.is_stopped() {
+        return (terminal_result(LpStatus::TimeLimit), IpmReport::default());
     }
     solve_ipm_with_simplex_budget(lp, ipm_opts, ctl, scaling, 0)
 }
@@ -984,9 +1424,15 @@ fn try_auto_barrier(
     scaling: bool,
 ) -> (SolveResult, IpmReport) {
     let start = Instant::now();
+    if ctl.is_stopped() {
+        return (terminal_result(LpStatus::TimeLimit), IpmReport::default());
+    }
     let probe = PreparedForm::prepare(lp, scaling, ctl)
         .map_err(|e| ("preparation", e))
         .and_then(|prepared| {
+            if ctl.is_stopped() {
+                return Err(("KKT analysis", KktError::Interrupted));
+            }
             probe_kkt_plan(prepared.form(), &opts.kkt, ctl)
                 .map(|probed| (prepared, probed))
                 .map_err(|e| ("KKT analysis", e))
@@ -1015,6 +1461,15 @@ fn try_auto_barrier(
                 (3, 10),
                 "Dualize",
             );
+            if ctl.is_stopped() {
+                return (
+                    terminal_result(LpStatus::TimeLimit),
+                    IpmReport {
+                        barrier_time: start.elapsed(),
+                        ..Default::default()
+                    },
+                );
+            }
             let primal_plan = dual_plan.is_none().then_some((prepared, probed));
             let (eff_price, eff_aug) = match &dual_plan {
                 Some(dp) => (dp.price, dp.probed.summary.selected_augmented),
@@ -1193,20 +1648,38 @@ pub fn dispatch_with_threads(
     threads: usize,
     work: impl Fn(Method, &Control<'_>) -> WorkResult + Sync,
 ) -> WorkResult {
+    dispatch_controlled(method, deadline, threads, None, None, |m, c| {
+        (work(m, c), ())
+    })
+    .0
+}
+
+fn dispatch_controlled<T: Send>(
+    method: Method,
+    deadline: Option<Instant>,
+    threads: usize,
+    external_cancel: Option<&AtomicBool>,
+    max_bytes_override: Option<usize>,
+    work: impl Fn(Method, &Control<'_>) -> (WorkResult, T) + Sync,
+) -> (WorkResult, T) {
     let threads = threads.max(1);
     let host_ctl = Control::default_for_host();
+    let max_bytes = max_bytes_override.unwrap_or(host_ctl.max_bytes);
     if method != Method::Concurrent {
         return work(
             method,
             &Control {
                 deadline,
+                cancel: external_cancel,
                 threads,
-                ..host_ctl
+                max_bytes,
             },
         );
     }
-    let cancel = Arc::new(AtomicBool::new(false));
-    let worker_budget = host_ctl.max_bytes / 2;
+    let cancel = Arc::new(AtomicBool::new(
+        external_cancel.is_some_and(|f| f.load(Ordering::Relaxed)),
+    ));
+    let worker_budget = max_bytes / 2;
     let ipm_threads = if threads > 1 { threads - 1 } else { 1 };
     thread::scope(|scope| {
         let (sender, receiver) = mpsc::channel();
@@ -1230,20 +1703,20 @@ pub fn dispatch_with_threads(
             });
         }
         drop(sender);
-        let mut failure = None;
+        let mut failure: Option<(WorkResult, T)> = None;
         for result in receiver {
-            if is_terminal(&result.0) {
+            if is_terminal(&result.0.0) {
                 cancel.store(true, Ordering::Release);
                 return result;
             }
             if failure
                 .as_ref()
-                .is_none_or(|old: &WorkResult| old.0.status == LpStatus::NumericalError)
+                .is_none_or(|old| old.0.0.status == LpStatus::NumericalError)
             {
                 failure = Some(result);
             }
         }
-        failure.unwrap_or_else(|| (terminal_result(LpStatus::NumericalError), 0.0))
+        failure.expect("at least one concurrent worker returns")
     })
 }
 
@@ -1382,7 +1855,7 @@ fn finish_postsolve_controlled(
     opts: &DualSimplexOptions,
     method: Method,
     ctl: &Control<'_>,
-) -> WorkResult {
+) -> (WorkResult, Option<Vec<f64>>) {
     let original_retry = attempt.original_retry(method);
     let mut res = attempt.result;
     let post = Instant::now();
@@ -1390,7 +1863,7 @@ fn finish_postsolve_controlled(
         let mut timed = terminal_result(LpStatus::TimeLimit);
         timed.iterations = res.iterations;
         timed.profile = res.profile;
-        return (timed, 0.0);
+        return ((timed, 0.0), None);
     }
     let diagnostic = if res.status != LpStatus::Optimal {
         "primal_err=NA dual_err=NA obj_err=NA reason=no reduced optimal certificate".to_owned()
@@ -1408,7 +1881,7 @@ fn finish_postsolve_controlled(
                 res.objective = obj;
                 res.primal_residual = primal;
                 res.dual_residual = dual;
-                return (res, post.elapsed().as_secs_f64());
+                return ((res, post.elapsed().as_secs_f64()), Some(y));
             }
             Err(reason) => {
                 let errors = rejected_residuals(orig, &x, &y, &z, res.objective, opts.primal_tol);
@@ -1421,7 +1894,7 @@ fn finish_postsolve_controlled(
     if is_terminal(&res) || res.status == LpStatus::NumericalError {
         let Some(method) = original_retry else {
             res.status = LpStatus::NumericalError;
-            return (res, post.elapsed().as_secs_f64());
+            return ((res, post.elapsed().as_secs_f64()), None);
         };
         let post_secs = post.elapsed().as_secs_f64();
         let start = Instant::now();
@@ -1430,17 +1903,17 @@ fn finish_postsolve_controlled(
             ..*opts
         };
         eprintln!("Postsolve: retrying original model method={method:?} {diagnostic}");
-        let mut fallback = solve_once(orig, &remaining, method, ctl, "original").result;
+        let mut fallback = solve_once(orig, &remaining, method, ctl, "original");
         eprintln!(
             "Postsolve: original_model_fallback={:.6}s method={method:?} reduced_status={:?} {diagnostic}",
             start.elapsed().as_secs_f64(),
             res.status
         );
-        fallback.iterations = fallback.iterations.saturating_add(res.iterations);
-        fallback.profile.total_secs += res.profile.total_secs;
-        return (fallback, post_secs);
+        fallback.result.iterations = fallback.result.iterations.saturating_add(res.iterations);
+        fallback.result.profile.total_secs += res.profile.total_secs;
+        return ((fallback.result, post_secs), fallback.dual);
     }
-    (res, post.elapsed().as_secs_f64())
+    ((res, post.elapsed().as_secs_f64()), None)
 }
 
 pub fn solve_model_with_method(
@@ -1459,51 +1932,113 @@ pub fn solve_model_with_method_and_threads(
     method: Method,
     threads: usize,
 ) -> (SolveResult, Option<PresolveStats>, f64, f64) {
+    let out = solve_model_controlled(orig, opts, enable_presolve, method, threads, None, None);
+    (
+        out.result,
+        out.presolve_stats,
+        out.presolve_secs,
+        out.postsolve_secs,
+    )
+}
+
+fn solve_model_controlled(
+    orig: &LpModel,
+    opts: &DualSimplexOptions,
+    enable_presolve: bool,
+    method: Method,
+    threads: usize,
+    cancel: Option<&AtomicBool>,
+    max_bytes: Option<usize>,
+) -> SolveOutcome {
+    let build_outcome = |result: SolveResult,
+                         row_dual: Option<Vec<f64>>,
+                         presolve_stats,
+                         presolve_secs,
+                         postsolve_secs| {
+        let certified_dual_bound = row_dual
+            .as_deref()
+            .map(|y| certified_weak_dual_bound(orig, y))
+            .filter(|b| b.is_finite());
+        SolveOutcome {
+            result,
+            row_dual,
+            certified_dual_bound,
+            presolve_stats,
+            presolve_secs,
+            postsolve_secs,
+        }
+    };
     if !enable_presolve {
-        let (res, _) = dispatch_with_threads(method, opts.deadline, threads, |worker, ctl| {
-            (solve_once(orig, opts, worker, ctl, "original").result, 0.0)
-        });
-        return (res, None, 0.0, 0.0);
+        let ((res, _), dual) = dispatch_controlled(
+            method,
+            opts.deadline,
+            threads,
+            cancel,
+            max_bytes,
+            |w, ctl| {
+                let att = solve_once(orig, opts, w, ctl, "original");
+                ((att.result, 0.0), att.dual)
+            },
+        );
+        return build_outcome(res, dual, None, 0.0, 0.0);
     }
     let start = Instant::now();
     let pre = presolve_with_deadline(orig, Some(presolve_deadline(opts.deadline, start)));
     let pre_secs = start.elapsed().as_secs_f64();
     let Some(pre) = pre else {
-        let (res, _) = dispatch_with_threads(method, opts.deadline, threads, |worker, ctl| {
-            (solve_once(orig, opts, worker, ctl, "original").result, 0.0)
-        });
-        return (res, None, pre_secs, 0.0);
+        let ((res, _), dual) = dispatch_controlled(
+            method,
+            opts.deadline,
+            threads,
+            cancel,
+            max_bytes,
+            |w, ctl| {
+                let att = solve_once(orig, opts, w, ctl, "original");
+                ((att.result, 0.0), att.dual)
+            },
+        );
+        return build_outcome(res, dual, None, pre_secs, 0.0);
     };
-    let (res, post_secs) = match pre.status {
-        PresolveStatus::Infeasible | PresolveStatus::Unbounded => {
-            dispatch_with_threads(method, opts.deadline, threads, |worker, ctl| {
+    let ((res, post_secs), dual) = match pre.status {
+        PresolveStatus::Infeasible | PresolveStatus::Unbounded => dispatch_controlled(
+            method,
+            opts.deadline,
+            threads,
+            cancel,
+            max_bytes,
+            |w, ctl| {
                 let fallback = Instant::now();
-                let res = solve_once(orig, opts, worker, ctl, "original").result;
+                let att = solve_once(orig, opts, w, ctl, "original");
                 eprintln!(
-                    "Presolve: original_model_fallback={:.6}s method={worker:?} presolve_status={:?}",
+                    "Presolve: original_model_fallback={:.6}s method={w:?} presolve_status={:?}",
                     fallback.elapsed().as_secs_f64(),
                     pre.status
                 );
-                (res, 0.0)
-            })
-        }
-        PresolveStatus::EmptyOptimal | PresolveStatus::Reduced => {
-            dispatch_with_threads(method, opts.deadline, threads, |worker, ctl| {
+                ((att.result, 0.0), att.dual)
+            },
+        ),
+        PresolveStatus::EmptyOptimal | PresolveStatus::Reduced => dispatch_controlled(
+            method,
+            opts.deadline,
+            threads,
+            cancel,
+            max_bytes,
+            |w, ctl| {
                 let attempt = if pre.status == PresolveStatus::EmptyOptimal {
-                    if worker == Method::Auto {
+                    if w == Method::Auto {
                         println!("Auto: route=Presolve ipm_admission=unneeded");
                     }
                     let mut res = terminal_result(LpStatus::Optimal);
                     res.objective = pre.reduced_model.obj_offset;
                     SolveAttempt::without_ipm((res, Some(vec![0.0; pre.reduced_model.num_row])))
                 } else {
-                    solve_once(&pre.reduced_model, opts, worker, ctl, "reduced")
+                    solve_once(&pre.reduced_model, opts, w, ctl, "reduced")
                 };
-                finish_postsolve_controlled(orig, &pre, attempt, opts, worker, ctl)
-            })
-        }
+                finish_postsolve_controlled(orig, &pre, attempt, opts, w, ctl)
+            },
+        ),
     };
-    (res, Some(pre.stats), pre_secs, post_secs)
+    build_outcome(res, dual, Some(pre.stats), pre_secs, post_secs)
 }
 
 #[cfg(test)]
@@ -1994,9 +2529,11 @@ mod tests {
         // Use a fresh grant for postsolve. An accidental original IPM retry
         // would solve this LP and incorrectly turn this failure into Optimal.
         let ctl = Control::default();
-        let (res, _) = finish_postsolve_controlled(&lp, &pre, failure, &opts, Method::Ipm, &ctl);
+        let ((res, _), _) =
+            finish_postsolve_controlled(&lp, &pre, failure, &opts, Method::Ipm, &ctl);
         assert_eq!((res.status, res.iterations), (LpStatus::NumericalError, 0));
-        let (res, _) = finish_postsolve_controlled(&lp, &pre, reduced(), &opts, Method::Auto, &ctl);
+        let ((res, _), _) =
+            finish_postsolve_controlled(&lp, &pre, reduced(), &opts, Method::Auto, &ctl);
         assert_eq!((res.status, res.objective), (LpStatus::Optimal, -0.25));
     }
 
@@ -2247,7 +2784,7 @@ mod tests {
                 assert_eq!(attempt.result.status, LpStatus::Optimal);
                 // A one-byte grant makes any original solve fail. Postsolve
                 // can only return Optimal by verifying this reduced witness.
-                let (sol, _) = finish_postsolve_controlled(
+                let ((sol, _), _) = finish_postsolve_controlled(
                     &lp,
                     &pre,
                     attempt,
@@ -2344,7 +2881,7 @@ mod tests {
         for (obj, dual) in [(f64::NAN, Some(vec![])), (-10.0, None), (0.0, Some(vec![]))] {
             let mut res = terminal_result(LpStatus::Optimal);
             res.objective = obj;
-            let (result, _) = finish_postsolve_controlled(
+            let ((result, _), _) = finish_postsolve_controlled(
                 &model,
                 &pre,
                 SolveAttempt::without_ipm((res, dual)),
@@ -2526,5 +3063,181 @@ mod tests {
         );
         assert!(par_simplex.primal_residual <= 1e-6);
         assert!(par_simplex.dual_residual <= 1e-6);
+    }
+
+    #[test]
+    fn parallel_portfolio_plan_optimizes_16t_and_20t_splits_and_adapts_across_rounds() {
+        let grant = Control::default().max_bytes;
+        let medium = plan_for_shape(20_000, 30_000, 180_000, grant);
+        let giant = plan_for_shape(400_000, 400_000, 1_600_000, grant);
+        let fresh = AdaptivePortfolio::<{ LpArm::COUNT }>::default();
+
+        // Single-shot 4T / 8T splits.
+        let p4 = plan_parallel_portfolio(&fresh, 4, grant, 20_000, &medium, false);
+        assert_eq!(
+            (p4.use_dual, p4.use_primal, p4.use_dual_alt, p4.ipm_threads),
+            (true, false, false, 3)
+        );
+        let p8 = plan_parallel_portfolio(&fresh, 8, grant, 20_000, &medium, false);
+        assert_eq!(
+            (p8.use_dual, p8.use_primal, p8.use_dual_alt, p8.ipm_threads),
+            (true, true, false, 6)
+        );
+
+        // 16T well-scaled single-shot gives IPM 14T (no wasted DualAlt).
+        let p16 = plan_parallel_portfolio(&fresh, 16, grant, 20_000, &medium, false);
+        assert_eq!(
+            (
+                p16.use_dual,
+                p16.use_primal,
+                p16.use_dual_alt,
+                p16.ipm_threads
+            ),
+            (true, true, false, 14)
+        );
+
+        // 16T badly scaled single-shot enables DualAlt (13T for IPM).
+        let p16_bad = plan_parallel_portfolio(&fresh, 16, grant, 20_000, &medium, true);
+        assert_eq!(
+            (
+                p16_bad.use_dual,
+                p16_bad.use_primal,
+                p16_bad.use_dual_alt,
+                p16_bad.ipm_threads
+            ),
+            (true, true, true, 13)
+        );
+
+        // 20T normal single-shot enables DualAlt (17T for IPM); giant >250k rows gives IPM 18T.
+        let p20 = plan_parallel_portfolio(&fresh, 20, grant, 20_000, &medium, false);
+        assert_eq!(
+            (
+                p20.use_dual,
+                p20.use_primal,
+                p20.use_dual_alt,
+                p20.ipm_threads
+            ),
+            (true, true, true, 17)
+        );
+        let p20_giant = plan_parallel_portfolio(&fresh, 20, grant, 400_000, &giant, false);
+        assert_eq!(
+            (
+                p20_giant.use_dual,
+                p20_giant.use_primal,
+                p20_giant.use_dual_alt,
+                p20_giant.ipm_threads
+            ),
+            (true, true, false, 18)
+        );
+
+        // Repeated IPM wins at 20T cause AdaptivePortfolio to shift slots away from losing Simplex arms.
+        let mut ipm_stream = AdaptivePortfolio::<{ LpArm::COUNT }>::default();
+        let all_arms = [
+            LpArm::DualSimplex as usize,
+            LpArm::PrimalSimplex as usize,
+            LpArm::ParallelIpm as usize,
+            LpArm::DualSimplexAlt as usize,
+        ];
+        for r in 1..=4 {
+            ipm_stream.record_round(r, &all_arms, &[], Some((LpArm::ParallelIpm as usize, 1.0)));
+        }
+        let p20_adapted = plan_parallel_portfolio(&ipm_stream, 20, grant, 20_000, &medium, false);
+        assert!(
+            p20_adapted.ipm_threads >= 18,
+            "repeated IPM wins should expand IPM threads at 20T: {p20_adapted:?}"
+        );
+
+        // Repeated Dual Simplex wins at 16T activate DualAlt for diversification.
+        let mut simplex_stream = AdaptivePortfolio::<{ LpArm::COUNT }>::default();
+        for r in 1..=3 {
+            simplex_stream.record_round(
+                r,
+                &[
+                    LpArm::DualSimplex as usize,
+                    LpArm::PrimalSimplex as usize,
+                    LpArm::ParallelIpm as usize,
+                ],
+                &[],
+                Some((LpArm::DualSimplex as usize, 1.0)),
+            );
+        }
+        let p16_simplex =
+            plan_parallel_portfolio(&simplex_stream, 16, grant, 20_000, &medium, false);
+        assert!(
+            p16_simplex.use_dual_alt && p16_simplex.ipm_threads == 13,
+            "Simplex-favored stream at 16T should enable DualAlt: {p16_simplex:?}"
+        );
+    }
+
+    #[test]
+    fn cancelled_dualize_probe_exits_immediately() {
+        let lp = coupled_lp(4_000, 1_000, 4_000, &[0, 1, 31, 97]);
+        assert!(dualize_eligible(&lp));
+        let cancel = AtomicBool::new(true);
+        let ctl = Control {
+            cancel: Some(&cancel),
+            ..Default::default()
+        };
+        let ipm_opts = IpmOptions::default();
+        assert!(
+            probe_dualize_candidate(&lp, None, &ipm_opts, &ctl, true, (5, 15), "Test").is_none()
+        );
+        let (res, report) = solve_parallel_ipm_maybe_dualize(&lp, &ipm_opts, &ctl, true);
+        assert_eq!(res.status, LpStatus::TimeLimit);
+        assert_eq!(report.barrier_iterations, 0);
+    }
+
+    #[test]
+    fn badly_scaled_lp_detector_flags_large_dynamic_range() {
+        let mut lp = coupled_lp(100, 100, 300, &[0, 1, 7]);
+        assert!(!is_badly_scaled_lp(&lp));
+        lp.a_value[0] = 1.0e8;
+        assert!(is_badly_scaled_lp(&lp));
+        lp.a_value[0] = 1.0;
+        lp.col_cost[0] = 1.0e-8;
+        assert!(is_badly_scaled_lp(&lp));
+    }
+
+    #[test]
+    fn version_metadata_and_cmip_library_apis_work_end_to_end() {
+        assert!(crate::VERSION_LINE.starts_with("zlp "));
+        assert!(!crate::GIT_SHA.is_empty());
+        let (lp, _) = LpModel::from_mps_reader_with_sense(MAX_BOX.as_bytes()).unwrap();
+
+        let opts = SolveOptions {
+            method: Method::Auto,
+            enable_presolve: true,
+            threads: 2,
+            max_bytes: Some(512 << 20),
+            ..Default::default()
+        };
+        let out = solve_model(&lp, &opts);
+        assert_eq!(out.result.status, LpStatus::Optimal);
+        assert!((out.result.objective - (-10.0)).abs() < 1e-8);
+        assert!(out.row_dual.is_some());
+        let cert = out.certified_dual_bound.expect("certified dual bound");
+        assert!(cert <= out.result.objective + 1e-8 && cert >= out.result.objective - 1e-6);
+
+        // Weak-duality lower bound clamps unsupported signs safely.
+        assert!(certified_weak_dual_bound(&lp, &[]).is_finite());
+
+        // Barrier-only API without crossover returns primal, dual, and certified bound.
+        let b_out = solve_barrier_only(&lp, &BarrierOnlyOptions::default()).expect("barrier solve");
+        assert_eq!(b_out.status, BarrierStatus::OptimalInterior);
+        assert!((b_out.primal_obj - (-10.0)).abs() < 1e-6);
+        assert!(b_out.certified_dual_bound <= b_out.primal_obj + 1e-6);
+
+        // Pre-set cancellation flag aborts immediately.
+        let cancel = Arc::new(AtomicBool::new(true));
+        assert!(
+            solve_barrier_only(
+                &lp,
+                &BarrierOnlyOptions {
+                    cancel: Some(Arc::clone(&cancel)),
+                    ..Default::default()
+                }
+            )
+            .is_none()
+        );
     }
 }

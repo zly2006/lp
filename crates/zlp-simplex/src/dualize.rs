@@ -15,6 +15,7 @@
 
 use crate::dual_row::INF;
 use crate::mps::LpModel;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const INF_THRESH: f64 = INF * 0.5;
 const MAX_SAFE_SHIFT: f64 = 1e8;
@@ -50,9 +51,28 @@ impl DualizedLp {
     /// Attempt to construct the exact dual LP of `lp`.
     ///
     /// Returns `None` if `lp` has invalid/inconsistent bounds, would require an
-    /// unsafe shift (`> 1e8`), overflows, or if ranged rows would expand `nnz`
-    /// beyond `1.5 * lp.a_value.len() + 2 * lp.num_col`.
+    /// unsafe shift (`> 1e8`), overflows, if ranged rows would expand `nnz`
+    /// beyond `1.5 * lp.a_value.len() + 2 * lp.num_col`, or if the thread-local
+    /// simplex cancellation flag is triggered.
     pub fn build(lp: &LpModel) -> Option<Self> {
+        Self::build_with_cancel(lp, None)
+    }
+
+    /// Attempt to construct the exact dual LP of `lp`, aborting promptly and
+    /// returning `None` if either `cancel` or the thread-local simplex cancel
+    /// flag (`crate::simplex::with_cancel_flag`) becomes `true`.
+    pub fn build_with_cancel(lp: &LpModel, cancel: Option<&AtomicBool>) -> Option<Self> {
+        let tls_cancel = crate::simplex::current_cancel_flag();
+        let is_cancelled = || -> bool {
+            cancel.is_some_and(|f| f.load(Ordering::Relaxed))
+                || tls_cancel
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::Relaxed))
+        };
+        if is_cancelled() {
+            return None;
+        }
+
         let m = lp.num_row;
         let n = lp.num_col;
         if m == 0 || n == 0 {
@@ -78,6 +98,9 @@ impl DualizedLp {
         let mut num_boxed = 0usize;
 
         for j in 0..n {
+            if (j & 4095) == 0 && is_cancelled() {
+                return None;
+            }
             let lb = lp.col_lb[j];
             let ub = lp.col_ub[j];
             if lb.is_nan() || ub.is_nan() || !lp.col_cost[j].is_finite() {
@@ -115,7 +138,7 @@ impl DualizedLp {
             col_kind.push(kind);
         }
 
-        if dual_num_row == 0 {
+        if dual_num_row == 0 || is_cancelled() {
             return None;
         }
 
@@ -128,12 +151,18 @@ impl DualizedLp {
             return None;
         }
         for j in 0..n {
+            if (j & 4095) == 0 && is_cancelled() {
+                return None;
+            }
             let s = col_shift[j];
             if s != 0.0 {
                 shifted_offset += lp.col_cost[j] * s;
             }
             let is_active = col_to_dual_row[j].is_some();
             for k in lp.a_start[j]..lp.a_start[j + 1] {
+                if (k & 16383) == 0 && is_cancelled() {
+                    return None;
+                }
                 let r = lp.a_index[k];
                 let v = lp.a_value[k];
                 if !v.is_finite() {
@@ -147,7 +176,7 @@ impl DualizedLp {
                 }
             }
         }
-        if !shifted_offset.is_finite() {
+        if !shifted_offset.is_finite() || is_cancelled() {
             return None;
         }
 
@@ -159,6 +188,9 @@ impl DualizedLp {
         let mut shifted_ru = vec![INF; m];
 
         for i in 0..m {
+            if (i & 4095) == 0 && is_cancelled() {
+                return None;
+            }
             let rl = lp.row_lb[i];
             let ru = lp.row_ub[i];
             if rl.is_nan() || ru.is_nan() {
@@ -207,7 +239,7 @@ impl DualizedLp {
 
         // Guard against ranged-row nnz blowup.
         let max_allowed_nnz = (lp.a_value.len() * 3) / 2 + 2 * n + 64;
-        if total_dual_nnz > max_allowed_nnz {
+        if total_dual_nnz > max_allowed_nnz || is_cancelled() {
             return None;
         }
 
@@ -216,15 +248,24 @@ impl DualizedLp {
         for i in 0..m {
             row_start[i + 1] = row_start[i] + row_nnz[i];
         }
+        if is_cancelled() {
+            return None;
+        }
         let active_nnz = row_start[m];
         let mut csr_col = vec![0usize; active_nnz];
         let mut csr_val = vec![0.0_f64; active_nnz];
         let mut cursor = row_start[..m].to_vec();
         for j in 0..n {
+            if (j & 4095) == 0 && is_cancelled() {
+                return None;
+            }
             let Some(dr) = col_to_dual_row[j] else {
                 continue;
             };
             for k in lp.a_start[j]..lp.a_start[j + 1] {
+                if (k & 16383) == 0 && is_cancelled() {
+                    return None;
+                }
                 let v = lp.a_value[k];
                 if v == 0.0 {
                     continue;
@@ -235,6 +276,9 @@ impl DualizedLp {
                 csr_val[pos] = v;
                 cursor[r] = pos + 1;
             }
+        }
+        if is_cancelled() {
+            return None;
         }
 
         // 5. Assemble dual CSC matrix, costs, and column bounds.
@@ -254,8 +298,15 @@ impl DualizedLp {
             a_start.push(a_index.len());
         };
 
+        let mut next_cancel_nnz = 16384usize;
         for i in 0..m {
             let (r_beg, r_end) = (row_start[i], row_start[i + 1]);
+            if ((i & 4095) == 0 || r_beg >= next_cancel_nnz) && is_cancelled() {
+                return None;
+            }
+            if r_beg >= next_cancel_nnz {
+                next_cancel_nnz = r_beg + 16384;
+            }
             let (rows, vals) = (&csr_col[r_beg..r_end], &csr_val[r_beg..r_end]);
             match row_to_dual_col[i] {
                 RowDualMap::Free => {}
@@ -284,6 +335,9 @@ impl DualizedLp {
         let mut row_lb = Vec::with_capacity(dual_num_row);
         let mut row_ub = Vec::with_capacity(dual_num_row);
         for j in 0..n {
+            if (j & 4095) == 0 && is_cancelled() {
+                return None;
+            }
             let Some(dr) = col_to_dual_row[j] else {
                 continue;
             };
@@ -306,6 +360,9 @@ impl DualizedLp {
             if let Some((cost, coeff)) = extra {
                 push_col(cost, 0.0, INF, &[dr], &[coeff]);
             }
+        }
+        if is_cancelled() {
+            return None;
         }
 
         let dual_model = LpModel {
@@ -534,5 +591,52 @@ mod tests {
         let dualized = DualizedLp::build(&lp).unwrap();
         assert_eq!(dualized.dual_model.num_row, n);
         assert_primal_dual_match(&lp);
+    }
+
+    #[test]
+    fn dualize_respects_explicit_and_thread_local_cancellation() {
+        use std::sync::Arc;
+        let m = 200;
+        let n = 10;
+        let mut a_start = vec![0];
+        let mut a_index = Vec::new();
+        let mut a_value = Vec::new();
+        for j in 0..n {
+            for i in 0..m {
+                if (i + j) % 5 == 0 {
+                    a_index.push(i);
+                    a_value.push(1.0);
+                }
+            }
+            a_start.push(a_index.len());
+        }
+        let lp = LpModel {
+            name: "cancel-tall".into(),
+            num_row: m,
+            num_col: n,
+            obj_offset: 0.0,
+            col_cost: vec![1.0; n],
+            col_lb: vec![0.0; n],
+            col_ub: vec![5.0; n],
+            col_is_int: vec![false; n],
+            row_lb: vec![1.0; m],
+            row_ub: vec![INF; m],
+            a_start,
+            a_index,
+            a_value,
+        };
+
+        // Explicit cancel flag unset -> succeeds.
+        let cancel = AtomicBool::new(false);
+        assert!(DualizedLp::build_with_cancel(&lp, Some(&cancel)).is_some());
+
+        // Explicit cancel flag set -> aborts promptly and returns None.
+        cancel.store(true, Ordering::Relaxed);
+        assert!(DualizedLp::build_with_cancel(&lp, Some(&cancel)).is_none());
+
+        // Thread-local simplex cancel flag set -> `DualizedLp::build` also aborts.
+        let tls_flag = Arc::new(AtomicBool::new(true));
+        let aborted = crate::simplex::with_cancel_flag(Some(tls_flag), || DualizedLp::build(&lp));
+        assert!(aborted.is_none());
     }
 }

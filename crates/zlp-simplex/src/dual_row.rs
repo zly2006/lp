@@ -7,6 +7,22 @@ pub use zlp_io::INF;
 /// which is eligible to enter the basis in either direction (`|alpha_move| > pivot_tol`).
 pub const NONBASIC_MOVE_FREE: i8 = 2;
 
+/// Relative tolerance absorbing cross-platform 1-ULP (FMA/SIMD) rounding
+/// when comparing Harris pivot magnitudes (`|alpha_j|`).
+const PIVOT_TIE_REL_TOL: f64 = 1e-9;
+
+/// Relative tolerance absorbing 1-ULP rounding in Harris breakpoint
+/// membership (`signed_dual <= theta * pivot_abs`).
+const RATIO_TIE_REL_TOL: f64 = 1e-12;
+
+/// Slightly padded Harris breakpoint threshold so 1-ULP differences in
+/// `rho^T a_j` or near-zero reduced costs cannot eject a candidate from
+/// its Harris group across CPU architectures.
+#[inline]
+fn harris_theta_bound(theta: f64, dual_tol: f64) -> f64 {
+    theta * (1.0 + RATIO_TIE_REL_TOL) + 1e-7 * dual_tol
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub struct RatioCandidate {
@@ -128,9 +144,10 @@ impl DualRow {
 
         self.flip_vars.clear();
         // A single Harris breakpoint has no preceding bounds to flip.
+        let effective_ratio_max = self.ratio_max_drt * (1.0 - PIVOT_TIE_REL_TOL);
         if full_count == 1
             && self.work_theta < 1e18
-            && data[0].signed_dual <= self.work_theta * data[0].pivot_abs
+            && data[0].signed_dual <= harris_theta_bound(self.work_theta, td) * data[0].pivot_abs
         {
             let slot = data[0].index as usize;
             self.work_count = 0;
@@ -141,8 +158,7 @@ impl DualRow {
             // The first fine group is a subsequence of the first coarse
             // partition, in original scan order. If it covers the leaving
             // row, no flips or subsequent Harris thresholds are needed.
-            let theta = self.work_theta;
-            let ratio_max = self.ratio_max_drt;
+            let theta_bound = harris_theta_bound(self.work_theta, td);
             let mut capacity = 1e-10;
             let mut strongest = None;
             let mut largest = 0.0;
@@ -153,7 +169,7 @@ impl DualRow {
                 let nb = cand.index as usize;
                 if cand.pivot_abs > largest {
                     largest = cand.pivot_abs;
-                    largest_thresh = ratio_max * largest;
+                    largest_thresh = effective_ratio_max * largest;
                     strongest = Some(nb);
                     self.work_group.push(pos);
                 } else if cand.pivot_abs >= largest_thresh {
@@ -172,10 +188,10 @@ impl DualRow {
             };
             let (chunks, tail) = data.as_chunks::<4>();
             for (chunk_idx, chunk) in chunks.iter().enumerate() {
-                let m0 = chunk[0].signed_dual <= theta * chunk[0].pivot_abs;
-                let m1 = chunk[1].signed_dual <= theta * chunk[1].pivot_abs;
-                let m2 = chunk[2].signed_dual <= theta * chunk[2].pivot_abs;
-                let m3 = chunk[3].signed_dual <= theta * chunk[3].pivot_abs;
+                let m0 = chunk[0].signed_dual <= theta_bound * chunk[0].pivot_abs;
+                let m1 = chunk[1].signed_dual <= theta_bound * chunk[1].pivot_abs;
+                let m2 = chunk[2].signed_dual <= theta_bound * chunk[2].pivot_abs;
+                let m3 = chunk[3].signed_dual <= theta_bound * chunk[3].pivot_abs;
                 if m0 | m1 | m2 | m3 {
                     let base = chunk_idx * 4;
                     if m0 {
@@ -194,7 +210,7 @@ impl DualRow {
             }
             let tail_base = chunks.len() * 4;
             for (offset, cand) in tail.iter().enumerate() {
-                if cand.signed_dual <= theta * cand.pivot_abs {
+                if cand.signed_dual <= theta_bound * cand.pivot_abs {
                     visit_first_group(tail_base + offset, cand);
                 }
             }
@@ -202,16 +218,18 @@ impl DualRow {
                 && (capacity >= total_delta || members == full_count)
             {
                 if members > 1 {
-                    let threshold = self.ratio_max_drt * largest;
-                    let mut priority = tie_priority[nonbase_index[nb]];
+                    let threshold = effective_ratio_max * largest;
+                    let init_col = nonbase_index[nb];
+                    let mut best_key = (tie_priority[init_col], init_col);
                     for &pos in &self.work_group {
                         let c = data[pos];
                         if c.pivot_abs >= threshold {
                             let slot = c.index as usize;
-                            let p = tie_priority[nonbase_index[slot]];
-                            if p < priority {
+                            let col = nonbase_index[slot];
+                            let key = (tie_priority[col], col);
+                            if key < best_key {
                                 nb = slot;
-                                priority = p;
+                                best_key = key;
                             }
                         }
                     }
@@ -322,14 +340,15 @@ impl DualRow {
             let mut group_max_idx = 0usize;
             let prev_remain = remain_theta;
             let prev_count = work_count;
+            let theta_bound = harris_theta_bound(select_theta, td);
 
-            let use_bucket = index_bucket && select_theta <= bucket_limit;
+            let use_bucket = index_bucket && theta_bound <= bucket_limit;
             if use_bucket {
                 remain_theta = outside_relaxed;
             }
             let visit = |i: usize| {
                 let cand = data[i];
-                if cand.signed_dual <= select_theta * cand.pivot_abs {
+                if cand.signed_dual <= theta_bound * cand.pivot_abs {
                     if cand.pivot_abs > group_max {
                         group_max = cand.pivot_abs;
                         group_max_idx = work_count;
@@ -399,7 +418,7 @@ impl DualRow {
             return None;
         }
 
-        final_compare = (0.1 * final_compare).min(1.0);
+        final_compare = (0.1 * final_compare).min(1.0) * (1.0 - PIVOT_TIE_REL_TOL);
         let mut break_group = 0usize;
         let mut break_index = 0usize;
         let mut found = false;
@@ -409,15 +428,17 @@ impl DualRow {
             if this_compare < final_compare {
                 continue;
             }
-            let thresh = self.ratio_max_drt * this_compare;
+            let thresh = effective_ratio_max * this_compare;
             let start = self.work_group[g];
             let end = self.work_group[g + 1];
-            let mut best_prio = tie_priority[nonbase_index[data[best_idx].index as usize]];
+            let init_col = nonbase_index[data[best_idx].index as usize];
+            let mut best_key = (tie_priority[init_col], init_col);
             for i in start..end {
                 if data[i].pivot_abs >= thresh {
-                    let p = tie_priority[nonbase_index[data[i].index as usize]];
-                    if p < best_prio {
-                        best_prio = p;
+                    let col = nonbase_index[data[i].index as usize];
+                    let key = (tie_priority[col], col);
+                    if key < best_key {
+                        best_key = key;
                         best_idx = i;
                     }
                 }
@@ -471,6 +492,7 @@ mod tests {
         row: &DualRow,
         ranges: &[f64],
         priorities: &[u32],
+        mapping: &[usize],
     ) -> (Option<usize>, Vec<usize>) {
         let mut entries = row.work_data[..row.work_count].to_vec();
         let mut count = 0;
@@ -509,11 +531,12 @@ mod tests {
         let mut change = 1e-10;
         let mut theta = row.work_theta;
         while start < count && theta < 1e18 {
-            let end = sorted.partition_point(|c| c.signed_dual <= theta * c.pivot_abs);
+            let bound = harris_theta_bound(theta, row.dual_tol);
+            let end = sorted.partition_point(|c| c.signed_dual <= bound * c.pivot_abs);
             let mut write = start;
             for i in start..count {
                 let c = entries[i];
-                if c.signed_dual <= theta * c.pivot_abs {
+                if c.signed_dual <= bound * c.pivot_abs {
                     change += c.pivot_abs * ranges[c.index as usize];
                     largest = largest.max(c.pivot_abs);
                     entries.swap(write, i);
@@ -529,6 +552,8 @@ mod tests {
             theta = relaxed[end];
         }
 
+        let effective_ratio_max = row.ratio_max_drt * (1.0 - PIVOT_TIE_REL_TOL);
+        let final_compare = (0.1 * largest).min(1.0) * (1.0 - PIVOT_TIE_REL_TOL);
         for group in groups.into_iter().rev() {
             let members = &entries[group.clone()];
             let Some(strongest) = members
@@ -538,15 +563,22 @@ mod tests {
             else {
                 continue;
             };
-            if strongest.pivot_abs < (0.1 * largest).min(1.0) {
+            if strongest.pivot_abs < final_compare {
                 continue;
             }
+            let thresh = effective_ratio_max * strongest.pivot_abs;
             let mut best = strongest;
+            let mut best_key = (
+                priorities[best.index as usize],
+                mapping[best.index as usize],
+            );
             for c in members {
-                if c.pivot_abs >= row.ratio_max_drt * strongest.pivot_abs
-                    && priorities[c.index as usize] < priorities[best.index as usize]
-                {
-                    best = c;
+                if c.pivot_abs >= thresh {
+                    let key = (priorities[c.index as usize], mapping[c.index as usize]);
+                    if key < best_key {
+                        best = c;
+                        best_key = key;
+                    }
                 }
             }
             let flips = entries[..group.start]
@@ -692,7 +724,7 @@ mod tests {
             }
 
             row.choose_possible(&alpha, &moves, &dual, 1e-8);
-            let (expected, mut flips) = full_sort_reference(&row, &ranges, &priorities);
+            let (expected, mut flips) = full_sort_reference(&row, &ranges, &priorities, &mapping);
             let expected_theta = expected.map(|i| {
                 let step = dual[i] / alpha.array[i];
                 if step * f64::from(row.move_dir) < 0.0 {
@@ -748,7 +780,7 @@ mod tests {
         for (delta, expected_flips) in [(capacity, 1), (f64::next_up(capacity), 33)] {
             row.work_delta = delta;
             row.choose_possible(&alpha, &moves, &dual, 1e-8);
-            let (entering, flips) = full_sort_reference(&row, &upper, &priorities);
+            let (entering, flips) = full_sort_reference(&row, &upper, &priorities, &mapping);
             assert_eq!(flips.len(), expected_flips);
             assert_eq!(
                 row.choose_final(&alpha, &moves, &mapping, &dual, &lower, &upper, &priorities),
@@ -779,5 +811,120 @@ mod tests {
             Some(0)
         );
         assert_eq!(row.work_theta, 0.0);
+    }
+
+    #[test]
+    fn harris_tie_breaking_is_invariant_under_one_ulp_perturbations() {
+        // Test both the first-group fast path (delta = 0.5) and multi-group
+        // Stage 2 path (delta = 2.5, requiring a preceding bound flip).
+        for (delta, ratio_max_drt) in [(0.5, 0.99), (0.5, 1.0), (2.5, 0.99), (2.5, 1.0)] {
+            let moves = [1_i8; 4];
+            let mapping = [10, 20, 30, 40];
+            let lb = vec![0.0; 41];
+            let ub = vec![1.0; 41];
+            // Give cols 20 and 30 identical tie_priority so column index must
+            // break ties deterministically even if |alpha| shifts by 1-8 ULPs.
+            let mut priorities = vec![100_u32; 41];
+            priorities[10] = 50;
+            priorities[20] = 7;
+            priorities[30] = 7;
+            priorities[40] = 12;
+
+            let base_alpha = [1.0_f64, 1.0, 1.0, 0.99];
+            let base_dual = if delta > 1.0 {
+                // Slot 0 flips first; slots 1..3 share ratio 1.0 in the second Harris group.
+                [0.0, 1.0, 1.0, 0.99]
+            } else {
+                // All four sit at a degenerate zero reduced cost.
+                [0.0, 0.0, 0.0, 0.0]
+            };
+
+            let eval = |alpha_vals: [f64; 4], dual_vals: [f64; 4]| {
+                let mut row = DualRow::new(4);
+                row.ratio_max_drt = ratio_max_drt;
+                row.work_delta = delta;
+                let mut alpha = SparseVec::new(4);
+                alpha.copy_from_slice(&alpha_vals);
+                row.choose_possible(&alpha, &moves, &dual_vals, 1e-8);
+                row.choose_final(&alpha, &moves, &mapping, &dual_vals, &lb, &ub, &priorities)
+            };
+
+            let baseline = eval(base_alpha, base_dual);
+            assert_eq!(
+                baseline,
+                Some(1),
+                "col 20 (slot 1) must win over col 30 (slot 2)"
+            );
+
+            // Perturb |alpha| and reduced costs by +/- several ULPs (simulating
+            // FMA / SIMD divergence between Intel Xeon and AMD Zen 5).
+            for &(da1, da2, dd1, dd2) in &[
+                (0.0, 1e-15, 0.0, 0.0),
+                (-1e-15, 1e-15, 1e-15, -1e-15),
+                (1e-13, -1e-13, -1e-15, 1e-15),
+                (-5e-12, 5e-12, 0.0, 0.0),
+            ] {
+                let mut a = base_alpha;
+                let mut d = base_dual;
+                a[1] += da1;
+                a[2] += da2;
+                d[1] += dd1;
+                d[2] += dd2;
+                assert_eq!(
+                    eval(a, d),
+                    baseline,
+                    "1-ULP perturbation flipped pivot (delta={delta}, ratio_max={ratio_max_drt})"
+                );
+            }
+
+            // Boundary check when ratio_max_drt == 0.99: col 40 has |alpha| = 0.99
+            // and lowest priority; nudging col 20 up by +1e-13 must not drop col 40.
+            if ratio_max_drt == 0.99 {
+                let mut p_edge = priorities.clone();
+                p_edge[40] = 1;
+                let eval_edge = |bump: f64| {
+                    let mut row = DualRow::new(4);
+                    row.ratio_max_drt = 0.99;
+                    row.work_delta = delta;
+                    let mut alpha = SparseVec::new(4);
+                    let mut a = base_alpha;
+                    a[1] += bump;
+                    alpha.copy_from_slice(&a);
+                    row.choose_possible(&alpha, &moves, &base_dual, 1e-8);
+                    row.choose_final(&alpha, &moves, &mapping, &base_dual, &lb, &ub, &p_edge)
+                };
+                assert_eq!(eval_edge(0.0), Some(3));
+                assert_eq!(eval_edge(1e-13), Some(3));
+                assert_eq!(eval_edge(-1e-13), Some(3));
+            }
+        }
+    }
+
+    #[test]
+    fn harris_zero_theta_group_tolerates_one_ulp_dual_noise() {
+        // One candidate has signed_dual = -2e-7 (< -dual_tol), forcing theta = 0.0.
+        // Another degenerate candidate has signed_dual = +2e-16 (1-ULP FMA noise)
+        // and a much larger pivot; it must remain in the first Harris group.
+        let mut row = DualRow::new(2);
+        row.dual_tol = 1e-7;
+        row.work_delta = 1.0;
+        let mut alpha = SparseVec::new(2);
+        alpha.copy_from_slice(&[1.0, 10.0]);
+        let moves = [1_i8, 1];
+        let mapping = [0, 1];
+        let lb = [0.0, 0.0];
+        let ub = [INF, INF];
+        let prio = [0_u32, 1];
+
+        for noise in [-2e-16, 0.0, 2e-16] {
+            let dual = [-2e-7, noise];
+            row.choose_possible(&alpha, &moves, &dual, 1e-8);
+            assert_eq!(row.work_theta, 0.0);
+            assert_eq!(
+                row.choose_final(&alpha, &moves, &mapping, &dual, &lb, &ub, &prio),
+                Some(1),
+                "noise={noise:e} must not eject degenerate candidate from theta=0 group"
+            );
+        }
     }
 }

@@ -234,6 +234,8 @@ struct Presolver {
     /// Bound coefficient visits for binding-face proofs and substitution plans.
     substitution_scan_budget: usize,
     bound_propagation_budget: usize,
+    /// Bound repeated activity re-scans of wide rows (`nnz > 256`) during queue cascades.
+    row_activity_budget: usize,
     name: String,
     num_row: usize,
     num_col: usize,
@@ -254,6 +256,8 @@ struct Presolver {
     free_entries: Vec<u32>,
     row_entries: Vec<Vec<u32>>,
     col_entries: Vec<Vec<u32>>,
+    /// Reusable dense lookup scratch (`u32::MAX` = absent) for `aggregate()`.
+    col_entry_scratch: Vec<u32>,
 
     row_in_queue: Vec<bool>,
     col_in_queue: Vec<bool>,
@@ -332,10 +336,22 @@ impl Presolver {
             ..Default::default()
         };
 
+        let substitution_scan_budget = if orig_nnz > 1_000_000 {
+            orig_nnz.saturating_mul(4).min(8_000_000)
+        } else {
+            orig_nnz.saturating_mul(4)
+        };
+        let row_activity_budget = orig_nnz
+            .saturating_mul(16)
+            .min(32_000_000)
+            .max(orig_nnz.saturating_mul(2))
+            .max(1_000_000);
+
         Some(Self {
             deadline,
-            substitution_scan_budget: orig_nnz.saturating_mul(4),
+            substitution_scan_budget,
             bound_propagation_budget: orig_nnz.saturating_mul(16),
+            row_activity_budget,
             name: model.name.clone(),
             num_row,
             num_col,
@@ -354,6 +370,7 @@ impl Presolver {
             free_entries: Vec::new(),
             row_entries,
             col_entries,
+            col_entry_scratch: Vec::new(),
             row_in_queue: vec![true; num_row],
             col_in_queue: vec![true; num_col],
             row_queue,
@@ -670,6 +687,16 @@ impl Presolver {
             self.delete_row(r);
             self.stats.redundant_rows += 1;
             return (LoopOutcome::Continue, true);
+        }
+
+        // Guard repeated re-scans of wide rows during column-deletion cascades;
+        // initial budget is at least `2 * orig_nnz` so every row is scanned at
+        // least twice, while empty/singleton/unbounded rules above stay O(1).
+        if nnz > 256 {
+            if nnz > self.row_activity_budget {
+                return (LoopOutcome::Continue, false);
+            }
+            self.row_activity_budget -= nnz;
         }
 
         let mut min_act = 0.0f64;
@@ -1297,8 +1324,8 @@ impl Presolver {
 
         // Map active rows and active columns
         let mut orig_to_red_row = vec![u32::MAX; self.num_row];
-        let mut row_lb = Vec::new();
-        let mut row_ub = Vec::new();
+        let mut row_lb = Vec::with_capacity(self.active_rows);
+        let mut row_ub = Vec::with_capacity(self.active_rows);
         for r in 0..self.num_row {
             if r % 256 == 0 && expired(self.deadline) {
                 return None;
@@ -1318,13 +1345,14 @@ impl Presolver {
             }
         }
 
-        let mut red_to_orig_col = Vec::new();
-        let mut col_cost = Vec::new();
-        let mut col_lb = Vec::new();
-        let mut col_ub = Vec::new();
-        let mut a_start = Vec::new();
-        let mut a_index = Vec::new();
-        let mut a_value = Vec::new();
+        let active_nnz = self.entries.len() - self.free_entries.len();
+        let mut red_to_orig_col = Vec::with_capacity(self.active_cols);
+        let mut col_cost = Vec::with_capacity(self.active_cols);
+        let mut col_lb = Vec::with_capacity(self.active_cols);
+        let mut col_ub = Vec::with_capacity(self.active_cols);
+        let mut a_start = Vec::with_capacity(self.active_cols + 1);
+        let mut a_index = Vec::with_capacity(active_nnz);
+        let mut a_value = Vec::with_capacity(active_nnz);
         let mut col_buf: Vec<(usize, f64)> = Vec::new();
 
         a_start.push(0);
@@ -1346,7 +1374,9 @@ impl Presolver {
                 debug_assert_ne!(red_r, u32::MAX);
                 col_buf.push((red_r as usize, ent.val));
             }
-            col_buf.sort_unstable_by_key(|&(r, _)| r);
+            if !col_buf.windows(2).all(|w| w[0].0 < w[1].0) {
+                col_buf.sort_unstable_by_key(|&(r, _)| r);
+            }
             for &(r, v) in &col_buf {
                 a_index.push(r);
                 a_value.push(v);
