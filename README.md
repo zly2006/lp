@@ -1,6 +1,6 @@
 # `zlp` — High-Performance Pure-Rust Linear Programming Solver
 
-> **The fastest open-source Linear Programming (LP) solver as of 2026-12-09** (evaluated on Mittelmann LP49, MIPLIB 2017 Benchmark-240 LP relaxations, and a 1,197-instance large-scale LP benchmark, with **0 Bad** across all 1,486 instances).
+> **High-performance pure-Rust Linear Programming (LP) solver** (evaluated on Mittelmann LP49, MIPLIB 2017 Benchmark-240 LP relaxations, and a 1,197-instance large-scale LP collection, with **0 Bad** across all 1,486 instances).
 
 `zlp` is a general-purpose, high-performance **Linear Programming (LP)** solver written in pure Rust. It combines a revised **Dual/Primal Simplex** engine, a **supernodal Interior-Point Method (IPM) + Crossover** engine, a deterministic **LP Presolve** pipeline with lossless symmetry folding, and a **hardware-calibrated Step-0 Strict Roofline automatic router** (`zlp --calibrate`).
 
@@ -53,13 +53,16 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release --bin zlp
 # Or load a specific hardware profile explicitly (otherwise auto-loaded from ~/.config/zlp/hw_profile.json)
 ./target/release/zlp path/to/model.mps --hw-profile path/to/hw_profile.json
 
-# View all options
+# View version or all CLI options
+./target/release/zlp --version
 ./target/release/zlp --help
 ```
 
-## Benchmark Highlights (1 Thread, Fixed Time Limit)
+For developer hardware PMU counter profiling (`IPC`, `L1d_MPKI`, `LLC_MPKI`, `dTLB_MPKI`, `br_MPKI` — strictly opt-in, compiled to zero-sized no-ops in default builds), build with `--features mem-telemetry` (on macOS, see [`docs/macos-pmu-profiling.md`](docs/macos-pmu-profiling.md) and `scripts/macos_pmu.sh`).
 
-Evaluated on homogeneous x86\_64 nodes with strict single-node isolation against `HiGHS (ae2dc9e)` and `IBM CPLEX 20.1`. All shifted geometric means (`SGM10`, `SGM1`) use the standard time-limit cap (`1× TL` for unsolved or failed instances, **without** PAR-2 penalty).
+## Benchmark Highlights (1T & Multi-Thread, Fixed Time Limit)
+
+Evaluated on homogeneous dual-socket x86\_64 nodes with strict single-node isolation against `HiGHS` (explicitly distinguishing **HiPO**, **IPX**, and **Auto/choose**) and `IBM CPLEX 20.1`. Each block compares solvers at the **exact same thread count** (1T and the latest complete multi-thread run per suite). All shifted geometric means (`SGM10`, `SGM1`) use the standard time-limit cap (`1× TL` for unsolved or failed instances, **without** PAR-2 penalty).
 
 ![Dolan–Moré Performance Profiles](assets/dolan_more_profile.svg)
 
@@ -67,6 +70,7 @@ Evaluated on homogeneous x86\_64 nodes with strict single-node isolation against
   <thead>
     <tr>
       <th>Benchmark</th>
+      <th>Threads</th>
       <th>Solver</th>
       <th align="right">Solved</th>
       <th align="right">SGM10</th>
@@ -76,103 +80,171 @@ Evaluated on homogeneous x86\_64 nodes with strict single-node isolation against
   </thead>
   <tbody>
     <tr>
-      <td rowspan="4"><a href="https://plato.asu.edu/ftp/lpopt.html"><strong>Mittelmann LP49</strong></a><br/>(<em>N</em> = 49, 3600 s)</td>
-      <td><strong><code>zlp</code> (ours, 1T)</strong></td>
+      <td rowspan="8"><a href="https://plato.asu.edu/ftp/lpopt.html"><strong>Mittelmann LP49</strong></a><br/>(<em>N</em> = 49, 3600 s)</td>
+      <td rowspan="5"><strong>1T</strong></td>
+      <td><strong><code>zlp</code> (ours)</strong></td>
       <td align="right"><strong>33 / 49 (0 Bad)</strong></td>
       <td align="right"><strong>361.31 s</strong></td>
-      <td align="right"><strong>318.20 s</strong></td>
+      <td align="right"><strong>318.44 s</strong></td>
       <td align="right"><strong>1.00×</strong></td>
     </tr>
     <tr>
-      <td><code>HiGHS (ae2dc9e) ipm</code></td>
+      <td><code>CPLEX 20.1</code></td>
+      <td align="right">30 / 49 (0 Bad)</td>
+      <td align="right">505.82 s</td>
+      <td align="right">452.13 s</td>
+      <td align="right">1.40×</td>
+    </tr>
+    <tr>
+      <td><code>HiGHS HiPO</code></td>
+      <td align="right">38 / 49 (0 Bad)</td>
+      <td align="right">607.18 s</td>
+      <td align="right">595.24 s</td>
+      <td align="right">1.68×</td>
+    </tr>
+    <tr>
+      <td><code>HiGHS IPX</code></td>
       <td align="right">33 / 49 (1 Bad)</td>
       <td align="right">672.81 s</td>
       <td align="right">646.56 s</td>
       <td align="right">1.86×</td>
     </tr>
     <tr>
-      <td><code>HiGHS (ae2dc9e) choose</code></td>
-      <td align="right">28 / 49</td>
+      <td><code>HiGHS Auto</code></td>
+      <td align="right">28 / 49 (0 Bad)</td>
       <td align="right">1320.55 s</td>
       <td align="right">1305.17 s</td>
       <td align="right">3.65×</td>
     </tr>
     <tr>
-      <td><code>CPLEX 20.1 (1T)</code></td>
-      <td align="right">30 / 49</td>
-      <td align="right">505.82 s</td>
-      <td align="right">452.13 s</td>
-      <td align="right">1.40×</td>
+      <td rowspan="3"><strong>12T</strong><sup>†</sup></td>
+      <td><strong><code>zlp</code> (ours)</strong></td>
+      <td align="right"><strong>32 / 49 (0 Bad)</strong></td>
+      <td align="right"><strong>319.29 s</strong></td>
+      <td align="right"><strong>273.73 s</strong></td>
+      <td align="right"><strong>1.00×</strong></td>
     </tr>
     <tr>
-      <td rowspan="5"><a href="https://miplib.zib.de/tag_benchmark.html"><strong>MIPLIB 2017 Benchmark-240 LP Relaxation</strong></a><br/>(<em>N</em> = 240, 120 s)</td>
-      <td><strong><code>zlp</code> (ours, 12T)</strong></td>
-      <td align="right"><strong>235 / 240 (0 Bad)</strong></td>
-      <td align="right"><strong>3.47 s</strong></td>
-      <td align="right"><strong>1.61 s</strong></td>
-      <td align="right"><strong>1.12×</strong></td>
+      <td><code>HiGHS IPX</code></td>
+      <td align="right">37 / 49 (0 Bad)</td>
+      <td align="right">455.67 s</td>
+      <td align="right">430.47 s</td>
+      <td align="right">1.43×</td>
     </tr>
     <tr>
-      <td><strong><code>zlp</code> (ours, 1T)</strong></td>
+      <td><code>HiGHS HiPO</code></td>
+      <td align="right">39 / 49 (0 Bad)</td>
+      <td align="right">458.24 s</td>
+      <td align="right">442.98 s</td>
+      <td align="right">1.44×</td>
+    </tr>
+    <tr>
+      <td rowspan="10"><a href="https://miplib.zib.de/tag_benchmark.html"><strong>MIPLIB 2017 Benchmark-240 LP Relaxation</strong></a><br/>(<em>N</em> = 240, 120 s)</td>
+      <td rowspan="5"><strong>1T</strong></td>
+      <td><code>CPLEX 20.1</code></td>
       <td align="right"><strong>233 / 240 (0 Bad)</strong></td>
-      <td align="right"><strong>4.79 s</strong></td>
-      <td align="right"><strong>2.24 s</strong></td>
-      <td align="right"><strong>1.55×</strong></td>
-    </tr>
-    <tr>
-      <td><code>HiGHS (ae2dc9e) ipm</code></td>
-      <td align="right">226 / 240</td>
-      <td align="right">7.10 s</td>
-      <td align="right">3.44 s</td>
-      <td align="right">2.30×</td>
-    </tr>
-    <tr>
-      <td><code>HiGHS (ae2dc9e) choose</code></td>
-      <td align="right">216 / 240</td>
-      <td align="right">7.32 s</td>
-      <td align="right">3.20 s</td>
-      <td align="right">2.37×</td>
-    </tr>
-    <tr>
-      <td><code>CPLEX 20.1 (1T)</code></td>
-      <td align="right"><strong>233 / 240</strong></td>
       <td align="right"><strong>3.09 s</strong></td>
       <td align="right"><strong>1.40 s</strong></td>
       <td align="right"><strong>1.00×</strong></td>
     </tr>
     <tr>
+      <td><strong><code>zlp</code> (ours)</strong></td>
+      <td align="right"><strong>234 / 240 (0 Bad)</strong></td>
+      <td align="right"><strong>3.63 s</strong></td>
+      <td align="right"><strong>1.66 s</strong></td>
+      <td align="right"><strong>1.17×</strong></td>
+    </tr>
+    <tr>
+      <td><code>HiGHS IPX</code></td>
+      <td align="right">227 / 240 (0 Bad)</td>
+      <td align="right">6.84 s</td>
+      <td align="right">3.28 s</td>
+      <td align="right">2.21×</td>
+    </tr>
+    <tr>
+      <td><code>HiGHS Auto</code></td>
+      <td align="right">217 / 240 (0 Bad)</td>
+      <td align="right">7.16 s</td>
+      <td align="right">3.11 s</td>
+      <td align="right">2.32×</td>
+    </tr>
+    <tr>
+      <td><code>HiGHS HiPO</code></td>
+      <td align="right">223 / 240 (0 Bad)</td>
+      <td align="right">8.12 s</td>
+      <td align="right">4.20 s</td>
+      <td align="right">2.63×</td>
+    </tr>
+    <tr>
+      <td rowspan="5"><strong>16T</strong></td>
+      <td><code>CPLEX 20.1</code></td>
+      <td align="right"><strong>239 / 240 (0 Bad)</strong></td>
+      <td align="right"><strong>1.91 s</strong></td>
+      <td align="right"><strong>0.95 s</strong></td>
+      <td align="right"><strong>1.00×</strong></td>
+    </tr>
+    <tr>
+      <td><strong><code>zlp</code> (ours)</strong></td>
+      <td align="right"><strong>238 / 240 (0 Bad)</strong></td>
+      <td align="right"><strong>2.39 s</strong></td>
+      <td align="right"><strong>1.15 s</strong></td>
+      <td align="right"><strong>1.25×</strong></td>
+    </tr>
+    <tr>
+      <td><code>HiGHS IPX</code></td>
+      <td align="right">232 / 240 (0 Bad)</td>
+      <td align="right">5.81 s</td>
+      <td align="right">2.83 s</td>
+      <td align="right">3.04×</td>
+    </tr>
+    <tr>
+      <td><code>HiGHS Auto</code></td>
+      <td align="right">223 / 240 (0 Bad)</td>
+      <td align="right">6.38 s</td>
+      <td align="right">2.75 s</td>
+      <td align="right">3.34×</td>
+    </tr>
+    <tr>
+      <td><code>HiGHS HiPO</code></td>
+      <td align="right">227 / 240 (0 Bad)</td>
+      <td align="right">6.54 s</td>
+      <td align="right">3.39 s</td>
+      <td align="right">3.42×</td>
+    </tr>
+    <tr>
       <td rowspan="4"><a href="https://miplib.zib.de/tag_collection.html"><strong>Large-Scale LP Collection</strong></a><sup>*</sup><br/>(<em>N</em> = 1,197, 120 s)</td>
-      <td><strong><code>zlp</code> (ours, 1T)</strong></td>
+      <td rowspan="4"><strong>1T</strong></td>
+      <td><code>CPLEX 20.1</code></td>
+      <td align="right"><strong>1,113 / 1,197 (0 Bad)</strong></td>
+      <td align="right"><strong>4.37 s</strong></td>
+      <td align="right"><strong>1.76 s</strong></td>
+      <td align="right"><strong>1.00×</strong></td>
+    </tr>
+    <tr>
+      <td><strong><code>zlp</code> (ours)</strong></td>
       <td align="right"><strong>1,103 / 1,197 (0 Bad)</strong></td>
       <td align="right"><strong>5.96 s</strong></td>
       <td align="right"><strong>2.61 s</strong></td>
       <td align="right"><strong>1.37×</strong></td>
     </tr>
     <tr>
-      <td><code>HiGHS (ae2dc9e) ipm</code></td>
-      <td align="right">1,068 / 1,197</td>
+      <td><code>HiGHS IPX</code></td>
+      <td align="right">1,068 / 1,197 (0 Bad)</td>
       <td align="right">8.35 s</td>
       <td align="right">3.95 s</td>
       <td align="right">1.91×</td>
     </tr>
     <tr>
-      <td><code>HiGHS (ae2dc9e) choose</code></td>
-      <td align="right">1,033 / 1,197</td>
+      <td><code>HiGHS Auto</code></td>
+      <td align="right">1,033 / 1,197 (0 Bad)</td>
       <td align="right">9.25 s</td>
       <td align="right">4.08 s</td>
       <td align="right">2.12×</td>
     </tr>
-    <tr>
-      <td><code>CPLEX 20.1 (1T)</code></td>
-      <td align="right"><strong>1,113 / 1,197</strong></td>
-      <td align="right"><strong>4.37 s</strong></td>
-      <td align="right"><strong>1.76 s</strong></td>
-      <td align="right"><strong>1.00×</strong></td>
-    </tr>
   </tbody>
 </table>
 
-<sub>$^*$ Mittelmann LP49 covers all 49 public instances of the Mittelmann LPopt benchmark (excluding the 16 undisclosed instances). The Large-Scale LP Collection is a deduplicated pure-LP relaxation suite (excluding `INDICATORS` extensions): [MIPLIB 2017 Collection](https://miplib.zib.de/tag_collection.html) (1,023), UCP/UCTest (110), [MIPLIB 2010](https://miplib2010.zib.de/) (34), [MIPLIB 3.0](https://miplib2010.zib.de/miplib3/miplib.html) (18), and [MIPLIB 2003](https://miplib2010.zib.de/miplib2003/) (12). `Solved` counts all verified Optimal, Infeasible, and Unbounded terminations (e.g., `zlp` solves 1,093 Optimal + 9 Infeasible/Unbounded = 1,102 with 0 Bad). `SGM10 Ratio` is normalized to `1.00×` for the fastest solver on each benchmark; the best open-source and best overall clean results per benchmark are shown in **bold**.</sub>
+<sub>$^*$ Mittelmann LP49 covers all 49 public instances of the Mittelmann LPopt benchmark (excluding the 16 undisclosed instances). The Large-Scale LP Collection is a deduplicated pure-LP relaxation suite (excluding `INDICATORS` extensions): [MIPLIB 2017 Collection](https://miplib.zib.de/tag_collection.html) (1,023), UCP/UCTest (110), [MIPLIB 2010](https://miplib2010.zib.de/) (34), [MIPLIB 3.0](https://miplib2010.zib.de/miplib3/miplib.html) (18), and [MIPLIB 2003](https://miplib2010.zib.de/miplib2003/) (12). <sup>†</sup> 12T is the latest complete multi-thread LP49 run across `zlp`, `HiGHS IPX`, and `HiGHS HiPO`; full 16T LP49 results (including `CPLEX 20.1`) will replace 12T once all 16T sweeps finish. `SGM10 Ratio` is normalized to `1.00×` for the fastest solver within each `(Benchmark, Threads)` block; the best open-source and best overall clean results per block are shown in **bold**.</sub>
 
 ## License
 
