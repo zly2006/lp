@@ -22,19 +22,10 @@ zlp-pass = { path = "crates/zlp-pass" }
 zlp-telemetry = { path = "crates/zlp-telemetry" }
 zlp-simplex = { path = "crates/zlp-simplex" }
 zlp-ipm = { path = "crates/zlp-ipm" }
-crossbeam-queue = "0.3"
 faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg", "rayon"] }
-fast-float2 = "0.2"
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-lexopt = "0.3"
-memchr = "2"
-perf-event2 = "0.7.4"
-pprof = { version = "0.15.0", features = ["flamegraph"] }
-raw-cpuid = "11"
 rayon = "1.12.0"
 rustc-hash = "2"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1"
 
 [workspace.lints.clippy]
 # Numerical LP solver kernels favor explicit index loops, `% N == 0`,

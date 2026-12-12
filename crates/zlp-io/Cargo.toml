@@ -8,9 +8,9 @@ repository.workspace = true
 description = "LP model representation and MPS I/O (.mps, .mps.gz)"
 
 [dependencies]
-fast-float2.workspace = true
-flate2.workspace = true
-memchr.workspace = true
+fast-float2 = "0.2"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+memchr = "2"
 rustc-hash.workspace = true
 
 [lints]

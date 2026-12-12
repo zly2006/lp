@@ -12,7 +12,7 @@ zlp-simplex.workspace = true
 faer.workspace = true
 rayon.workspace = true
 serde.workspace = true
-crossbeam-queue.workspace = true
+crossbeam-queue = "0.3"
 
 [lints]
 workspace = true
