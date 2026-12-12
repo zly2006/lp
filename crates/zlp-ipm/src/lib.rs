@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Interior-point LP driver with original-unit verification and simplex recovery.
 
 pub use zlp_simplex::ipm_api as api;

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! IPX-style complementary dropping, dual push, and primal push.
 //!
 //! Pushes use original simplex coordinates: `[A I] x = 0`,

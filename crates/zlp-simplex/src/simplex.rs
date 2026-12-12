@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Dual simplex LP solver with DSE/Devex pricing, BFRT, equilibration scaling and Markowitz+FT LU.
 
 use crate::dual_rhs::{DualDevex, DualRhs};

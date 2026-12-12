@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Built-in hardware detection (`Intel`/`AMD`/`Apple`) and micro-benchmark
 //! calibration (`zlp --calibrate`) for Step-0 Roofline LP algorithm routing.
 

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Experiment harness: cold incremental dual simplex vs the command line's
 //! from-scratch dual route on the same `LpModel`.
 //!

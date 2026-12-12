@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Zero-sized no-op stubs compiled when the `mem-telemetry` feature is disabled.
 
 /// Zero-sized stub for `SliceSpan` when `mem-telemetry` is disabled.

@@ -2,6 +2,8 @@
 name = "zlp-simplex"
 version = "0.1.0"
 edition = "2024"
+authors.workspace = true
+license.workspace = true
 description = "Dual/primal simplex, incremental simplex, sparse LU factorization, scaling, and LP presolve"
 
 [dependencies]

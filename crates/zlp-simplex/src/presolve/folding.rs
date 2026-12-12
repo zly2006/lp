@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 use super::{INF_THRESH, Instant, exact_product, expired, splitmix64};
 use crate::mps::LpModel;
 use std::collections::{HashMap, VecDeque};

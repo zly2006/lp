@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Fast, numerically robust LP Presolve & Postsolve module (zero external dependencies).
 
 mod aggregate;

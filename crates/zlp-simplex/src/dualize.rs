@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Exact LP dualization for tall-and-narrow models (`m >> n`).
 //!
 //! Given a minimization LP:

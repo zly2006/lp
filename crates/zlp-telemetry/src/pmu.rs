@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Safe hardware PMU counter capture backed by `perf-event2` on Linux.
 
 /// Aggregated hardware PMU counter deltas over a profiled region.

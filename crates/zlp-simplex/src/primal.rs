@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Two-phase primal simplex with a piecewise-linear Phase 1 ratio test,
 //! Harris ratio testing, batched Phase 2 box flips, and segmented Devex pricing.
 //! Bound perturbations are removed before certification in original units.

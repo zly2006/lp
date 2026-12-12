@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Reversible barrier preparation and independent original-coordinate verification.
 
 use crate::dual_row::{INF, NONBASIC_MOVE_FREE};

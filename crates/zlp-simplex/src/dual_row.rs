@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Bound-Flipping Ratio Test (BFRT) for Dual Simplex (replaces ZLPDualRow).
 
 use crate::vector::{Bounds, SparseVec};

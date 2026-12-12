@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Sparse Markowitz LU factorization with Forrest-Tomlin updates
 //! and three-tier (hyper-sparse DFS / sparse / dense) FTRAN & BTRAN.
 

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 use super::{LoopOutcome, ParallelAxis, Presolver, expired};
 use zlp_pass::PassManager;
 pub use zlp_pass::{

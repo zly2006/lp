@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Standard MPS file reader (ROWS, COLUMNS, RHS, RANGES, BOUNDS, ENDATA).
 
 use crate::INF;

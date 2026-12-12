@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Sparse constraint matrix (CSC + partitioned CSR) for Simplex operations.
 
 use crate::vector::{SparseVec, TINY};

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Reusable top-level LP solver orchestration: Step-0 Roofline v2 routing,
 //! unified dualization probing, multi-thread portfolio racing, presolve/postsolve
 //! verification, and original-space recovery.

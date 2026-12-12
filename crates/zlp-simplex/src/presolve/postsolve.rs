@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 use super::{
     COST_TOL, PriceRounding, TightenedSides, folding, has_lb, has_ub, pivot_price, residual_sum,
 };

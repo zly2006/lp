@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Cross-platform cold-path sparse TLB/cache-line sampler and working-set accumulator.
 
 use crate::{DEFAULT_SAMPLE_MASK, STLB_REF_ENTRIES};

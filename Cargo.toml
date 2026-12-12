@@ -9,6 +9,10 @@ members = [
     "zlp",
 ]
 
+[workspace.package]
+authors = ["Liyan Zhao <i@zly2006.me>"]
+license = "MIT"
+
 [workspace.lints.clippy]
 # Numerical LP solver kernels favor explicit index loops, `% N == 0`,
 # NaN-safe negated float comparisons, and multi-parameter math routines.

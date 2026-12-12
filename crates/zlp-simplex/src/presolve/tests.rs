@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn assert_kkt(model: &LpModel, x: &[f64], y: &[f64], z: &[f64]) -> (f64, f64) {

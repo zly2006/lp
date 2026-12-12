@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Opt-in developer memory-locality, TLB, and hardware PMU telemetry (`mem-telemetry`).
 //!
 //! When the `mem-telemetry` Cargo feature is disabled (the default for all

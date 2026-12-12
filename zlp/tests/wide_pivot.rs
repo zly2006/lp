@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Run with cargo test -p zlp --profile dev-rel --test wide_pivot -- --ignored --nocapture
 use zlp::dual_row::INF;
 use zlp::mps::LpModel;

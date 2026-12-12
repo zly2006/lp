@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Compact hybrid sparse/dense vector and cache-aligned bound pair for simplex operations.
 
 use zlp_io::INF;

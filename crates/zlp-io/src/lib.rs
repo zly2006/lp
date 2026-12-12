@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! LP model representation and MPS I/O (`.mps`, `.mps.gz`).
 
 /// Canonical infinity bound used across MPS LP model I/O.

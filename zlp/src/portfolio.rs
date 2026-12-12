@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Production-grade adaptive parallel portfolio & cached thread-pool runtime.
 //!
 //! Generalized from the contest `OpPortfolio` (exponentially-decayed UCB1 with

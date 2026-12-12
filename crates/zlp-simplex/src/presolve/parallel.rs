@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 use super::{
     Bounds, Entry, INF, INF_THRESH, LoopOutcome, PostsolveOp, Presolver, PriceRounding,
     exact_product, exact_sum, expired, has_lb, has_ub, splitmix64,

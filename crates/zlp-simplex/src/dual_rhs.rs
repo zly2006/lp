@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Dual steepest-edge and Devex RHS pricing and candidate management.
 
 use crate::vector::{Bounds, SparseVec};

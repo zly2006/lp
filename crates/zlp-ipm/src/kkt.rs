@@ -1,4 +1,5 @@
-// Copyright (c) Liyan Zhao (zly2006), 2026, All rights reserved.
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
 
 //! Sparse, symbolically reusable Newton factorizations of the signed IPM system.
 //!

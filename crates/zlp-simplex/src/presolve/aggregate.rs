@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 use super::{
     AGGREGATION_MAX_FILL, AGGREGATION_PIVOT_THRESHOLD, Bounds, Entry, INF, LoopOutcome,
     PostsolveOp, Presolver, PriceRounding, TightenedSides, exact_product, exact_sum, expired,

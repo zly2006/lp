@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Power-of-two Ruiz and geometric equilibration for LP matrices.
 
 use crate::dual_row::INF;

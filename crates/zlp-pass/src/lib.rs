@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Shared LLVM-style deterministic presolve pass manager with gating,
 //! cooldowns, per-pass telemetry, and environment-variable toggling.
 

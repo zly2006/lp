@@ -2,6 +2,8 @@
 name = "zlp-io"
 version = "0.1.0"
 edition = "2024"
+authors.workspace = true
+license.workspace = true
 description = "LP model representation and MPS I/O (.mps, .mps.gz)"
 
 [dependencies]

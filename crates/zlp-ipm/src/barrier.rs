@@ -1,4 +1,5 @@
-// Copyright (c) Liyan Zhao (zly2006), 2026, All rights reserved.
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
 
 //! Infeasible-start Mehrotra barrier with Gondzio centrality corrections.
 //!

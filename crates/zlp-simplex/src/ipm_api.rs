@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Shared mathematical contracts and data structures for `zlp::ipm`.
 //!
 //! Interior-point method public API: form, options, KKT controls, and report types.

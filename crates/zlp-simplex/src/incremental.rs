@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Stateful incremental Dual Simplex LP solver with warm-start, basis snapshots,
 //! objective cutoff early exit, tableau row extraction (for GMI cuts), and row cut addition.
 

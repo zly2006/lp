@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Liyan Zhao <i@zly2006.me>
+// SPDX-License-Identifier: MIT
+
 //! Independent two-row blocks with exactly representable coefficients.
 //! Every twentieth pivot has an L edge and every twentieth U column has
 //! an off-diagonal and a non-unit pivot. Q swaps the two slots in each block.
