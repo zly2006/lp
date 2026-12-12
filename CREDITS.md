@@ -7,7 +7,7 @@
 ## 1. Open-Source Solvers & Engineering Inspirations
 
 - **[HiGHS](https://github.com/ERGO-Code/HiGHS)** (MIT License, ERGO-Code / University of Edinburgh):
-  - `zlp` draws architectural inspiration from HiGHS's Dual Revised Simplex, equilibration scaling, and its interior-point engines (**IPX** and **HiPO**), including KKT formulation heuristics, equilibrated crossover design, and numerical safeguards.
+  - Selected interior-point, KKT factorization, and crossover algorithms in `crates/zlp-ipm` (`barrier.rs`, `kkt.rs`, `crossover.rs`) are Rust ports adapted from HiGHS's **HiPO** and **IPX** engines (including blocked 2×2 Bunch–Kaufman regularization, `theta` damping, flop/nnz-scaled Gondzio MCC budgeting, `InverseSearch` basis repair, and fixed-slack dependency elimination).
   - Several small unit-test LP fixtures in `crates/zlp-ipm` are derived from HiGHS's MIT-licensed test suite (`check/instances`).
 - **[SoPlex](https://soplex.zib.de/)**, **[PaPILO](https://github.com/scipopt/papilo)**, and **[COIN-OR Clp](https://github.com/coin-or/Clp)**:
   - Engineering designs from these solvers informed our presolve reductions, postsolve restoration, and simplex numerical stability checks.
@@ -32,13 +32,16 @@
 
 ### Interior-Point Methods, Sparse KKT Factorizations & Crossover
 
+- **M. Arioli, J. W. Demmel, and I. S. Duff** (1989). *Solving sparse linear systems with sparse backward error*. SIAM Journal on Matrix Analysis and Applications, 10(2), 165–190. DOI: `10.1137/0610013`.
 - **N. Megiddo** (1991). *On finding primal- and dual-optimal bases*. ORSA Journal on Computing, 3(1), 63–65. DOI: `10.1287/ijoc.3.1.63`.
 - **S. Mehrotra** (1992). *On the implementation of a primal-dual interior point method*. SIAM Journal on Optimization, 2(4), 575–601. DOI: `10.1137/0802028`.
 - **R. E. Bixby and M. J. Saltzman** (1994). *Recovering an optimal LP basis from an interior point solution*. Operations Research Letters, 15(4), 169–178. DOI: `10.1016/0167-6377(94)90074-4`.
 - **J. Gondzio** (1996). *Multiple centrality corrections in a primal-dual method for linear programming*. Computational Optimization and Applications, 6(2), 137–156. DOI: `10.1007/BF00249643`.
 - **P. R. Amestoy, T. A. Davis, and I. S. Duff** (2004). *Algorithm 837: AMD, an approximate minimum degree ordering algorithm*. ACM Transactions on Mathematical Software, 30(3), 381–388. DOI: `10.1145/1024074.1024081`.
+- **O. Schenk and K. Gärtner** (2006). *On fast factorization pivoting methods for sparse symmetric indefinite systems*. Electronic Transactions on Numerical Analysis, 23, 158–179.
 - **J. Gondzio** (2012). *Interior point methods 25 years later*. European Journal of Operational Research, 218(3), 587–601. DOI: `10.1016/j.ejor.2011.09.017`.
 - **L. Schork and J. Gondzio** (2020). *Implementation of an interior point method with basis preconditioning*. Mathematical Programming Computation, 12(4), 603–635. DOI: `10.1007/s12532-020-00181-8`.
+- **F. Zanetti and J. Gondzio** (2025). *A new parallel interior point solver for linear programming (HiPO)*. HiGHS / ERGO-Code.
 
 ### LP Presolve, Equilibration Scaling & Symmetry Folding
 
