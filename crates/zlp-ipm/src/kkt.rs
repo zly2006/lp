@@ -5306,7 +5306,7 @@ impl SparsePlan {
         rhs_cols: usize,
         ctl: &Control<'_>,
     ) -> Result<Self, KktError> {
-        Self::analyze_inner(pattern, extra, ldlt, ordering, rhs_cols, None, None, ctl)
+        Self::analyze_inner(pattern, extra, ldlt, ordering, rhs_cols, None, None, true, ctl)
     }
 
     fn analyze_augmented(
@@ -5315,6 +5315,7 @@ impl SparsePlan {
         ordering: amd::Control,
         n_kept: usize,
         row_has_slack: &[bool],
+        enable_mlnd: bool,
         ctl: &Control<'_>,
     ) -> Result<Self, KktError> {
         Self::analyze_inner(
@@ -5325,10 +5326,12 @@ impl SparsePlan {
             1,
             None,
             Some((n_kept, row_has_slack)),
+            enable_mlnd,
             ctl,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn analyze_bounded(
         pattern: &Pattern,
         extra: usize,
@@ -5336,9 +5339,20 @@ impl SparsePlan {
         ordering: amd::Control,
         rhs_cols: usize,
         flops_cutoff: Option<f64>,
+        enable_mlnd: bool,
         ctl: &Control<'_>,
     ) -> Result<Self, KktError> {
-        Self::analyze_inner(pattern, extra, ldlt, ordering, rhs_cols, flops_cutoff, None, ctl)
+        Self::analyze_inner(
+            pattern,
+            extra,
+            ldlt,
+            ordering,
+            rhs_cols,
+            flops_cutoff,
+            None,
+            enable_mlnd,
+            ctl,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5350,6 +5364,7 @@ impl SparsePlan {
         rhs_cols: usize,
         flops_cutoff: Option<f64>,
         aug_guard: Option<(usize, &[bool])>,
+        enable_mlnd: bool,
         ctl: &Control<'_>,
     ) -> Result<Self, KktError> {
         let (n, nz) = (pattern.dim, pattern.row.len());
@@ -5369,7 +5384,8 @@ impl SparsePlan {
         // and immediately cancel MLND if AMD already yields a low-FLOP factor
         // so rejected or unnecessary MLND adds ~0s wall-clock overhead while
         // keeping the chosen ordering 100% deterministic across thread counts.
-        let mlnd_eligible = n >= 2_000
+        let mlnd_eligible = enable_mlnd
+            && n >= 2_000
             && nz <= 10_000_000
             && sum(base, bytes(nz, 64)) <= ctl.max_bytes / 2
             && !ctl.is_stopped();
@@ -6946,14 +6962,20 @@ struct NormalPlan {
 }
 
 impl NormalPlan {
-    fn analyze(f: Form<'_>, layout: &NormalLayout, ctl: &Control<'_>) -> Result<Self, KktError> {
-        Self::analyze_bounded(f, layout, None, ctl)
+    fn analyze(
+        f: Form<'_>,
+        layout: &NormalLayout,
+        enable_mlnd: bool,
+        ctl: &Control<'_>,
+    ) -> Result<Self, KktError> {
+        Self::analyze_bounded(f, layout, None, enable_mlnd, ctl)
     }
 
     fn analyze_bounded(
         f: Form<'_>,
         layout: &NormalLayout,
         work_cutoff: Option<f64>,
+        enable_mlnd: bool,
         ctl: &Control<'_>,
     ) -> Result<Self, KktError> {
         // All original diagonals and the largest clique must reach SparsePlan.
@@ -6997,6 +7019,7 @@ impl NormalPlan {
             amd::Control::default(),
             layout.dense.len().clamp(1, WOODBURY_BATCH),
             flops_cutoff,
+            enable_mlnd,
             ctl,
         )?;
         sparse.required = sparse.required.max(pattern_peak);
@@ -7017,7 +7040,7 @@ impl<'a> NormalEquationsKkt<'a> {
         validate(f, opt, ctl)?;
         budget(common_bytes(f), ctl)?;
         let layout = NormalLayout::new(f, opt, ctl)?;
-        let plan = NormalPlan::analyze(f, &layout, ctl)?;
+        let plan = NormalPlan::analyze(f, &layout, opt.enable_mlnd, ctl)?;
         Self::from_plan(f, opt, ctl, layout, plan)
     }
 
@@ -7767,11 +7790,15 @@ pub struct AugmentedKkt<'a> {
 impl<'a> AugmentedKkt<'a> {
     pub fn analyze(f: Form<'a>, opt: &KktOptions, ctl: &Control<'_>) -> Result<Self, KktError> {
         validate(f, opt, ctl)?;
-        let plan = Self::plan(f, ctl)?;
+        let plan = Self::plan(f, opt.enable_mlnd, ctl)?;
         Self::from_plan(f, opt, ctl, plan)
     }
 
-    fn plan(f: Form<'_>, ctl: &Control<'_>) -> Result<(SparsePlan, AugReduction), KktError> {
+    fn plan(
+        f: Form<'_>,
+        enable_mlnd: bool,
+        ctl: &Control<'_>,
+    ) -> Result<(SparsePlan, AugReduction), KktError> {
         let a = f.structural;
         let m = f.num_rows();
         let mut kept_cols = Vec::with_capacity(a.cols);
@@ -7839,6 +7866,7 @@ impl<'a> AugmentedKkt<'a> {
             ordering,
             n_kept,
             &row_has_slack,
+            enable_mlnd,
             ctl,
         )?;
         // Account for per-refactor Schur elimination of degree-0/1 columns.
@@ -8368,14 +8396,14 @@ fn select_plan(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<KktPl
         );
     }
     if opt.formulation == KktFormulation::Augmented {
-        return AugmentedKkt::plan(f, ctl).map(KktPlan::Augmented);
+        return AugmentedKkt::plan(f, opt.enable_mlnd, ctl).map(KktPlan::Augmented);
     }
     budget(common_bytes(f), ctl)?;
     let layout = match NormalLayout::new(f, opt, ctl) {
         Ok(layout) => layout,
         Err(KktError::Interrupted) => return Err(KktError::Interrupted),
         Err(e) if opt.formulation == KktFormulation::NormalEquations => return Err(e),
-        Err(_) => return AugmentedKkt::plan(f, ctl).map(KktPlan::Augmented),
+        Err(_) => return AugmentedKkt::plan(f, opt.enable_mlnd, ctl).map(KktPlan::Augmented),
     };
     if prof {
         eprintln!(
@@ -8387,7 +8415,7 @@ fn select_plan(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<KktPl
     }
     if opt.formulation == KktFormulation::NormalEquations {
         let t0 = Instant::now();
-        let ne = NormalPlan::analyze(f, &layout, ctl)?;
+        let ne = NormalPlan::analyze(f, &layout, opt.enable_mlnd, ctl)?;
         if prof {
             log_sparse_plan("NE(forced)", &ne.sparse, ne.work(&layout), t0.elapsed().as_secs_f64());
         }
@@ -8401,7 +8429,7 @@ fn select_plan(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<KktPl
         && f.num_vars() >= f.num_rows().saturating_mul(8)
         && layout.dense.len() <= 64
     {
-        match NormalPlan::analyze(f, &layout, ctl) {
+        match NormalPlan::analyze(f, &layout, opt.enable_mlnd, ctl) {
             Ok(ne) => return Ok(KktPlan::Normal(layout, ne)),
             Err(KktError::Interrupted) => return Err(KktError::Interrupted),
             Err(_) => {}
@@ -8418,7 +8446,7 @@ fn select_plan(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<KktPl
         && f.structural.cols >= f.num_rows().saturating_add(f.num_rows() / 2)
     {
         let t_ne = Instant::now();
-        match NormalPlan::analyze(f, &layout, ctl) {
+        match NormalPlan::analyze(f, &layout, opt.enable_mlnd, ctl) {
             Ok(ne) => {
                 let aug_min_nnz = f
                     .num_rows()
@@ -8471,8 +8499,8 @@ fn select_plan(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<KktPl
         };
         let t_both = Instant::now();
         let (aug_res, ne_res) = rayon::join(
-            || AugmentedKkt::plan(f, &half_ctl),
-            || NormalPlan::analyze(f, &layout, &half_ctl),
+            || AugmentedKkt::plan(f, opt.enable_mlnd, &half_ctl),
+            || NormalPlan::analyze(f, &layout, opt.enable_mlnd, &half_ctl),
         );
         if matches!(aug_res, Err(KktError::Interrupted))
             || matches!(ne_res, Err(KktError::Interrupted))
@@ -8502,11 +8530,11 @@ fn select_plan(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<KktPl
         }
     }
     let t_aug = Instant::now();
-    let aug = match AugmentedKkt::plan(f, ctl) {
+    let aug = match AugmentedKkt::plan(f, opt.enable_mlnd, ctl) {
         Ok(plan) => plan,
         Err(KktError::Interrupted) => return Err(KktError::Interrupted),
         Err(_) => {
-            let ne = NormalPlan::analyze(f, &layout, ctl)?;
+            let ne = NormalPlan::analyze(f, &layout, opt.enable_mlnd, ctl)?;
             return Ok(KktPlan::Normal(layout, ne));
         }
     };
@@ -8528,7 +8556,8 @@ fn select_plan(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<KktPl
         ..*ctl
     };
     let t_ne = Instant::now();
-    let mut normal = NormalPlan::analyze_bounded(f, &layout, Some(aug_work), &remaining);
+    let mut normal =
+        NormalPlan::analyze_bounded(f, &layout, Some(aug_work), opt.enable_mlnd, &remaining);
     if matches!(&normal, Err(KktError::MemoryBudget { required_bytes, .. }) if *required_bytes > ctl.max_bytes)
     {
         if prof {
@@ -8539,7 +8568,7 @@ fn select_plan(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<KktPl
     let mut retained = Some(aug);
     if matches!(normal, Err(KktError::MemoryBudget { .. })) {
         drop(retained.take());
-        normal = NormalPlan::analyze_bounded(f, &layout, Some(aug_work), ctl);
+        normal = NormalPlan::analyze_bounded(f, &layout, Some(aug_work), opt.enable_mlnd, ctl);
     }
     if prof {
         match &normal {
@@ -8569,7 +8598,7 @@ fn select_plan(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<KktPl
             check_stop(ctl)?;
             Ok(KktPlan::Augmented(match retained {
                 Some(plan) => plan,
-                None => AugmentedKkt::plan(f, ctl)?,
+                None => AugmentedKkt::plan(f, opt.enable_mlnd, ctl)?,
             }))
         }
     }
@@ -9716,7 +9745,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let p = Problem::new(m, &columns, (0..m as u32).collect());
-        let (plan, red) = AugmentedKkt::plan(p.form(), &Control::default()).unwrap();
+        let (plan, red) = AugmentedKkt::plan(p.form(), true, &Control::default()).unwrap();
         let mut last = plan.permutation[plan.permutation.len() - 2..].to_vec();
         last.sort_unstable();
         assert_eq!(last, [0, red.kept_cols.len()]);
@@ -9853,8 +9882,8 @@ mod tests {
             let f = p.form();
             let layout = NormalLayout::new(f, &opt, &ctl).unwrap();
             assert_eq!(layout.dense.len(), k as usize);
-            let ne = NormalPlan::analyze(f, &layout, &ctl).unwrap();
-            let (as_plan, _) = AugmentedKkt::plan(f, &ctl).unwrap();
+            let ne = NormalPlan::analyze(f, &layout, true, &ctl).unwrap();
+            let (as_plan, _) = AugmentedKkt::plan(f, true, &ctl).unwrap();
             let as_work = as_plan.augmented_work();
             assert_eq!(ne.work(&layout) > as_work, augmented);
             // Each candidate fits alone. The comparison must not require the
@@ -9891,9 +9920,9 @@ mod tests {
         let ctl = Control::default();
         let opt = KktOptions::default();
         let layout = NormalLayout::new(f, &opt, &ctl).unwrap();
-        let as_work = AugmentedKkt::plan(f, &ctl).unwrap().0.augmented_work();
+        let as_work = AugmentedKkt::plan(f, true, &ctl).unwrap().0.augmented_work();
         assert!(layout.lower_bound(f.num_rows()) < as_work);
-        assert!(NormalPlan::analyze(f, &layout, &ctl).unwrap().work(&layout) > as_work);
+        assert!(NormalPlan::analyze(f, &layout, true, &ctl).unwrap().work(&layout) > as_work);
         let reg = Reg {
             primal: 0.2,
             dual: 1.0,
@@ -10270,7 +10299,7 @@ mod tests {
         // double-counted AMD scratch + 16 bytes/fill). With exact supernodal
         // index accounting, estimated_bytes drops by ~7-8 bytes per factor entry.
         let layout = NormalLayout::new(p.form(), &opt, &ctl).unwrap();
-        let plan = NormalPlan::analyze(p.form(), &layout, &ctl).unwrap();
+        let plan = NormalPlan::analyze(p.form(), &layout, true, &ctl).unwrap();
         let base = SparsePlan::base_bytes(plan.pattern.dim, plan.pattern.row.len(), layout.extra);
         let old_numeric_peak = sum(
             base,
@@ -12240,5 +12269,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn kkt_options_enable_mlnd_defaults_true_and_disables_mlnd_ordering() {
+        assert!(KktOptions::default().enable_mlnd);
+
+        // Build a 22x22x22 3D 7-point grid (n = 10648 >= 2000) where AMD triggers
+        // `want_mlnd` (`flops >= 2e8 && flops/fill >= 80`) and verify that
+        // `enable_mlnd = false` skips MLND and keeps the exact AMD permutation.
+        let (gx, gy, gz) = (22usize, 22usize, 22usize);
+        let n = gx * gy * gz;
+        let id = |x: usize, y: usize, z: usize| (z * gy + y) * gx + x;
+        let (mut ptr, mut row) = (Vec::with_capacity(n + 1), Vec::with_capacity(n * 4));
+        ptr.push(0);
+        for z in 0..gz {
+            for y in 0..gy {
+                for x in 0..gx {
+                    let c = id(x, y, z);
+                    row.push(c);
+                    if x + 1 < gx {
+                        row.push(id(x + 1, y, z));
+                    }
+                    if y + 1 < gy {
+                        row.push(id(x, y + 1, z));
+                    }
+                    if z + 1 < gz {
+                        row.push(id(x, y, z + 1));
+                    }
+                    ptr.push(row.len());
+                }
+            }
+        }
+        let pat = Pattern { dim: n, ptr, row };
+        let ctl = Control {
+            threads: 4,
+            ..Default::default()
+        };
+        let plan_amd_only =
+            SparsePlan::analyze_bounded(&pat, 0, false, Default::default(), 1, None, false, &ctl)
+                .unwrap();
+        let plan_with_mlnd =
+            SparsePlan::analyze_bounded(&pat, 0, false, Default::default(), 1, None, true, &ctl)
+                .unwrap();
+        assert!(
+            plan_amd_only.factor_flops >= 2.0e8
+                && plan_amd_only.factor_flops >= 80.0 * plan_amd_only.fill as f64,
+            "3D grid test must exercise the want_mlnd gate (flops={:.2e}, fill={})",
+            plan_amd_only.factor_flops,
+            plan_amd_only.fill
+        );
+        assert!(
+            plan_with_mlnd.factor_flops <= plan_amd_only.factor_flops,
+            "MLND-enabled plan must never choose a strictly worse FLOP ordering"
+        );
+        let mut scratch = MemBuffer::new(SparsePlan::analysis_scratch(n, pat.row.len()));
+        let (pure_amd_perm, _) =
+            SparsePlan::order(&pat, Default::default(), MemStack::new(&mut scratch), &ctl).unwrap();
+        assert_eq!(
+            plan_amd_only.permutation, pure_amd_perm,
+            "enable_mlnd=false must strictly keep the pure AMD permutation"
+        );
     }
 }

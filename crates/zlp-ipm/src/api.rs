@@ -142,10 +142,18 @@ pub enum KktFormulation {
     Augmented,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct KktOptions {
     pub formulation: KktFormulation,
     pub enable_woodbury: bool,
+    /// Allow Multilevel Nested Dissection (MLND) ordering alongside AMD on
+    /// large high-FLOP KKT graphs (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub enable_mlnd: bool,
     pub max_refinement_steps: usize,
     pub refinement_tol: f64,
     /// Measured wall-time cost multiplier of indefinite Augmented LDL^T
@@ -159,6 +167,7 @@ impl Default for KktOptions {
         Self {
             formulation: KktFormulation::Auto,
             enable_woodbury: true,
+            enable_mlnd: true,
             max_refinement_steps: 3,
             refinement_tol: 1e-12,
             augmented_cost_multiplier: 1.0,
