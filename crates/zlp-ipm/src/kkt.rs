@@ -5378,12 +5378,17 @@ impl SparsePlan {
             MemBuffer::try_new(req).map_err(|_| failed("analysis workspace allocation failed"))?;
         let t0 = Instant::now();
         // On geometric/PDE/multiscale LP graphs, greedy AMD can suffer severe
-        // separator drift and create dense root cliques (`flops >= 2e8`,
-        // `flops/fill >= 80`). When `ctl.threads > 1` on eligible large graphs
-        // (`n >= 2_000`), overlap deterministic MLND with AMD via `rayon::join`
-        // and immediately cancel MLND if AMD already yields a low-FLOP factor
-        // so rejected or unnecessary MLND adds ~0s wall-clock overhead while
-        // keeping the chosen ordering 100% deterministic across thread counts.
+        // separator drift and create dense root cliques. Empirical profiling across
+        // 87 general LP instances (Mittelmann LPopt + MIPLIB-240, 91 decisions)
+        // shows 0/20 MLND wins below fill-weighted mean front width
+        // `flops/fill < 400` (first winner at 439.6, 66% win rate above 400),
+        // while below 350 MLND burns up to 7.5s per solve on banded/scheduling
+        // graphs (`savsched1`, `neos5251015`, `cont1`, `cont11`, `shs1023`).
+        const MLND_MIN_FLOPS: f64 = 2.0e8;
+        const MLND_MIN_FLOPS_PER_FILL: f64 = 350.0;
+        let wants_mlnd = |fill: usize, flops: f64| -> bool {
+            flops >= MLND_MIN_FLOPS && flops >= MLND_MIN_FLOPS_PER_FILL * fill as f64
+        };
         let mlnd_eligible = enable_mlnd
             && n >= 2_000
             && nz <= 10_000_000
@@ -5447,9 +5452,7 @@ impl SparsePlan {
                 || {
                     let res = run_amd_and_counts(&mut scratch);
                     let want_mlnd = match &res {
-                        Ok((_, _, _, _, _, fill, flops, _, _)) => {
-                            *flops >= 2.0e8 && *flops >= 80.0 * (*fill as f64)
-                        }
+                        Ok((_, _, _, _, _, fill, flops, _, _)) => wants_mlnd(*fill, *flops),
                         Err(_) => false,
                     };
                     if !want_mlnd {
@@ -5461,7 +5464,7 @@ impl SparsePlan {
             );
             let (permutation, upper, dest, etree, counts, fill, factor_flops, t_amd, t_cnt) =
                 amd_res?;
-            let want_mlnd = factor_flops >= 2.0e8 && factor_flops >= 80.0 * fill as f64;
+            let want_mlnd = wants_mlnd(fill, factor_flops);
             let nd_opt = if want_mlnd { mlnd_res.ok() } else { None };
             (
                 permutation,
@@ -5478,11 +5481,7 @@ impl SparsePlan {
         } else {
             let (permutation, upper, dest, etree, counts, fill, factor_flops, t_amd, t_cnt) =
                 run_amd_and_counts(&mut scratch)?;
-            let nd_opt = if mlnd_eligible
-                && factor_flops >= 2.0e8
-                && factor_flops >= 80.0 * fill as f64
-                && !ctl.is_stopped()
-            {
+            let nd_opt = if mlnd_eligible && wants_mlnd(fill, factor_flops) && !ctl.is_stopped() {
                 mlnd_order_interruptible(pattern, ordering, ctl).ok()
             } else {
                 None
@@ -12275,10 +12274,10 @@ mod tests {
     fn kkt_options_enable_mlnd_defaults_true_and_disables_mlnd_ordering() {
         assert!(KktOptions::default().enable_mlnd);
 
-        // Build a 22x22x22 3D 7-point grid (n = 10648 >= 2000) where AMD triggers
-        // `want_mlnd` (`flops >= 2e8 && flops/fill >= 80`) and verify that
+        // Build a 24x24x24 3D 7-point grid (n = 13824 >= 2000) where AMD triggers
+        // `want_mlnd` (`flops >= 2e8 && flops/fill >= 350`) and verify that
         // `enable_mlnd = false` skips MLND and keeps the exact AMD permutation.
-        let (gx, gy, gz) = (22usize, 22usize, 22usize);
+        let (gx, gy, gz) = (24usize, 24usize, 24usize);
         let n = gx * gy * gz;
         let id = |x: usize, y: usize, z: usize| (z * gy + y) * gx + x;
         let (mut ptr, mut row) = (Vec::with_capacity(n + 1), Vec::with_capacity(n * 4));
@@ -12314,7 +12313,7 @@ mod tests {
                 .unwrap();
         assert!(
             plan_amd_only.factor_flops >= 2.0e8
-                && plan_amd_only.factor_flops >= 80.0 * plan_amd_only.fill as f64,
+                && plan_amd_only.factor_flops >= 350.0 * plan_amd_only.fill as f64,
             "3D grid test must exercise the want_mlnd gate (flops={:.2e}, fill={})",
             plan_amd_only.factor_flops,
             plan_amd_only.fill
