@@ -227,8 +227,8 @@ struct BkPivotRef<'a> {
 
 impl<'a> BkPivotRef<'a> {
     #[inline]
-    fn sn_has_pivots(&self, b: usize) -> bool {
-        self.flags.get(b).copied().unwrap_or(0) != 0
+    fn sn_flags(&self, b: usize) -> u8 {
+        self.flags.get(b).copied().unwrap_or(0)
     }
 }
 
@@ -785,7 +785,7 @@ fn factor_simplicial(
 /// Solve a diagonal tile and update its trailing panel. With one RHS these
 /// are matrix-vector products: streaming multiple columns together reuses each
 /// RHS entry, and avoids a general GEMM dispatch on every small supernode.
-#[inline]
+#[inline(always)]
 fn solve_panel<const WIDTH: usize, const TRANSPOSE: bool>(
     panel: &[f64],
     stride: usize,
@@ -793,9 +793,10 @@ fn solve_panel<const WIDTH: usize, const TRANSPOSE: bool>(
     x: &mut [f64],
     unit: bool,
 ) {
+    let x_len = x.len();
     let cols: [&[f64]; WIDTH] = std::array::from_fn(|j| {
         let begin = (start + j) * stride + start;
-        &panel[begin..begin + stride - start]
+        &panel[begin..begin + x_len - start]
     });
     let (tile, tail) = x[start..].split_at_mut(WIDTH);
     if TRANSPOSE {
@@ -896,6 +897,266 @@ fn solve_supernode_local<const TRANSPOSE: bool>(
     }
 }
 
+/// Solve a `jb × jb` triangular diagonal block in place using register-blocked
+/// 8/4/2/1-column SIMD panels (`panel` starts at column `0`, row `0` of the supernode).
+#[inline]
+fn solve_diag_block<const TRANSPOSE: bool>(
+    panel: &[f64],
+    stride: usize,
+    j0: usize,
+    jb: usize,
+    unit: bool,
+    head: &mut [f64],
+) {
+    debug_assert_eq!(head.len(), jb);
+    let sub = &panel[j0 * stride + j0..];
+    let mut done = 0;
+    macro_rules! tile {
+        ($w:literal) => {{
+            let start = if TRANSPOSE { jb - done - $w } else { done };
+            solve_panel::<$w, TRANSPOSE>(sub, stride, start, head, unit);
+            done += $w;
+        }};
+    }
+    while jb - done >= 8 {
+        tile!(8);
+    }
+    if jb - done >= 4 {
+        tile!(4);
+    }
+    if jb - done >= 2 {
+        tile!(2);
+    }
+    if done < jb {
+        solve_panel::<1, TRANSPOSE>(sub, stride, if TRANSPOSE { 0 } else { done }, head, unit);
+    }
+}
+
+/// Apply `y_strip -= A[:, col_start..col_start+WIDTH] * x` using 8-lane SIMD
+/// updates so `y_strip` stays hot in L1d across all `WIDTH` columns.
+#[inline]
+fn gemv_colmajor_tile<const WIDTH: usize>(
+    panel: &[f64],
+    stride: usize,
+    base_row: usize,
+    col_start: usize,
+    neg_weights: [f64; WIDTH],
+    y_strip: &mut [f64],
+) {
+    let m = y_strip.len();
+    let cols: [&[f64]; WIDTH] = std::array::from_fn(|j| {
+        let begin = (col_start + j) * stride + base_row;
+        &panel[begin..begin + m]
+    });
+    let (dst_chunks, dst_rem) = y_strip.as_chunks_mut::<8>();
+    let (nc, nr) = (dst_chunks.len(), dst_rem.len());
+    let col_chunks = cols.map(|col| col[..nc * 8 + nr].as_chunks::<8>());
+    for (idx, dst) in dst_chunks.iter_mut().enumerate() {
+        let mut acc = *dst;
+        for j in 0..WIDTH {
+            let c = &col_chunks[j].0[..nc][idx];
+            let nw = neg_weights[j];
+            for lane in 0..8 {
+                acc[lane] = nw.mul_add(c[lane], acc[lane]);
+            }
+        }
+        *dst = acc;
+    }
+    for (i, dst) in dst_rem.iter_mut().enumerate() {
+        let mut v = *dst;
+        for j in 0..WIDTH {
+            v = neg_weights[j].mul_add(col_chunks[j].1[..nr][i], v);
+        }
+        *dst = v;
+    }
+}
+
+/// Update one L1-resident row strip `y_strip -= panel[base_row.., col0..col0+k] * x`.
+#[inline]
+fn gemv_colmajor_strip(
+    panel: &[f64],
+    stride: usize,
+    base_row: usize,
+    col0: usize,
+    k: usize,
+    x: &[f64],
+    y_strip: &mut [f64],
+) {
+    let mut j = 0;
+    while k - j >= 8 {
+        let nw = std::array::from_fn(|t| -x[j + t]);
+        gemv_colmajor_tile::<8>(panel, stride, base_row, col0 + j, nw, y_strip);
+        j += 8;
+    }
+    if k - j >= 4 {
+        let nw = std::array::from_fn(|t| -x[j + t]);
+        gemv_colmajor_tile::<4>(panel, stride, base_row, col0 + j, nw, y_strip);
+        j += 4;
+    }
+    if k - j >= 2 {
+        gemv_colmajor_tile::<2>(panel, stride, base_row, col0 + j, [-x[j], -x[j + 1]], y_strip);
+        j += 2;
+    }
+    if j < k {
+        gemv_colmajor_tile::<1>(panel, stride, base_row, col0 + j, [-x[j]], y_strip);
+    }
+}
+
+/// Zero-allocation, bit-deterministic column-major GEMV `y -= A * x`.
+///
+/// Partitions output rows across Rayon workers (never columns), avoiding
+/// per-call scratch allocations and post-reductions while guaranteeing
+/// bit-identical floating-point results across all thread counts.
+fn gemv_colmajor_sub(
+    panel: &[f64],
+    stride: usize,
+    row0: usize,
+    col0: usize,
+    x: &[f64],
+    y: &mut [f64],
+    avail_threads: usize,
+) {
+    let (m, k) = (y.len(), x.len());
+    if m == 0 || k == 0 {
+        return;
+    }
+    const STRIP: usize = 512;
+    if avail_threads > 1 && m >= 128 && m * k >= 131_072 {
+        let chunk_rows = (m.div_ceil(avail_threads * 2).clamp(64, STRIP) + 7) & !7;
+        y.par_chunks_mut(chunk_rows).enumerate().for_each(|(ci, y_chunk)| {
+            gemv_colmajor_strip(panel, stride, row0 + ci * chunk_rows, col0, k, x, y_chunk);
+        });
+    } else if m <= STRIP {
+        gemv_colmajor_strip(panel, stride, row0, col0, k, x, y);
+    } else {
+        for (ci, y_chunk) in y.chunks_mut(STRIP).enumerate() {
+            gemv_colmajor_strip(panel, stride, row0 + ci * STRIP, col0, k, x, y_chunk);
+        }
+    }
+}
+
+/// Apply `y_tile -= A[:, col_start..col_start+WIDTH]^T * x` streaming `x` once
+/// across `WIDTH` columns with four independent FMA lanes per column.
+#[inline]
+fn gemv_colmajor_t_tile<const WIDTH: usize>(
+    panel: &[f64],
+    stride: usize,
+    row0: usize,
+    col_start: usize,
+    x: &[f64],
+    y_tile: &mut [f64],
+) {
+    let m = x.len();
+    let cols: [&[f64]; WIDTH] = std::array::from_fn(|j| {
+        let begin = (col_start + j) * stride + row0;
+        &panel[begin..begin + m]
+    });
+    let (b_chunks, b_rem) = x.as_chunks::<4>();
+    let (nc, nr) = (b_chunks.len(), b_rem.len());
+    let col_chunks = cols.map(|col| col[..nc * 4 + nr].as_chunks::<4>());
+    let mut sums = [[0.0_f64; 4]; WIDTH];
+    for (idx, b) in b_chunks.iter().enumerate() {
+        for j in 0..WIDTH {
+            let a = &col_chunks[j].0[..nc][idx];
+            for lane in 0..4 {
+                sums[j][lane] = a[lane].mul_add(b[lane], sums[j][lane]);
+            }
+        }
+    }
+    for j in 0..WIDTH {
+        let mut v = y_tile[j] - ((sums[j][0] + sums[j][1]) + (sums[j][2] + sums[j][3]));
+        for (&a, &b) in col_chunks[j].1[..nr].iter().zip(b_rem) {
+            v -= a * b;
+        }
+        y_tile[j] = v;
+    }
+}
+
+/// Update a contiguous column chunk `y_chunk -= panel[row0.., col_base..]^T * x`.
+#[inline]
+fn gemv_colmajor_t_cols(
+    panel: &[f64],
+    stride: usize,
+    row0: usize,
+    col_base: usize,
+    x: &[f64],
+    y_chunk: &mut [f64],
+) {
+    let kc = y_chunk.len();
+    let mut j = 0;
+    while kc - j >= 8 {
+        gemv_colmajor_t_tile::<8>(panel, stride, row0, col_base + j, x, &mut y_chunk[j..j + 8]);
+        j += 8;
+    }
+    if kc - j >= 4 {
+        gemv_colmajor_t_tile::<4>(panel, stride, row0, col_base + j, x, &mut y_chunk[j..j + 4]);
+        j += 4;
+    }
+    if kc - j >= 2 {
+        gemv_colmajor_t_tile::<2>(panel, stride, row0, col_base + j, x, &mut y_chunk[j..j + 2]);
+        j += 2;
+    }
+    if j < kc {
+        gemv_colmajor_t_tile::<1>(panel, stride, row0, col_base + j, x, &mut y_chunk[j..j + 1]);
+    }
+}
+
+/// Zero-allocation, bit-deterministic transposed column-major GEMV `y -= A^T * x`.
+///
+/// Partitions output entries across Rayon workers in 8-column register tiles so
+/// each column computes the exact same 4-lane SIMD dot product on 1T..NT.
+fn gemv_colmajor_t_sub(
+    panel: &[f64],
+    stride: usize,
+    row0: usize,
+    col0: usize,
+    x: &[f64],
+    y: &mut [f64],
+    avail_threads: usize,
+) {
+    let (m, k) = (x.len(), y.len());
+    if m == 0 || k == 0 {
+        return;
+    }
+    if avail_threads > 1 && k >= 16 && m * k >= 131_072 {
+        let chunk_cols = (k.div_ceil(avail_threads * 2).max(8) + 7) & !7;
+        y.par_chunks_mut(chunk_cols).enumerate().for_each(|(ci, y_chunk)| {
+            gemv_colmajor_t_cols(panel, stride, row0, col0 + ci * chunk_cols, x, y_chunk);
+        });
+    } else {
+        gemv_colmajor_t_cols(panel, stride, row0, col0, x, y);
+    }
+}
+
+/// Four-way unrolled indirect dot product `sum_k panel_tail[k] * x[rows[k]]`
+/// breaking FMA latency chains on width-1 backward solves.
+///
+/// # Safety
+/// Every index `r` in `rows` must be strictly less than the length of the
+/// allocation backing `x_ptr`, and `panel_tail.len() == rows.len()`.
+#[inline]
+unsafe fn dot_gather_4way(panel_tail: &[f64], rows: &[usize], x_ptr: *const f64) -> f64 {
+    debug_assert_eq!(panel_tail.len(), rows.len());
+    let (l_chunks, l_rem) = panel_tail.as_chunks::<4>();
+    let (r_chunks, r_rem) = rows.as_chunks::<4>();
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+    for (l, r) in l_chunks.iter().zip(r_chunks) {
+        // SAFETY: Caller guarantees every `r[lane]` is in bounds of `x_ptr`.
+        unsafe {
+            s0 = l[0].mul_add(*x_ptr.add(r[0]), s0);
+            s1 = l[1].mul_add(*x_ptr.add(r[1]), s1);
+            s2 = l[2].mul_add(*x_ptr.add(r[2]), s2);
+            s3 = l[3].mul_add(*x_ptr.add(r[3]), s3);
+        }
+    }
+    let mut acc = (s0 + s1) + (s2 + s3);
+    for (&l, &r) in l_rem.iter().zip(r_rem) {
+        // SAFETY: Caller guarantees `r` is in bounds of `x_ptr`.
+        acc = l.mul_add(unsafe { *x_ptr.add(r) }, acc);
+    }
+    acc
+}
+
 /// Blocked parallel supernode triangular solve for large dense fronts where
 /// single-threaded streaming GEMV leaves worker threads idle.
 fn solve_supernode_local_par<const TRANSPOSE: bool>(
@@ -911,25 +1172,14 @@ fn solve_supernode_local_par<const TRANSPOSE: bool>(
         return;
     }
     const BLOCK: usize = 256;
-    let par = faer_par(avail_threads);
-    let p_mat = MatRef::from_column_major_slice(panel, stride, width);
     if !TRANSPOSE {
         let mut start = 0;
         while start < width {
             let bw = (width - start).min(BLOCK);
-            let diag = p_mat.submatrix(start, start, bw, bw);
             let (head, tail) = local[start..].split_at_mut(bw);
-            let x_blk = MatMut::from_column_major_slice_mut(head, bw, 1);
-            if ldlt {
-                triangular_solve::solve_unit_lower_triangular_in_place(diag, x_blk, Par::Seq);
-            } else {
-                triangular_solve::solve_lower_triangular_in_place(diag, x_blk, Par::Seq);
-            }
+            solve_diag_block::<false>(panel, stride, start, bw, ldlt, head);
             if !tail.is_empty() {
-                let bot = p_mat.submatrix(start + bw, start, stride - start - bw, bw);
-                let x_src = MatRef::from_column_major_slice(head, bw, 1);
-                let y_dst = MatMut::from_column_major_slice_mut(tail, tail.len(), 1);
-                dense_matmul(y_dst, Accum::Add, bot, x_src, -1.0_f64, par);
+                gemv_colmajor_sub(panel, stride, start + bw, start, head, tail, avail_threads);
             }
             start += bw;
         }
@@ -943,28 +1193,11 @@ fn solve_supernode_local_par<const TRANSPOSE: bool>(
         while end > 0 {
             let start = end.saturating_sub(BLOCK);
             let bw = end - start;
-            let diag = p_mat.submatrix(start, start, bw, bw);
             let (head, tail) = local[start..].split_at_mut(bw);
             if !tail.is_empty() {
-                let bot = p_mat.submatrix(start + bw, start, stride - start - bw, bw);
-                let x_tail = MatRef::from_column_major_slice(tail, tail.len(), 1);
-                let y_head = MatMut::from_column_major_slice_mut(head, bw, 1);
-                dense_matmul(y_head, Accum::Add, bot.transpose(), x_tail, -1.0_f64, par);
+                gemv_colmajor_t_sub(panel, stride, start + bw, start, tail, head, avail_threads);
             }
-            let x_blk = MatMut::from_column_major_slice_mut(head, bw, 1);
-            if ldlt {
-                triangular_solve::solve_unit_upper_triangular_in_place(
-                    diag.transpose(),
-                    x_blk,
-                    Par::Seq,
-                );
-            } else {
-                triangular_solve::solve_upper_triangular_in_place(
-                    diag.transpose(),
-                    x_blk,
-                    Par::Seq,
-                );
-            }
+            solve_diag_block::<true>(panel, stride, start, bw, ldlt, head);
             end = start;
         }
     }
@@ -972,64 +1205,34 @@ fn solve_supernode_local_par<const TRANSPOSE: bool>(
 
 /// Blocked `LDLT` supernode triangular solve supporting intra-block `BK_BLOCK_SIZE`
 /// permutations and 1×1 / 2×2 Bunch–Kaufman pivots.
+#[allow(clippy::too_many_arguments)]
 fn solve_supernode_local_bk<const TRANSPOSE: bool>(
     panel: &[f64],
     width: usize,
     stride: usize,
     bk_perm: &[u32],
     bk_pivot_2x2: &[f64],
+    sn_flags: u8,
     local: &mut [f64],
     avail_threads: usize,
 ) {
-    let p_mat = MatRef::from_column_major_slice(panel, stride, width);
+    let sn_has_swap = (sn_flags & SN_FLAG_HAS_SWAP) != 0;
+    let sn_has_2x2 = (sn_flags & SN_FLAG_HAS_2X2) != 0;
     let n_blocks = width.div_ceil(BK_BLOCK_SIZE);
     if !TRANSPOSE {
         for blk in 0..n_blocks {
             let j0 = blk * BK_BLOCK_SIZE;
             let jb = (width - j0).min(BK_BLOCK_SIZE);
             let perm_blk = &bk_perm[j0..j0 + jb];
-            let has_swap = perm_blk.iter().enumerate().any(|(i, &p)| p as usize != i);
+            let has_swap =
+                sn_has_swap && perm_blk.iter().enumerate().any(|(i, &p)| p as usize != i);
             if has_swap {
                 permute_vec_fwd(&mut local[j0..j0 + jb], perm_blk);
             }
             let (head, tail) = local[j0..].split_at_mut(jb);
-            if jb <= 16 {
-                for c in 0..jb {
-                    let w = head[c];
-                    let col_off = (j0 + c) * stride + j0;
-                    for r in (c + 1)..jb {
-                        head[r] -= panel[col_off + r] * w;
-                    }
-                }
-            } else {
-                let diag = p_mat.submatrix(j0, j0, jb, jb);
-                let x_blk = MatMut::from_column_major_slice_mut(head, jb, 1);
-                triangular_solve::solve_unit_lower_triangular_in_place(diag, x_blk, Par::Seq);
-            }
-            let tail_len = tail.len();
-            if tail_len > 0 {
-                if jb >= 16 && tail_len >= 32 {
-                    let bot = p_mat.submatrix(j0 + jb, j0, tail_len, jb);
-                    let x_src = MatRef::from_column_major_slice(head, jb, 1);
-                    let par = if avail_threads > 1 && tail_len * jb >= 65_536 {
-                        faer_par(avail_threads)
-                    } else {
-                        Par::Seq
-                    };
-                    let y_dst = MatMut::from_column_major_slice_mut(tail, tail_len, 1);
-                    dense_matmul(y_dst, Accum::Add, bot, x_src, -1.0_f64, par);
-                } else {
-                    for c in 0..jb {
-                        let w = head[c];
-                        if w == 0.0 {
-                            continue;
-                        }
-                        let col_off = (j0 + c) * stride + j0 + jb;
-                        for (dst, &l) in tail.iter_mut().zip(&panel[col_off..col_off + tail_len]) {
-                            *dst -= l * w;
-                        }
-                    }
-                }
+            solve_diag_block::<false>(panel, stride, j0, jb, true, head);
+            if !tail.is_empty() {
+                gemv_colmajor_sub(panel, stride, j0 + jb, j0, head, tail, avail_threads);
             }
             if has_swap {
                 permute_vec_inv(&mut local[j0..j0 + jb], perm_blk);
@@ -1040,72 +1243,41 @@ fn solve_supernode_local_bk<const TRANSPOSE: bool>(
             let j0 = blk * BK_BLOCK_SIZE;
             let jb = (width - j0).min(BK_BLOCK_SIZE);
             let perm_blk = &bk_perm[j0..j0 + jb];
-            let piv2_blk = &bk_pivot_2x2[j0..j0 + jb];
-            let has_swap = perm_blk.iter().enumerate().any(|(i, &p)| p as usize != i);
+            let has_swap =
+                sn_has_swap && perm_blk.iter().enumerate().any(|(i, &p)| p as usize != i);
             if has_swap {
                 permute_vec_fwd(&mut local[j0..j0 + jb], perm_blk);
             }
             let (head, tail) = local[j0..].split_at_mut(jb);
             // Apply block-diagonal D_j^{-1} (1x1 and 2x2 symmetric pivots).
-            let mut c = 0usize;
-            while c < jb {
-                let e = piv2_blk[c];
-                if e == 0.0 {
-                    head[c] /= panel[(j0 + c) * stride + (j0 + c)];
-                    c += 1;
-                } else {
-                    debug_assert!(c + 1 < jb);
-                    let d1 = panel[(j0 + c) * stride + (j0 + c)];
-                    let d2 = panel[(j0 + c + 1) * stride + (j0 + c + 1)];
-                    let (id1, id2, ie) = invert_2x2(d1, d2, e);
-                    let (y1, y2) = (head[c], head[c + 1]);
-                    head[c] = id1 * y1 + ie * y2;
-                    head[c + 1] = ie * y1 + id2 * y2;
-                    c += 2;
+            if !sn_has_2x2 {
+                for (c, v) in head.iter_mut().enumerate() {
+                    *v /= panel[(j0 + c) * stride + (j0 + c)];
+                }
+            } else {
+                let piv2_blk = &bk_pivot_2x2[j0..j0 + jb];
+                let mut c = 0usize;
+                while c < jb {
+                    let e = piv2_blk[c];
+                    if e == 0.0 {
+                        head[c] /= panel[(j0 + c) * stride + (j0 + c)];
+                        c += 1;
+                    } else {
+                        debug_assert!(c + 1 < jb);
+                        let d1 = panel[(j0 + c) * stride + (j0 + c)];
+                        let d2 = panel[(j0 + c + 1) * stride + (j0 + c + 1)];
+                        let (id1, id2, ie) = invert_2x2(d1, d2, e);
+                        let (y1, y2) = (head[c], head[c + 1]);
+                        head[c] = id1 * y1 + ie * y2;
+                        head[c + 1] = ie * y1 + id2 * y2;
+                        c += 2;
+                    }
                 }
             }
             if !tail.is_empty() {
-                if jb >= 16 && tail.len() >= 32 {
-                    let bot = p_mat.submatrix(j0 + jb, j0, tail.len(), jb);
-                    let x_tail = MatRef::from_column_major_slice(tail, tail.len(), 1);
-                    let y_head = MatMut::from_column_major_slice_mut(head, jb, 1);
-                    let par = if avail_threads > 1 && tail.len() * jb >= 65_536 {
-                        faer_par(avail_threads)
-                    } else {
-                        Par::Seq
-                    };
-                    dense_matmul(y_head, Accum::Add, bot.transpose(), x_tail, -1.0_f64, par);
-                } else {
-                    for (c, dst) in head.iter_mut().enumerate() {
-                        let col_off = (j0 + c) * stride + j0 + jb;
-                        let mut acc = 0.0;
-                        for (&l, &xv) in
-                            panel[col_off..col_off + tail.len()].iter().zip(tail.iter())
-                        {
-                            acc = l.mul_add(xv, acc);
-                        }
-                        *dst -= acc;
-                    }
-                }
+                gemv_colmajor_t_sub(panel, stride, j0 + jb, j0, tail, head, avail_threads);
             }
-            if jb <= 16 {
-                for c in (0..jb).rev() {
-                    let col_off = (j0 + c) * stride + j0;
-                    let mut v = head[c];
-                    for r in (c + 1)..jb {
-                        v -= panel[col_off + r] * head[r];
-                    }
-                    head[c] = v;
-                }
-            } else {
-                let diag = p_mat.submatrix(j0, j0, jb, jb);
-                let x_blk = MatMut::from_column_major_slice_mut(head, jb, 1);
-                triangular_solve::solve_unit_upper_triangular_in_place(
-                    diag.transpose(),
-                    x_blk,
-                    Par::Seq,
-                );
-            }
+            solve_diag_block::<true>(panel, stride, j0, jb, true, head);
             if has_swap {
                 permute_vec_inv(&mut local[j0..j0 + jb], perm_blk);
             }
@@ -1133,7 +1305,8 @@ fn supernodal_sweep<const TRANSPOSE: bool>(
         let width = end - first;
         let stride = width + rows.len();
         let panel = &values[val_ptr[b]..val_ptr[b + 1]];
-        let has_bk = ldlt && bk.sn_has_pivots(b);
+        let sn_flags = if ldlt { bk.sn_flags(b) } else { 0 };
+        let has_bk = sn_flags != 0;
         // Zero-copy register fast paths for narrow supernodes (typically >90% of
         // supernodes on sparse LP KKT factors): avoids MemStack setup, slice copies,
         // and general tiled panel dispatch.
@@ -1154,10 +1327,8 @@ fn supernodal_sweep<const TRANSPOSE: bool>(
                 }
             } else {
                 let mut v = if ldlt { x[first] / panel[0] } else { x[first] };
-                for (&l, &r) in panel[1..stride].iter().zip(rows) {
-                    // SAFETY: `r < x.len()` from symbolic Cholesky pattern.
-                    v -= l * unsafe { *x.get_unchecked(r) };
-                }
+                // SAFETY: Every `r` in `rows` is `< x.len()` from symbolic Cholesky pattern.
+                v -= unsafe { dot_gather_4way(&panel[1..stride], rows, x.as_ptr()) };
                 x[first] = if ldlt { v } else { v / panel[0] };
             }
             continue;
@@ -1212,9 +1383,11 @@ fn supernodal_sweep<const TRANSPOSE: bool>(
         }
         let (mut local, _) = stack.make_with(stride, |i| {
             if i < width {
-                x[first + i]
+                // SAFETY: `first + i < end <= x.len()`.
+                unsafe { *x.get_unchecked(first + i) }
             } else if TRANSPOSE {
-                x[rows[i - width]]
+                // SAFETY: `rows[i - width] < x.len()` from symbolic Cholesky pattern.
+                unsafe { *x.get_unchecked(*rows.get_unchecked(i - width)) }
             } else {
                 0.0
             }
@@ -1226,6 +1399,7 @@ fn supernodal_sweep<const TRANSPOSE: bool>(
                 stride,
                 &bk.perm[first..end],
                 &bk.pivot_2x2[first..end],
+                sn_flags,
                 &mut local,
                 threads,
             );
@@ -1406,6 +1580,50 @@ impl Drop for PooledStripeScratch<'_> {
     }
 }
 
+/// Minimum total sibling `subtree_nnz` to dispatch parallel sibling solve tasks.
+const PAR_SIBLING_MIN_NNZ: usize = 65_536;
+/// Minimum non-heaviest sibling `subtree_nnz` (`sum - max`) required to fork siblings.
+const PAR_SIBLING_EXTRA_NNZ: usize = 16_384;
+/// Minimum target `subtree_nnz` per worker bucket of lightweight/medium siblings.
+const PAR_BUCKET_MIN_NNZ: usize = 16_384;
+
+#[inline]
+fn has_par_siblings(sibs: &[u32], subtree_nnz: &[usize]) -> bool {
+    if sibs.len() < 2 {
+        return false;
+    }
+    let (mut sum, mut max_c) = (0usize, 0usize);
+    for &c in sibs {
+        let nz = subtree_nnz[c as usize];
+        sum += nz;
+        if nz > max_c {
+            max_c = nz;
+        }
+    }
+    sum >= PAR_SIBLING_MIN_NNZ && sum - max_c >= PAR_SIBLING_EXTRA_NNZ
+}
+
+/// Partition `sibs` into contiguous work-balanced `(start, end)` ranges of at least
+/// `target_nnz` each (never splitting an individual sibling).
+fn pack_sibling_buckets(
+    sibs: &[u32],
+    subtree_nnz: &[usize],
+    target_nnz: usize,
+) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let mut acc = 0usize;
+    for (i, &c) in sibs.iter().enumerate() {
+        acc += subtree_nnz[c as usize];
+        if acc >= target_nnz || i + 1 == sibs.len() {
+            ranges.push((start, i + 1));
+            start = i + 1;
+            acc = 0;
+        }
+    }
+    ranges
+}
+
 struct SupernodalEtree {
     children_ptr: Vec<usize>,
     children_idx: Vec<u32>,
@@ -1416,7 +1634,6 @@ struct SupernodalEtree {
     subtree_nnz: Vec<usize>,
     node_update_flops: Vec<f64>,
     max_front: usize,
-    solve_fork_nnz: usize,
     has_parallel_solve: bool,
     chol_req: StackReq,
     scratch_pool: SegQueue<EtreeScratch>,
@@ -1533,19 +1750,14 @@ impl SupernodalEtree {
             }
             (subtree_flops[b], subtree_nnz[b]) = (fl, nz);
         }
-        // Coarsened parallel triangular solve task threshold: 1% of total_nnz,
-        // clamped to [32_768, 350_000] so medium factors enable parallel sweeps
-        // while giant 80M–150M factors do not disable/starve subtree forks.
-        let solve_fork_nnz = (s.len_val() / 100).clamp(32_768, 350_000);
-        let has_parallel_solve =
-            roots.iter().filter(|&&r| subtree_nnz[r as usize] >= solve_fork_nnz).count() >= 2
-                || (0..n_sn).any(|b| {
-                    children_idx[children_ptr[b]..children_ptr[b + 1]]
-                        .iter()
-                        .filter(|&&c| subtree_nnz[c as usize] >= solve_fork_nnz)
-                        .count()
-                        >= 2
-                });
+        // Detect tree-level parallel solve opportunity across both binary/multi-way
+        // heavy forks and wide-fanout sibling groups (e.g. multi-unit UC graphs whose
+        // hundreds of independent unit subtrees each sit below a fixed per-child cap
+        // yet sum to tens of millions of factor entries).
+        let has_parallel_solve = has_par_siblings(&roots, &subtree_nnz)
+            || (0..n_sn).any(|b| {
+                has_par_siblings(&children_idx[children_ptr[b]..children_ptr[b + 1]], &subtree_nnz)
+            });
         let panel_par = faer_par(threads.max(1));
         let chol_req = if ldlt {
             StackReq::EMPTY
@@ -1556,23 +1768,53 @@ impl SupernodalEtree {
             let mut sn_w1 = 0usize;
             let mut sn_le4 = 0usize;
             let mut sn_ge32 = 0usize;
+            let mut nnz_le4 = 0usize;
+            let mut nnz_5_31 = 0usize;
+            let mut nnz_ge32 = 0usize;
+            let mut crit_nnz = vec![0usize; n_sn];
             for b in 0..n_sn {
                 let w = s_end[b] - s_begin[b];
+                let nz = w * (w + s.supernode(b).pattern().len());
                 if w == 1 {
                     sn_w1 += 1;
                 }
                 if w <= 4 {
                     sn_le4 += 1;
-                }
-                if w >= 32 {
+                    nnz_le4 += nz;
+                } else if w >= 32 {
                     sn_ge32 += 1;
+                    nnz_ge32 += nz;
+                } else {
+                    nnz_5_31 += nz;
                 }
+                let max_c = children_idx[children_ptr[b]..children_ptr[b + 1]]
+                    .iter()
+                    .map(|&c| crit_nnz[c as usize])
+                    .max()
+                    .unwrap_or(0);
+                crit_nnz[b] = nz + max_c;
             }
+            let max_crit = roots.iter().map(|&r| crit_nnz[r as usize]).max().unwrap_or(1).max(1);
+            let total_nz = s.len_val().max(1);
+            let max_deg =
+                (0..n_sn).map(|b| children_ptr[b + 1] - children_ptr[b]).max().unwrap_or(0);
+            let par_nodes = (0..n_sn)
+                .filter(|&b| {
+                    has_par_siblings(
+                        &children_idx[children_ptr[b]..children_ptr[b + 1]],
+                        &subtree_nnz,
+                    )
+                })
+                .count();
             eprintln!(
-                "    [Etree] n_sn={n_sn} (w=1:{sn_w1}, w<=4:{sn_le4}, w>=32:{sn_ge32}) max_w={max_ncols} max_front={max_front} desc={} roots={} par_solve={has_parallel_solve} len_val={}",
+                "    [Etree] n_sn={n_sn} (w=1:{sn_w1}, w<=4:{sn_le4}, w>=32:{sn_ge32}) max_w={max_ncols} max_front={max_front} desc={} roots={} par_solve={has_parallel_solve} len_val={} | tree_par={:.2}x max_deg={max_deg} par_nodes={par_nodes} nnz[<=4:{:.0}% 5..31:{:.0}% >=32:{:.0}%]",
                 desc_entries.len(),
                 roots.len(),
-                s.len_val()
+                s.len_val(),
+                total_nz as f64 / max_crit as f64,
+                100.0 * nnz_le4 as f64 / total_nz as f64,
+                100.0 * nnz_5_31 as f64 / total_nz as f64,
+                100.0 * nnz_ge32 as f64 / total_nz as f64,
             );
         }
         Ok(Self {
@@ -1585,7 +1827,6 @@ impl SupernodalEtree {
             subtree_nnz,
             node_update_flops,
             max_front,
-            solve_fork_nnz,
             has_parallel_solve,
             chol_req,
             scratch_pool: SegQueue::new(),
@@ -2653,16 +2894,21 @@ struct EtreeSolveCtx<'a> {
 
 impl<'a> EtreeSolveCtx<'a> {
     #[inline]
+    fn scatter_acc(tls: &mut SolveScratch, i: usize, v: f64) {
+        if tls.solve_marked[i] == 0 {
+            tls.solve_marked[i] = 1;
+            tls.solve_touched.push(i);
+        }
+        tls.solve_acc[i] += v;
+    }
+
+    #[inline]
     fn scatter(&self, limit_end: usize, tls: &mut SolveScratch, i: usize, v: f64) {
         if i < limit_end {
             // SAFETY: post-order subtree `limit_end` owns `[sub_min..limit_end)`.
             unsafe { *self.x.ptr.add(i) += v };
         } else {
-            if tls.solve_marked[i] == 0 {
-                tls.solve_marked[i] = 1;
-                tls.solve_touched.push(i);
-            }
-            tls.solve_acc[i] += v;
+            Self::scatter_acc(tls, i, v);
         }
     }
 
@@ -2678,6 +2924,16 @@ impl<'a> EtreeSolveCtx<'a> {
         let (first, end, rows) = (node.start(), self.s.supernode_end()[b], node.pattern());
         let (width, stride) = (end - first, end - first + rows.len());
         let panel = &self.values[self.s.col_ptr_for_val()[b]..self.s.col_ptr_for_val()[b + 1]];
+        let sn_flags = if self.ldlt { self.bk.sn_flags(b) } else { 0 };
+        let has_bk = sn_flags != 0;
+        let split = if TRANSPOSE
+            || limit_end >= self.s.nrows()
+            || rows.last().is_none_or(|&r| r < limit_end)
+        {
+            rows.len()
+        } else {
+            rows.partition_point(|&r| r < limit_end)
+        };
         if width == 1 {
             // SAFETY: `first` is exclusively owned by supernode `b`; in backward
             // sweep `rows` are strictly in already-completed ancestors (`>= end`).
@@ -2693,8 +2949,14 @@ impl<'a> EtreeSolveCtx<'a> {
                     }
                 };
                 if v != 0.0 {
-                    for (&l, &r) in panel[1..stride].iter().zip(rows) {
-                        self.scatter(limit_end, tls, r, -(l * v));
+                    let neg_v = -v;
+                    let p_tail = &panel[1..stride];
+                    for (&l, &r) in p_tail[..split].iter().zip(&rows[..split]) {
+                        // SAFETY: `r < limit_end` is exclusively owned by this subtree.
+                        unsafe { *self.x.ptr.add(r) += l * neg_v };
+                    }
+                    for (&l, &r) in p_tail[split..].iter().zip(&rows[split..]) {
+                        Self::scatter_acc(tls, r, l * neg_v);
                     }
                 }
             } else {
@@ -2704,11 +2966,68 @@ impl<'a> EtreeSolveCtx<'a> {
                     } else {
                         *self.x.ptr.add(first)
                     };
-                    for (&l, &r) in panel[1..stride].iter().zip(rows) {
-                        v -= l * *self.x.ptr.add(r);
-                    }
+                    v -= dot_gather_4way(&panel[1..stride], rows, self.x.ptr);
                     *self.x.ptr.add(first) = if self.ldlt { v } else { v / panel[0] };
                 }
+            }
+            return;
+        }
+        if width <= 4 && !has_bk {
+            let mut head = [0.0_f64; 4];
+            // SAFETY: `first..end` is exclusively owned by supernode `b`.
+            unsafe { head[..width].copy_from_slice(self.x.slice_ref(first, end)) };
+            if !TRANSPOSE {
+                for j in 0..width {
+                    let col_off = j * stride;
+                    if !self.ldlt {
+                        head[j] /= panel[col_off + j];
+                    }
+                    let wj = head[j];
+                    for k in (j + 1)..width {
+                        head[k] -= panel[col_off + k] * wj;
+                    }
+                }
+                // SAFETY: `first..end` is exclusively owned by supernode `b`.
+                unsafe { self.x.slice_mut(first, end).copy_from_slice(&head[..width]) };
+                for (k, &r) in rows[..split].iter().enumerate() {
+                    let mut delta = 0.0;
+                    for j in 0..width {
+                        delta = panel[j * stride + width + k].mul_add(head[j], delta);
+                    }
+                    // SAFETY: `r < limit_end` is exclusively owned by this subtree.
+                    unsafe { *self.x.ptr.add(r) -= delta };
+                }
+                for (off, &r) in rows[split..].iter().enumerate() {
+                    let k = split + off;
+                    let mut delta = 0.0;
+                    for j in 0..width {
+                        delta = panel[j * stride + width + k].mul_add(head[j], delta);
+                    }
+                    Self::scatter_acc(tls, r, -delta);
+                }
+            } else {
+                if self.ldlt {
+                    for j in 0..width {
+                        head[j] /= panel[j * stride + j];
+                    }
+                }
+                for (k, &r) in rows.iter().enumerate() {
+                    // SAFETY: `rows` are strictly in already-completed ancestors (`>= end`).
+                    let xr = unsafe { *self.x.ptr.add(r) };
+                    for j in 0..width {
+                        head[j] -= panel[j * stride + width + k] * xr;
+                    }
+                }
+                for j in (0..width).rev() {
+                    let col_off = j * stride;
+                    let mut v = head[j];
+                    for k in (j + 1)..width {
+                        v -= panel[col_off + k] * head[k];
+                    }
+                    head[j] = if self.ldlt { v } else { v / panel[col_off + j] };
+                }
+                // SAFETY: `first..end` is exclusively owned by supernode `b`.
+                unsafe { self.x.slice_mut(first, end).copy_from_slice(&head[..width]) };
             }
             return;
         }
@@ -2725,13 +3044,14 @@ impl<'a> EtreeSolveCtx<'a> {
                 local[width..stride].fill(0.0);
             }
         }
-        if self.ldlt && self.bk.sn_has_pivots(b) {
+        if has_bk {
             solve_supernode_local_bk::<TRANSPOSE>(
                 panel,
                 width,
                 stride,
                 &self.bk.perm[first..end],
                 &self.bk.pivot_2x2[first..end],
+                sn_flags,
                 local,
                 avail_threads,
             );
@@ -2750,9 +3070,198 @@ impl<'a> EtreeSolveCtx<'a> {
             self.x.slice_mut(first, end).copy_from_slice(&local[..width]);
         }
         if !TRANSPOSE {
-            for k in 0..rows.len() {
-                let v = tls.solve_local[width + k];
-                self.scatter(limit_end, tls, rows[k], v);
+            let tail = &tls.solve_local[width..stride];
+            for (&v, &r) in tail[..split].iter().zip(&rows[..split]) {
+                // SAFETY: `r < limit_end` is exclusively owned by this subtree.
+                unsafe { *self.x.ptr.add(r) += v };
+            }
+            for (&v, &r) in tail[split..].iter().zip(&rows[split..]) {
+                if tls.solve_marked[r] == 0 {
+                    tls.solve_marked[r] = 1;
+                    tls.solve_touched.push(r);
+                }
+                tls.solve_acc[r] += v;
+            }
+        }
+    }
+
+    fn sweep_siblings<const TRANSPOSE: bool>(
+        &self,
+        children: &[u32],
+        limit_end: usize,
+        avail_threads: usize,
+        tls: &mut SolveScratch,
+    ) {
+        let (mut sum_nnz, mut max_nnz, mut max_idx) = (0usize, 0usize, 0usize);
+        for (idx, &c) in children.iter().enumerate() {
+            let nz = self.etree.subtree_nnz[c as usize];
+            sum_nnz += nz;
+            if nz > max_nnz {
+                max_nnz = nz;
+                max_idx = idx;
+            }
+        }
+        let extra_nnz = sum_nnz - max_nnz;
+        if sum_nnz < PAR_SIBLING_MIN_NNZ || extra_nnz < PAR_SIBLING_EXTRA_NNZ {
+            let run_c = |c: u32, tls: &mut SolveScratch| {
+                let c_idx = c as usize;
+                let ct = if self.etree.subtree_nnz[c_idx] >= PAR_SIBLING_MIN_NNZ {
+                    avail_threads
+                } else {
+                    1
+                };
+                self.sweep_subtree::<TRANSPOSE>(c_idx, limit_end, ct, tls);
+            };
+            if TRANSPOSE {
+                for &c in children.iter().rev() {
+                    run_c(c, tls);
+                }
+            } else {
+                for &c in children {
+                    run_c(c, tls);
+                }
+            }
+            return;
+        }
+
+        // Wide-fanout fast path: even the largest child is smaller than one
+        // over-decomposed worker share (`sum / (2 * avail_threads)`), so pack
+        // `children` directly into contiguous work-balanced buckets with zero
+        // copying. Bucket 0 reuses caller's `tls` and `limit_end` (zero merge).
+        if max_nnz.saturating_mul(avail_threads * 2) < sum_nnz {
+            let target = sum_nnz.div_ceil(avail_threads * 2).max(PAR_BUCKET_MIN_NNZ);
+            let buckets = pack_sibling_buckets(children, &self.etree.subtree_nnz, target);
+            if buckets.len() >= 2 {
+                let (b0_lo, b0_hi) = buckets[0];
+                let rest = &buckets[1..];
+                if TRANSPOSE {
+                    rayon::join(
+                        || {
+                            for &c in children[b0_lo..b0_hi].iter().rev() {
+                                self.sweep_subtree::<true>(c as usize, 0, 1, tls);
+                            }
+                        },
+                        || {
+                            rest.par_iter().for_each(|&(lo, hi)| {
+                                self.sweep_bucket::<true>(&children[lo..hi]);
+                            });
+                        },
+                    );
+                } else {
+                    let (_, upds): ((), Vec<Vec<(usize, f64)>>) = rayon::join(
+                        || {
+                            for &c in &children[b0_lo..b0_hi] {
+                                self.sweep_subtree::<false>(c as usize, limit_end, 1, tls);
+                            }
+                        },
+                        || {
+                            rest.par_iter()
+                                .map(|&(lo, hi)| self.sweep_bucket::<false>(&children[lo..hi]))
+                                .collect()
+                        },
+                    );
+                    for upd in upds {
+                        for (i, v) in upd {
+                            self.scatter(limit_end, tls, i, v);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+
+        // Spine-continuation path: the heaviest child `spine_c` runs on caller's
+        // `tls` and `limit_end` (avoiding extra `SolveScratch` and ancestor merges
+        // along deep chains), while heavy siblings recurse with proportional thread
+        // shares and medium/light siblings pack into shared-scratch buckets.
+        #[derive(Clone, Copy)]
+        enum SideTask {
+            Recursive(u32, usize),
+            Bucket(usize, usize),
+        }
+
+        let spine_c = children[max_idx];
+        let share = |nz: usize| {
+            (((nz as f64 / sum_nnz.max(1) as f64) * avail_threads as f64).round() as usize)
+                .clamp(1, avail_threads)
+        };
+        let spine_threads = share(max_nnz);
+        let heavy_thresh = (sum_nnz / avail_threads).max(PAR_SIBLING_MIN_NNZ);
+
+        let mut side_tasks: Vec<SideTask> = Vec::new();
+        let mut small_buf: Vec<u32> = Vec::new();
+        let mut small_nnz = 0usize;
+        for (idx, &c) in children.iter().enumerate() {
+            if idx == max_idx {
+                continue;
+            }
+            let nz = self.etree.subtree_nnz[c as usize];
+            if nz >= heavy_thresh {
+                side_tasks.push(SideTask::Recursive(c, share(nz)));
+            } else {
+                small_buf.push(c);
+                small_nnz += nz;
+            }
+        }
+        let inline_small = small_nnz > 0 && small_nnz < PAR_BUCKET_MIN_NNZ;
+        if small_nnz >= PAR_BUCKET_MIN_NNZ {
+            let small_threads =
+                (((small_nnz as f64 / sum_nnz.max(1) as f64) * avail_threads as f64).ceil()
+                    as usize)
+                    .clamp(1, avail_threads);
+            let max_b = (small_threads * 2).min(small_buf.len()).max(1);
+            let target = small_nnz.div_ceil(max_b).max(PAR_BUCKET_MIN_NNZ);
+            for (lo, hi) in pack_sibling_buckets(&small_buf, &self.etree.subtree_nnz, target) {
+                side_tasks.push(SideTask::Bucket(lo, hi));
+            }
+        }
+
+        if TRANSPOSE {
+            rayon::join(
+                || self.sweep_subtree::<true>(spine_c as usize, limit_end, spine_threads, tls),
+                || {
+                    side_tasks.par_iter().for_each(|&task| match task {
+                        SideTask::Recursive(c, thr) => {
+                            self.sweep_root::<true>(c as usize, 0, thr);
+                        }
+                        SideTask::Bucket(lo, hi) => {
+                            self.sweep_bucket::<true>(&small_buf[lo..hi]);
+                        }
+                    });
+                },
+            );
+            if inline_small {
+                for &c in small_buf.iter().rev() {
+                    self.sweep_subtree::<true>(c as usize, limit_end, 1, tls);
+                }
+            }
+        } else {
+            if inline_small {
+                for &c in &small_buf {
+                    self.sweep_subtree::<false>(c as usize, limit_end, 1, tls);
+                }
+            }
+            let (_, upds): ((), Vec<Vec<(usize, f64)>>) = rayon::join(
+                || self.sweep_subtree::<false>(spine_c as usize, limit_end, spine_threads, tls),
+                || {
+                    side_tasks
+                        .par_iter()
+                        .map(|&task| match task {
+                            SideTask::Recursive(c, thr) => {
+                                let c_idx = c as usize;
+                                self.sweep_root::<false>(c_idx, self.s.supernode_end()[c_idx], thr)
+                            }
+                            SideTask::Bucket(lo, hi) => {
+                                self.sweep_bucket::<false>(&small_buf[lo..hi])
+                            }
+                        })
+                        .collect()
+                },
+            );
+            for upd in upds {
+                for (i, v) in upd {
+                    self.scatter(limit_end, tls, i, v);
+                }
             }
         }
     }
@@ -2764,105 +3273,58 @@ impl<'a> EtreeSolveCtx<'a> {
         avail_threads: usize,
         tls: &mut SolveScratch,
     ) {
-        let fork_child_nnz = self.etree.solve_fork_nnz;
         if TRANSPOSE {
             self.solve_node::<true>(b, limit_end, avail_threads, tls);
         }
         let children = self.etree.children(b);
-        let par_here = avail_threads > 1 && self.etree.subtree_nnz[b] >= fork_child_nnz * 2;
-        if !par_here || children.len() <= 1 {
-            let ct = if par_here { avail_threads } else { 1 };
-            if TRANSPOSE {
-                for &c in children.iter().rev() {
-                    self.sweep_subtree::<true>(c as usize, limit_end, ct, tls);
-                }
+        if children.len() == 1 {
+            let c_idx = children[0] as usize;
+            let ct = if avail_threads > 1 && self.etree.subtree_nnz[c_idx] >= PAR_SIBLING_MIN_NNZ {
+                avail_threads
             } else {
-                for &c in children {
-                    self.sweep_subtree::<false>(c as usize, limit_end, ct, tls);
-                }
-            }
-        } else {
-            let heavy = children
-                .iter()
-                .filter(|&&c| self.etree.subtree_nnz[c as usize] >= fork_child_nnz)
-                .count();
-            if heavy < 2 {
-                let iter_child = |c: u32, tls: &mut SolveScratch| {
-                    let c_idx = c as usize;
-                    let ct = if self.etree.subtree_nnz[c_idx] >= fork_child_nnz * 2 {
-                        avail_threads
-                    } else {
-                        1
-                    };
-                    self.sweep_subtree::<TRANSPOSE>(c_idx, limit_end, ct, tls);
-                };
+                1
+            };
+            self.sweep_subtree::<TRANSPOSE>(c_idx, limit_end, ct, tls);
+        } else if children.len() > 1 {
+            if avail_threads <= 1 || self.etree.subtree_nnz[b] < PAR_SIBLING_MIN_NNZ {
                 if TRANSPOSE {
                     for &c in children.iter().rev() {
-                        iter_child(c, tls);
+                        self.sweep_subtree::<true>(c as usize, limit_end, 1, tls);
                     }
                 } else {
                     for &c in children {
-                        iter_child(c, tls);
+                        self.sweep_subtree::<false>(c as usize, limit_end, 1, tls);
                     }
                 }
             } else {
-                // Run lightweight children inline on `tls` so we never allocate
-                // scratch buffers or touch `solve_pool` for tiny leaves.
-                let mut heavy_children = Vec::with_capacity(heavy);
-                let mut heavy_total = 0usize;
-                for &c in children {
-                    let c_idx = c as usize;
-                    let nz = self.etree.subtree_nnz[c_idx];
-                    if nz >= fork_child_nnz {
-                        heavy_children.push(c);
-                        heavy_total += nz;
-                    }
-                }
-                let share = |c_idx: usize| {
-                    (((self.etree.subtree_nnz[c_idx] as f64 / heavy_total.max(1) as f64)
-                        * avail_threads as f64)
-                        .round() as usize)
-                        .clamp(1, avail_threads)
-                };
-                if TRANSPOSE {
-                    heavy_children.par_iter().for_each(|&c| {
-                        let c_idx = c as usize;
-                        self.sweep_root::<true>(c_idx, 0, share(c_idx));
-                    });
-                    for &c in children.iter().rev() {
-                        let c_idx = c as usize;
-                        if self.etree.subtree_nnz[c_idx] < fork_child_nnz {
-                            self.sweep_subtree::<true>(c_idx, limit_end, 1, tls);
-                        }
-                    }
-                } else {
-                    for &c in children {
-                        let c_idx = c as usize;
-                        if self.etree.subtree_nnz[c_idx] < fork_child_nnz {
-                            self.sweep_subtree::<false>(c_idx, limit_end, 1, tls);
-                        }
-                    }
-                    let upds: Vec<Vec<(usize, f64)>> = heavy_children
-                        .par_iter()
-                        .map(|&c| {
-                            let c_idx = c as usize;
-                            self.sweep_root::<false>(
-                                c_idx,
-                                self.s.supernode_end()[c_idx],
-                                share(c_idx),
-                            )
-                        })
-                        .collect();
-                    for upd in upds {
-                        for (i, v) in upd {
-                            self.scatter(limit_end, tls, i, v);
-                        }
-                    }
-                }
+                self.sweep_siblings::<TRANSPOSE>(children, limit_end, avail_threads, tls);
             }
         }
         if !TRANSPOSE {
             self.solve_node::<false>(b, limit_end, avail_threads, tls);
+        }
+    }
+
+    fn sweep_bucket<const TRANSPOSE: bool>(&self, bucket: &[u32]) -> Vec<(usize, f64)> {
+        let mut tls = self.etree.take_solve_scratch(self.s.nrows());
+        if TRANSPOSE {
+            for &c in bucket.iter().rev() {
+                self.sweep_subtree::<true>(c as usize, 0, 1, &mut tls);
+            }
+            self.etree.put_solve_scratch(tls);
+            Vec::new()
+        } else {
+            for &c in bucket {
+                let c_idx = c as usize;
+                self.sweep_subtree::<false>(c_idx, self.s.supernode_end()[c_idx], 1, &mut tls);
+            }
+            let mut out = Vec::with_capacity(tls.solve_touched.len());
+            for i in tls.solve_touched.drain(..) {
+                out.push((i, std::mem::take(&mut tls.solve_acc[i])));
+                tls.solve_marked[i] = 0;
+            }
+            self.etree.put_solve_scratch(tls);
+            out
         }
     }
 
@@ -2914,14 +3376,43 @@ fn supernodal_sweep_par(
         ctx.sweep_root::<true>(r, 0, threads);
     } else {
         let total: usize = etree.roots.iter().map(|&r| etree.subtree_nnz[r as usize]).sum();
-        etree.roots.par_iter().for_each(|&r| {
+        let heavy_thresh = (total / threads.max(1)).max(PAR_SIBLING_MIN_NNZ);
+        let mut heavy_roots: Vec<(usize, usize)> = Vec::new();
+        let mut small_roots: Vec<u32> = Vec::new();
+        let mut small_nnz = 0usize;
+        for &r in &etree.roots {
             let r_idx = r as usize;
-            let t = (((etree.subtree_nnz[r_idx] as f64 / total.max(1) as f64) * threads as f64)
-                .round() as usize)
-                .clamp(1, threads);
-            ctx.sweep_root::<false>(r_idx, s.supernode_end()[r_idx], t);
-            ctx.sweep_root::<true>(r_idx, 0, t);
-        });
+            let nz = etree.subtree_nnz[r_idx];
+            if nz >= heavy_thresh {
+                let t = (((nz as f64 / total.max(1) as f64) * threads as f64).round() as usize)
+                    .clamp(1, threads);
+                heavy_roots.push((r_idx, t));
+            } else {
+                small_roots.push(r);
+                small_nnz += nz;
+            }
+        }
+        let target = small_nnz.div_ceil((threads * 2).max(1)).max(PAR_BUCKET_MIN_NNZ);
+        let small_buckets = pack_sibling_buckets(&small_roots, &etree.subtree_nnz, target);
+        rayon::join(
+            || {
+                heavy_roots.par_iter().for_each(|&(r_idx, t)| {
+                    ctx.sweep_root::<false>(r_idx, s.supernode_end()[r_idx], t);
+                    ctx.sweep_root::<true>(r_idx, 0, t);
+                });
+            },
+            || {
+                small_buckets.par_iter().for_each(|&(lo, hi)| {
+                    let mut tls = etree.take_solve_scratch(s.nrows());
+                    for &r in &small_roots[lo..hi] {
+                        let r_idx = r as usize;
+                        ctx.sweep_subtree::<false>(r_idx, s.supernode_end()[r_idx], 1, &mut tls);
+                        ctx.sweep_subtree::<true>(r_idx, 0, 1, &mut tls);
+                    }
+                    etree.put_solve_scratch(tls);
+                });
+            },
+        );
     }
 }
 
@@ -12329,5 +12820,167 @@ mod tests {
             plan_amd_only.permutation, pure_amd_perm,
             "enable_mlnd=false must strictly keep the pure AMD permutation"
         );
+    }
+
+    #[test]
+    fn gemv_colmajor_parallel_matches_serial_bit_exact() {
+        let (m, k, stride) = (613usize, 275usize, 900usize);
+        let (row0, col0) = (275usize, 12usize);
+        let mut panel = vec![0.0_f64; stride * (col0 + k + 5)];
+        for c in 0..(col0 + k + 5) {
+            for r in 0..stride {
+                panel[c * stride + r] = (((c * 31 + r * 17 + 5) % 97) as f64 - 48.0) * 0.0125;
+            }
+        }
+        let x_fwd: Vec<f64> = (0..k).map(|j| ((j * 19 + 3) % 41) as f64 * 0.1 - 2.0).collect();
+        let y_fwd_init: Vec<f64> =
+            (0..m).map(|i| ((i * 11 + 7) % 53) as f64 * 0.05 - 1.3).collect();
+        let x_tr: Vec<f64> = (0..m).map(|i| ((i * 23 + 9) % 47) as f64 * 0.07 - 1.6).collect();
+        let y_tr_init: Vec<f64> = (0..k).map(|j| ((j * 13 + 1) % 37) as f64 * 0.09 - 1.5).collect();
+
+        let mut y_fwd_1 = y_fwd_init.clone();
+        gemv_colmajor_sub(&panel, stride, row0, col0, &x_fwd, &mut y_fwd_1, 1);
+        let mut y_tr_1 = y_tr_init.clone();
+        gemv_colmajor_t_sub(&panel, stride, row0, col0, &x_tr, &mut y_tr_1, 1);
+
+        for threads in [4usize, 16usize] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let (y_fwd_p, y_tr_p) = pool.install(|| {
+                let mut yf = y_fwd_init.clone();
+                gemv_colmajor_sub(&panel, stride, row0, col0, &x_fwd, &mut yf, threads);
+                let mut yt = y_tr_init.clone();
+                gemv_colmajor_t_sub(&panel, stride, row0, col0, &x_tr, &mut yt, threads);
+                (yf, yt)
+            });
+            assert_eq!(
+                y_fwd_1, y_fwd_p,
+                "forward parallel GEMV must match 1T bit-for-bit ({threads}T)"
+            );
+            assert_eq!(
+                y_tr_1, y_tr_p,
+                "transpose parallel GEMV must match 1T bit-for-bit ({threads}T)"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_fanout_and_caterpillar_parallel_solve_match_1t_across_threads() {
+        // Multi-unit UC-like graph: 24 independent unit blocks (each a dense
+        // 104-node clique with small per-unit subtree_nnz << 350k) coupled to a
+        // 128-node shared coupling spine so supernodal Cholesky is selected and
+        // wide-fanout bucketed sibling parallelism + spine continuation run.
+        let n_units = 24usize;
+        let unit_sz = 104usize;
+        let spine_sz = 128usize;
+        let n = n_units * unit_sz + spine_sz;
+        let spine_base = n_units * unit_sz;
+
+        let mut ptr = Vec::with_capacity(n + 1);
+        let mut row = Vec::new();
+        ptr.push(0);
+        for u in 0..n_units {
+            let base = u * unit_sz;
+            for loc in 0..unit_sz {
+                let j = base + loc;
+                for r in j..(base + unit_sz) {
+                    row.push(r);
+                }
+                // Couple every unit into a band of the shared spine.
+                let s0 = (u * 3) % spine_sz;
+                let mut s_rows = [
+                    spine_base + s0,
+                    spine_base + (s0 + 1) % spine_sz,
+                    spine_base + (s0 + 2) % spine_sz,
+                    spine_base + (s0 + 3) % spine_sz,
+                ];
+                s_rows.sort_unstable();
+                row.extend_from_slice(&s_rows);
+                ptr.push(row.len());
+            }
+        }
+        for s in 0..spine_sz {
+            let j = spine_base + s;
+            for r in j..(spine_base + spine_sz) {
+                row.push(r);
+            }
+            ptr.push(row.len());
+        }
+        let pat = Pattern { dim: n, ptr, row };
+        let rhs: Vec<f64> = (0..n).map(|i| ((i * 19 + 5) % 43) as f64 - 21.0).collect();
+
+        for ldlt in [false, true] {
+            let primal = if ldlt { n / 2 } else { 0 };
+            let ctl1 = Control {
+                threads: 1,
+                ..Default::default()
+            };
+            let plan1 = SparsePlan::analyze(&pat, 0, ldlt, Default::default(), 1, &ctl1).unwrap();
+            assert!(matches!(plan1.symbolic, PlannedCholesky::Supernodal(_)));
+            let (mut f1, dest1) = plan1.allocate(&ctl1).unwrap();
+            f1.values.fill(-0.02);
+            for (j, &p) in pat.ptr[..n].iter().enumerate() {
+                f1.values[dest1[p]] = if ldlt && j < primal { -64.0 } else { 64.0 };
+            }
+            f1.factorize(primal).unwrap();
+            for (dst, &orig) in f1.rhs.iter_mut().zip(&f1.permutation) {
+                *dst = rhs[orig];
+            }
+            f1.numeric.solve(&mut f1.rhs, n, 1);
+            let mut x1 = vec![0.0; n];
+            for (&v, &orig) in f1.rhs.iter().zip(&f1.permutation) {
+                x1[orig] = v;
+            }
+
+            for threads in [4usize, 16usize] {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                let xp = pool.install(|| {
+                    let ctl_p = Control {
+                        threads,
+                        ..Default::default()
+                    };
+                    let plan_p =
+                        SparsePlan::analyze(&pat, 0, ldlt, Default::default(), 1, &ctl_p).unwrap();
+                    let (mut fp, dest_p) = plan_p.allocate(&ctl_p).unwrap();
+                    assert!(
+                        fp.numeric.etree.as_ref().unwrap().has_parallel_solve,
+                        "wide-fanout multi-unit graph must enable parallel supernodal solve"
+                    );
+                    fp.values.fill(-0.02);
+                    for (j, &p) in pat.ptr[..n].iter().enumerate() {
+                        fp.values[dest_p[p]] = if ldlt && j < primal { -64.0 } else { 64.0 };
+                    }
+                    fp.factorize(primal).unwrap();
+                    for (dst, &orig) in fp.rhs.iter_mut().zip(&fp.permutation) {
+                        *dst = rhs[orig];
+                    }
+                    // Force `supernodal_sweep_par` directly even when `len_val < 250k`.
+                    let SymbolicCholeskyRaw::Supernodal(s) = &fp.numeric.symbolic else {
+                        unreachable!();
+                    };
+                    let etree = fp.numeric.etree.as_ref().unwrap();
+                    let bk = fp.numeric.bk_ref();
+                    supernodal_sweep_par(
+                        s,
+                        etree,
+                        &fp.numeric.factor,
+                        bk,
+                        &mut fp.rhs,
+                        ldlt,
+                        threads,
+                    );
+                    let mut x = vec![0.0; n];
+                    for (&v, &orig) in fp.rhs.iter().zip(&fp.permutation) {
+                        x[orig] = v;
+                    }
+                    x
+                });
+                for (i, (&a, &b)) in x1.iter().zip(&xp).enumerate() {
+                    assert!(
+                        (a - b).abs() <= 1e-10 * (1.0 + a.abs()),
+                        "wide-fanout parallel solve mismatch (ldlt={ldlt}, threads={threads}, i={i}): 1T={a} nT={b}"
+                    );
+                }
+            }
+        }
     }
 }
