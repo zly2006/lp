@@ -1,6 +1,6 @@
 # `zlp` — High-Performance Pure-Rust Linear Programming Solver
 
-> **High-performance pure-Rust Linear Programming (LP) solver** (evaluated on the Mittelmann LPopt 49-instance public subset, MIPLIB 2017 Benchmark-240 LP relaxations, and a 1,197-instance large-scale LP collection, with **0 Bad** across all 1,486 instances).
+> **Tier-1 pure-Rust Linear Programming (LP) solver** — achieving commercial-grade speeds close to `CPLEX 20.1` (`1.13×` on MIPLIB 2017 Benchmark-240 LP and `1.33×` on Mittelmann LPopt 49 public at 16T) and outperforming `HiGHS` (HiPO / IPX / Auto) by **2.7×–3.0×** at 16T, with **0 Bad** across all 1,486 benchmark instances.
 
 `zlp` is a general-purpose, high-performance **Linear Programming (LP)** solver written in pure Rust. It combines a revised **Dual/Primal Simplex** engine, a **supernodal Interior-Point Method (IPM) + Crossover** engine, a deterministic **LP Presolve** pipeline with lossless symmetry folding, and a **hardware-calibrated Step-0 Strict Roofline automatic router** (`zlp --calibrate`).
 
@@ -80,7 +80,7 @@ Evaluated on homogeneous dual-socket x86\_64 nodes with strict single-node isola
   </thead>
   <tbody>
     <tr>
-      <td rowspan="8"><a href="https://plato.asu.edu/ftp/lpopt.html"><strong>Mittelmann LPopt (49 public)</strong></a><sup>*</sup><br/>(<em>N</em> = 49, 3600 s)</td>
+      <td rowspan="9"><a href="https://plato.asu.edu/ftp/lpopt.html"><strong>Mittelmann LPopt (49 public)</strong></a><sup>*</sup><br/>(<em>N</em> = 49, 3600 s)</td>
       <td rowspan="5"><strong>1T</strong></td>
       <td><strong><code>zlp</code> (ours)</strong></td>
       <td align="right"><strong>33 / 49 (0 Bad)</strong></td>
@@ -117,26 +117,33 @@ Evaluated on homogeneous dual-socket x86\_64 nodes with strict single-node isola
       <td align="right">3.65×</td>
     </tr>
     <tr>
-      <td rowspan="3"><strong>12T</strong><sup>†</sup></td>
-      <td><strong><code>zlp</code> (ours)</strong></td>
-      <td align="right"><strong>32 / 49 (0 Bad)</strong></td>
-      <td align="right"><strong>319.29 s</strong></td>
-      <td align="right"><strong>273.73 s</strong></td>
-      <td align="right"><strong>1.00×</strong></td>
+      <td rowspan="4"><strong>16T</strong></td>
+      <td><code>CPLEX 20.1</code></td>
+      <td align="right">42 / 49 (1 Bad)</td>
+      <td align="right">118.34 s</td>
+      <td align="right">95.53 s</td>
+      <td align="right">1.00×</td>
     </tr>
     <tr>
-      <td><code>HiGHS IPX</code></td>
-      <td align="right">37 / 49 (0 Bad)</td>
-      <td align="right">455.67 s</td>
-      <td align="right">430.47 s</td>
-      <td align="right">1.43×</td>
+      <td><strong><code>zlp</code> (ours)</strong></td>
+      <td align="right"><strong>35 / 49 (0 Bad)</strong></td>
+      <td align="right"><strong>157.66 s</strong></td>
+      <td align="right"><strong>120.07 s</strong></td>
+      <td align="right"><strong>1.33×</strong></td>
     </tr>
     <tr>
       <td><code>HiGHS HiPO</code></td>
       <td align="right">39 / 49 (0 Bad)</td>
-      <td align="right">458.24 s</td>
-      <td align="right">442.98 s</td>
-      <td align="right">1.44×</td>
+      <td align="right">425.29 s</td>
+      <td align="right">409.86 s</td>
+      <td align="right">3.59×</td>
+    </tr>
+    <tr>
+      <td><code>HiGHS IPX</code></td>
+      <td align="right">38 / 49 (0 Bad)</td>
+      <td align="right">456.12 s</td>
+      <td align="right">432.78 s</td>
+      <td align="right">3.85×</td>
     </tr>
     <tr>
       <td rowspan="10"><a href="https://miplib.zib.de/tag_benchmark.html"><strong>MIPLIB 2017 Benchmark-240 LP Relaxation</strong></a><br/>(<em>N</em> = 240, 120 s)</td>
@@ -243,7 +250,7 @@ Evaluated on homogeneous dual-socket x86\_64 nodes with strict single-node isola
     </tr>
   </tbody>
 </table>
-<sub>$^*$ Mittelmann LPopt (49 public) covers all 49 publicly available instances of the Mittelmann LPopt benchmark (excluding the 16 undisclosed instances). The Large-Scale LP Collection is a deduplicated pure-LP relaxation suite (excluding `INDICATORS` extensions): [MIPLIB 2017 Collection](https://miplib.zib.de/tag_collection.html) (1,023), UCP/UCTest (110), [MIPLIB 2010](https://miplib2010.zib.de/) (34), [MIPLIB 3.0](https://miplib2010.zib.de/miplib3/miplib.html) (18), and [MIPLIB 2003](https://miplib2010.zib.de/miplib2003/) (12). <sup>†</sup> 12T is the latest complete multi-thread LPopt run across `zlp`, `HiGHS IPX`, and `HiGHS HiPO`; full 16T LPopt results (including `CPLEX 20.1`) will replace 12T once all 16T sweeps finish. `SGM10 Ratio` is normalized to `1.00×` for the fastest solver within each `(Benchmark, Threads)` block; the best open-source and best overall clean results per block are shown in **bold**.</sub>
+<sub>$^*$ Mittelmann LPopt (49 public) covers all 49 publicly available instances of the Mittelmann LPopt benchmark (excluding the 16 undisclosed instances). The Large-Scale LP Collection is a deduplicated pure-LP relaxation suite (excluding `INDICATORS` extensions): [MIPLIB 2017 Collection](https://miplib.zib.de/tag_collection.html) (1,023), UCP/UCTest (110), [MIPLIB 2010](https://miplib2010.zib.de/) (34), [MIPLIB 3.0](https://miplib2010.zib.de/miplib3/miplib.html) (18), and [MIPLIB 2003](https://miplib2010.zib.de/miplib2003/) (12). `SGM10 Ratio` is normalized to `1.00×` for the fastest solver within each `(Benchmark, Threads)` block; the best clean open-source and best clean overall results per block are shown in **bold**.</sub>
 
 ## License
 
