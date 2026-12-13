@@ -129,10 +129,7 @@ fn incremental_hard_netlib_phase_transition() {
             .zip(reduced.postsolve.recover_primal(&solver.col_values()))
             .fold(model.obj_offset, |sum, (cost, value)| sum + cost * value);
         let tolerance = reference.abs().max(1.0) * 1e-7;
-        assert!(
-            (objective - reference).abs() <= tolerance,
-            "{name}: {objective}"
-        );
+        assert!((objective - reference).abs() <= tolerance, "{name}: {objective}");
         assert!(
             result.dual_bound <= reference + tolerance
                 && result.dual_bound == solver.certified_dual_bound(),
@@ -157,10 +154,7 @@ fn triangular_primal_matches_dual_on_testeasy_relaxations() {
             };
             let result = solve_lp(&model, &opts);
             assert_eq!(result.status, LpStatus::Optimal, "{name} {method:?}");
-            assert!(
-                result.primal_residual <= opts.primal_tol,
-                "{name} {method:?}"
-            );
+            assert!(result.primal_residual <= opts.primal_tol, "{name} {method:?}");
             let objective = model
                 .col_cost
                 .iter()
@@ -175,10 +169,6 @@ fn triangular_primal_matches_dual_on_testeasy_relaxations() {
             "{name}: primal={:.17}, dual={:.17}, iterations={}/{}",
             primal.objective, dual.objective, primal.iterations, dual.iterations
         );
-        assert_eq!(
-            primal.objective.to_bits(),
-            dual.objective.to_bits(),
-            "{name}"
-        );
+        assert_eq!(primal.objective.to_bits(), dual.objective.to_bits(), "{name}");
     }
 }

@@ -39,10 +39,7 @@ fn main() {
         std::process::exit(1);
     }
     let path = &args[1];
-    let routes = args
-        .get(2)
-        .map(|s| s.to_owned())
-        .unwrap_or_else(|| "a,b".into());
+    let routes = args.get(2).map(|s| s.to_owned()).unwrap_or_else(|| "a,b".into());
     let max_iter: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(200_000);
 
     let t0 = Instant::now();
@@ -118,11 +115,8 @@ fn route_incremental(lp: &LpModel, scaling: bool, max_iter: usize) {
 /// iterations. Primal/step scale does not matter; only relative counts do.
 fn route_warm_sequence(lp: &LpModel) {
     let mut solver = IncrementalDualSimplex::new(lp, true);
-    let cold = solver.solve_with_deadline(
-        200_000,
-        None,
-        Some(Instant::now() + Duration::from_secs(3600)),
-    );
+    let cold =
+        solver.solve_with_deadline(200_000, None, Some(Instant::now() + Duration::from_secs(3600)));
     println!(
         "route=w warm_sequence cold status={:?} iters={} obj={:.6}",
         cold.status, cold.iterations, cold.objective
@@ -139,11 +133,8 @@ fn route_warm_sequence(lp: &LpModel) {
             solver.set_col_bounds(c, lb + 0.1, ub);
         }
     }
-    let r1 = solver.solve_with_deadline(
-        200_000,
-        None,
-        Some(Instant::now() + Duration::from_secs(3600)),
-    );
+    let r1 =
+        solver.solve_with_deadline(200_000, None, Some(Instant::now() + Duration::from_secs(3600)));
     println!(
         "route=w warm_sequence after_bounds status={:?} iters={}",
         r1.status, r1.iterations
@@ -153,16 +144,9 @@ fn route_warm_sequence(lp: &LpModel) {
     // 2. Append 5 rows with ~1% dense support, re-solve after each.
     let step = (lp.num_col / 100).max(1);
     for batch in 0..5usize {
-        let cols: Vec<usize> = (0..lp.num_col)
-            .filter(|&j| (j / step) % (batch + 2) == 0)
-            .collect();
-        let vals: Vec<f64> = cols
-            .iter()
-            .map(|&j| if j % 2 == 0 { 1.0 } else { 0.5 })
-            .collect();
-        solver
-            .add_row_cut(&cols, &vals, -INF, 1e6 + batch as f64)
-            .expect("add cut");
+        let cols: Vec<usize> = (0..lp.num_col).filter(|&j| (j / step) % (batch + 2) == 0).collect();
+        let vals: Vec<f64> = cols.iter().map(|&j| if j % 2 == 0 { 1.0 } else { 0.5 }).collect();
+        solver.add_row_cut(&cols, &vals, -INF, 1e6 + batch as f64).expect("add cut");
         let r = solver.solve_with_deadline(
             200_000,
             None,

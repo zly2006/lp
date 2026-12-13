@@ -90,10 +90,7 @@ impl DualizedLp {
         let cancel = cancel.into();
         let tls_cancel = crate::simplex::current_cancel_flag();
         let is_cancelled = || -> bool {
-            cancel.is_cancelled()
-                || tls_cancel
-                    .as_ref()
-                    .is_some_and(|f| f.load(Ordering::Relaxed))
+            cancel.is_cancelled() || tls_cancel.as_ref().is_some_and(|f| f.load(Ordering::Relaxed))
         };
         if is_cancelled() {
             return None;

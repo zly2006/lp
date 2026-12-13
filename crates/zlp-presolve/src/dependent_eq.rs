@@ -78,9 +78,7 @@ impl Presolver {
         // Strictly overdetermined systems guarantee rank deficiency and earn a
         // larger share (1/16) of the host memory budget; square/underdetermined
         // systems are speculative and stay within 1/64.
-        let est_bytes = size_new
-            .saturating_mul(160)
-            .saturating_add(eq_nnz.saturating_mul(48));
+        let est_bytes = size_new.saturating_mul(160).saturating_add(eq_nnz.saturating_mul(48));
         let mem_budget =
             zlp_core::host_memory_budget_bytes() / if overdetermined { 16 } else { 64 };
         if est_bytes > mem_budget {

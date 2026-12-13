@@ -254,10 +254,7 @@ fn row_activities(lp: &LpModel, x: &[f64]) -> Vec<ProductSum> {
 }
 
 pub fn original_activities(lp: &LpModel, x: &[f64]) -> Vec<f64> {
-    row_activities(lp, x)
-        .iter()
-        .map(ProductSum::value)
-        .collect()
+    row_activities(lp, x).iter().map(ProductSum::value).collect()
 }
 
 /// Round a dual objective contribution toward the lower bound.
@@ -295,9 +292,7 @@ fn original_price_sum(lp: &LpModel, j: usize, y: &[f64]) -> ProductSum {
 }
 
 pub fn original_reduced_costs(lp: &LpModel, y: &[f64]) -> Vec<f64> {
-    (0..lp.num_col)
-        .map(|j| original_price_sum(lp, j, y).value())
-        .collect()
+    (0..lp.num_col).map(|j| original_price_sum(lp, j, y).value()).collect()
 }
 
 /// Export a bound multiplier in its sign cone. Verification independently
@@ -369,9 +364,8 @@ fn pin_free_column_duals(
             }
             let j = free[i];
             let entries = lp.a_start[j]..lp.a_start[j + 1];
-            let mut unknown = entries
-                .clone()
-                .filter(|&k| !pinned[lp.a_index[k]] && lp.a_value[k] != 0.0);
+            let mut unknown =
+                entries.clone().filter(|&k| !pinned[lp.a_index[k]] && lp.a_value[k] != 0.0);
             let Some(k) = unknown.next() else { continue };
             if unknown.next().is_some() {
                 free[remaining] = j;
@@ -381,9 +375,7 @@ fn pin_free_column_duals(
             let r = lp.a_index[k];
             let rhs = reduced_cost_sum(
                 lp.col_cost[j],
-                entries
-                    .filter(|&i| i != k)
-                    .map(|i| (lp.a_value[i], y[lp.a_index[i]])),
+                entries.filter(|&i| i != k).map(|i| (lp.a_value[i], y[lp.a_index[i]])),
             );
             // Stationarity fixes this coordinate regardless of its distance
             // from the seed. The support sweep checks the rounded quotient.
@@ -865,9 +857,7 @@ impl OriginalKkt {
                 }
                 let residual = rc.abs();
                 if residual > var_dual_tol {
-                    return Err(format!(
-                        "dual has no finite supporting bound for variable {j}"
-                    ));
+                    return Err(format!("dual has no finite supporting bound for variable {j}"));
                 }
                 if residual > dual {
                     dual = residual;
@@ -999,11 +989,7 @@ impl OriginalKkt {
             return Err(message);
         }
         if missing_bound || support_correction.value() != 0. {
-            for &term in support_correction
-                .tail
-                .iter()
-                .chain([&support_correction.high])
-            {
+            for &term in support_correction.tail.iter().chain([&support_correction.high]) {
                 gap.add(-term);
             }
             let original_gap = gap.value() / scale;

@@ -73,11 +73,8 @@ pub fn has_cancel_flag() -> bool {
 }
 
 pub(crate) fn is_cancelled() -> bool {
-    SIMPLEX_CANCEL_FLAG.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed))
-    })
+    SIMPLEX_CANCEL_FLAG
+        .with(|cell| cell.borrow().as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)))
 }
 
 /// HiGHS 1.16.1 HEkkControl.cpp: compare the extra DSE solve with the
@@ -103,10 +100,8 @@ impl DseDensitySwitch {
             return false;
         }
         self.assessed_iteration = iterations;
-        let ordinary_density = self
-            .btran_density
-            .max(self.ftran_density)
-            .max(self.pivot_row_density);
+        let ordinary_density =
+            self.btran_density.max(self.ftran_density).max(self.pivot_row_density);
         let costly = ordinary_density > 0.0
             && self.dse_density > 0.01
             && (self.dse_density / ordinary_density).powi(2) > 1000.0;
@@ -245,10 +240,7 @@ impl<'a> StopCheck<'a> {
     #[inline]
     pub(crate) fn is_stopped(&mut self) -> bool {
         if self.cancel.is_cancelled()
-            || self
-                .tls_cancel
-                .as_ref()
-                .is_some_and(|f| f.load(Ordering::Relaxed))
+            || self.tls_cancel.as_ref().is_some_and(|f| f.load(Ordering::Relaxed))
         {
             return true;
         }
@@ -695,11 +687,9 @@ impl WarmDualPlateau {
                 sum += v.sqrt();
             }
         }
-        self.sample
-            .replace((count, sum))
-            .is_some_and(|(previous_count, previous_sum)| {
-                count != 0 && count >= previous_count && sum >= previous_sum * (1. - 1e-9)
-            })
+        self.sample.replace((count, sum)).is_some_and(|(previous_count, previous_sum)| {
+            count != 0 && count >= previous_count && sum >= previous_sum * (1. - 1e-9)
+        })
     }
 }
 
@@ -966,9 +956,7 @@ pub(crate) fn collect_bound_flips(
 /// For a RHS supported on basic unit columns, B^-1 e_r = e_r. This
 /// identity also holds when the rest of the basis has accumulated updates.
 pub(crate) fn needs_ftran(rhs: &SparseVec, basis: &[usize], num_col: usize) -> bool {
-    rhs.index[..rhs.count]
-        .iter()
-        .any(|&r| basis[r] != num_col + r)
+    rhs.index[..rhs.count].iter().any(|&r| basis[r] != num_col + r)
 }
 
 /// Synthetic work budget, following HEkk::updateFactor's accumulated-work
@@ -1382,25 +1370,21 @@ pub(crate) fn valid_vertex_basis(lp: &LpModel, basis: &BasisSnapshot) -> bool {
             return false;
         }
     }
-    basis
-        .nonbase_index
-        .iter()
-        .zip(&basis.nonbasic_move)
-        .all(|(&j, &movement)| {
-            let (lo, hi) = if j < lp.num_col {
-                (lp.col_lb[j], lp.col_ub[j])
-            } else {
-                let r = j - lp.num_col;
-                (-lp.row_ub[r], -lp.row_lb[r])
-            };
-            match movement {
-                0 => lo == hi && lo.abs() < INF * 0.5,
-                1 => lo < hi && lo > -INF * 0.5,
-                -1 => lo < hi && hi < INF * 0.5,
-                NONBASIC_MOVE_FREE => lo <= -INF * 0.5 && hi >= INF * 0.5,
-                _ => false,
-            }
-        })
+    basis.nonbase_index.iter().zip(&basis.nonbasic_move).all(|(&j, &movement)| {
+        let (lo, hi) = if j < lp.num_col {
+            (lp.col_lb[j], lp.col_ub[j])
+        } else {
+            let r = j - lp.num_col;
+            (-lp.row_ub[r], -lp.row_lb[r])
+        };
+        match movement {
+            0 => lo == hi && lo.abs() < INF * 0.5,
+            1 => lo < hi && lo > -INF * 0.5,
+            -1 => lo < hi && hi < INF * 0.5,
+            NONBASIC_MOVE_FREE => lo <= -INF * 0.5 && hi >= INF * 0.5,
+            _ => false,
+        }
+    })
 }
 
 fn select_method(model: &LpModel) -> SimplexMethod {
@@ -1414,12 +1398,7 @@ fn select_method(model: &LpModel) -> SimplexMethod {
     if (n >= 50_000 && n / m >= 4) || (n >= 2_000 && n / m >= 20) {
         return SimplexMethod::Primal;
     }
-    let equalities = model
-        .row_lb
-        .iter()
-        .zip(&model.row_ub)
-        .filter(|(l, u)| l == u)
-        .count();
+    let equalities = model.row_lb.iter().zip(&model.row_ub).filter(|(l, u)| l == u).count();
     let mut movable = 0;
     let mut free = 0;
     let mut boxed = 0;
@@ -1535,18 +1514,7 @@ fn solve_attempt(
     prof: SimplexProfile,
     t_all: Instant,
 ) -> SolveResult {
-    solve_attempt_inner(
-        orig,
-        opts,
-        unscaled_restart,
-        iterations,
-        prof,
-        t_all,
-        None,
-        false,
-        None,
-    )
-    .0
+    solve_attempt_inner(orig, opts, unscaled_restart, iterations, prof, t_all, None, false, None).0
 }
 
 fn solve_attempt_inner(
@@ -1576,11 +1544,8 @@ fn solve_attempt_inner(
             && result.status == LpStatus::Optimal
         {
             // Zero-cost boxed columns may have many optima. Keep their supplied side.
-            for (&j, movement) in start
-                .basis
-                .nonbase_index
-                .iter()
-                .zip(&mut start.basis.nonbasic_move)
+            for (&j, movement) in
+                start.basis.nonbase_index.iter().zip(&mut start.basis.nonbasic_move)
             {
                 if orig.col_lb[j] < orig.col_ub[j] {
                     if orig.col_cost[j] > 0.0 {
@@ -1620,19 +1585,14 @@ fn solve_attempt_inner(
     );
 
     let (mut base_index, mut nonbase_index) = match &warm {
-        Some(start) => (
-            start.basis.base_index.clone(),
-            start.basis.nonbase_index.clone(),
-        ),
+        Some(start) => (start.basis.base_index.clone(), start.basis.nonbase_index.clone()),
         None => ((num_col..tot_num).collect(), (0..num_col).collect()),
     };
     let mut inverse_nonbase = vec![-1i32; tot_num];
     for (slot, &j) in nonbase_index.iter().enumerate() {
         inverse_nonbase[j] = slot as i32;
     }
-    let row_entries = (0..num_row)
-        .map(|r| matrix.unpartitioned_row(r).0.len())
-        .collect();
+    let row_entries = (0..num_row).map(|r| matrix.unpartitioned_row(r).0.len()).collect();
     let pivot_row_work = PivotRowWork::new(row_entries, num_col);
     // The caller chooses both paths using the estimated scatter work.
     matrix.pivot_row_density_thresh = f64::INFINITY;
@@ -1678,12 +1638,7 @@ fn solve_attempt_inner(
         // basic costs. Keep identity startup cheap on small or inequality LPs.
         if !unscaled_restart
             && num_row >= 1024
-            && row_lb
-                .iter()
-                .zip(&row_ub)
-                .filter(|(lo, hi)| lo == hi)
-                .count()
-                >= num_row.div_ceil(8)
+            && row_lb.iter().zip(&row_ub).filter(|(lo, hi)| lo == hi).count() >= num_row.div_ceil(8)
         {
             logical_bound =
                 starting_dual_bound(&nonbase_index, &work_cost[..num_col], &orig_bounds);
@@ -1832,10 +1787,7 @@ fn solve_attempt_inner(
         } else {
             LpStatus::NumericalError
         };
-        return (
-            failed_solve_result(st, num_col, iterations, prof, t_all),
-            None,
-        );
+        return (failed_solve_result(st, num_col, iterations, prof, t_all), None);
     }
 
     let mut reinversion = ReinversionWork::new(&factor, opts.refactor_freq);
@@ -1970,10 +1922,7 @@ fn solve_attempt_inner(
                 } else {
                     LpStatus::NumericalError
                 };
-                return (
-                    failed_solve_result(st, num_col, iterations, prof, t_all),
-                    None,
-                );
+                return (failed_solve_result(st, num_col, iterations, prof, t_all), None);
             };
             reinversion = ReinversionWork::new(&factor, opts.refactor_freq);
             updates_since_refactor = 0;
@@ -2084,13 +2033,7 @@ fn solve_attempt_inner(
         if phase == 2
             && base_index.iter().any(|&j| j < num_col)
             && dual_rhs.work_infeas.iter().all(|&sq| sq < 1e-6)
-            && dual_rhs
-                .work_infeas
-                .iter()
-                .filter(|&&sq| sq > 0.)
-                .take(1000)
-                .count()
-                < 1000
+            && dual_rhs.work_infeas.iter().filter(|&&sq| sq > 0.).take(1000).count() < 1000
         {
             devex = Some(DualDevex::new(&base_index, &mut dual_rhs));
         }
@@ -2108,8 +2051,7 @@ fn solve_attempt_inner(
     prof.setup_secs += t_setup.elapsed().as_secs_f64() - initial_factor_secs;
     let mut stop = StopCheck::new(
         opts.deadline,
-        warm.as_ref()
-            .map_or(zlp_core::Cancel::NONE, |start| start.cancel),
+        warm.as_ref().map_or(zlp_core::Cancel::NONE, |start| start.cancel),
     );
 
     let mut consecutive_drift_rejects = 0usize;
@@ -2288,9 +2230,7 @@ fn solve_attempt_inner(
                     );
                     iterations += 1;
                     updates_since_refactor += 1;
-                    let ft_failed = factor
-                        .update_precomputed(&aq_mid, &btran_u_ep, row)
-                        .is_err();
+                    let ft_failed = factor.update_precomputed(&aq_mid, &btran_u_ep, row).is_err();
                     if ft_failed && warm.is_some() {
                         factor.tighten_pivot_threshold();
                     }
@@ -2602,13 +2542,7 @@ fn solve_attempt_inner(
                     policy,
                     iterations,
                     t0.unwrap_or_else(Instant::now),
-                    || {
-                        work_dual
-                            .iter()
-                            .zip(&nonbasic_val)
-                            .map(|(d, x)| d * x)
-                            .sum()
-                    },
+                    || work_dual.iter().zip(&nonbasic_val).map(|(d, x)| d * x).sum(),
                     &mut prof,
                 )
             {
@@ -2763,10 +2697,8 @@ fn solve_attempt_inner(
                 if phase == 2 && reachable + opts.primal_tol < dual_row.work_delta {
                     // Price the full unscaled matrix: a coefficient omitted
                     // from alphar can have arbitrarily large nonbasic travel.
-                    for ((y, rho), scale) in dense_buf
-                        .iter_mut()
-                        .zip(&rho_vec.array)
-                        .zip(&scaling.row_scale)
+                    for ((y, rho), scale) in
+                        dense_buf.iter_mut().zip(&rho_vec.array).zip(&scaling.row_scale)
                     {
                         *y = f64::from(dual_row.move_dir) * rho * scale;
                     }
@@ -2789,12 +2721,8 @@ fn solve_attempt_inner(
         let t4 = sample_time.then(Instant::now);
         matrix.collect_col(entering_col, &mut aq_vec);
         let input_count = aq_vec.count;
-        let ftran_hint = pivot_solve_history(
-            num_row,
-            input_count,
-            last_ftran_support,
-            history_density_ftran,
-        );
+        let ftran_hint =
+            pivot_solve_history(num_row, input_count, last_ftran_support, history_density_ftran);
         factor.ftran_save_mid(&mut aq_vec, &mut aq_mid, ftran_hint);
         last_ftran_support = aq_mid.count.max(aq_vec.count);
         reinversion.record_solve(&factor, input_count, last_ftran_support);
@@ -2931,10 +2859,7 @@ fn solve_attempt_inner(
                 &mut flip_sums,
                 &mut flip_rhs,
             ) {
-                recover_basis!(
-                    Some(num_col + base_index[row_out]),
-                    "nonfinite flip displacement"
-                );
+                recover_basis!(Some(num_col + base_index[row_out]), "nonfinite flip displacement");
             }
             let input_count = flip_rhs.count;
             if needs_ftran(&flip_rhs, &base_index, num_col) {
@@ -3062,9 +2987,7 @@ fn solve_attempt_inner(
         prof.degenerate_pivots += usize::from(stationary);
         stall.record(iterations, row_out, stationary, warm.is_some());
 
-        let ft_failed = factor
-            .update_precomputed(&aq_mid, &btran_u_ep, row_out)
-            .is_err();
+        let ft_failed = factor.update_precomputed(&aq_mid, &btran_u_ep, row_out).is_err();
         if ft_failed && warm.is_some() {
             factor.tighten_pivot_threshold();
         }
@@ -3902,12 +3825,9 @@ pub(crate) fn count_dual_infeasibilities(moves: &[i8], dual: &[f64], tol: f64) -
 }
 
 pub(crate) fn dual_violation(moves: &[i8], dual: &[f64]) -> f64 {
-    moves
-        .iter()
-        .zip(dual)
-        .fold(0.0_f64, |largest, (&movement, &cost)| {
-            largest.max(dual_infeasibility(movement, cost))
-        })
+    moves.iter().zip(dual).fold(0.0_f64, |largest, (&movement, &cost)| {
+        largest.max(dual_infeasibility(movement, cost))
+    })
 }
 
 fn unscaled_dual_violation(
@@ -3969,11 +3889,7 @@ fn cleanup_pricing_tolerance(
         return if !scaling.scaled {
             Some(cert_dual_tol)
         } else if min_offending_scaled.is_finite() && min_offending_scaled > 0.0 {
-            Some(
-                dual_tol
-                    .min(min_offending_scaled * 0.5)
-                    .max(f64::MIN_POSITIVE),
-            )
+            Some(dual_tol.min(min_offending_scaled * 0.5).max(f64::MIN_POSITIVE))
         } else {
             Some(dual_tol)
         };
@@ -3984,20 +3900,14 @@ fn cleanup_pricing_tolerance(
     }
     if check_unbounded_rays {
         let has_unbounded_violation =
-            nonbase_index
-                .iter()
-                .zip(nonbasic_move)
-                .zip(work_dual)
-                .any(|((&col, &mv), &d)| {
-                    let viol = dual_infeasibility(mv, d);
-                    if viol <= polish_tol {
-                        return false;
-                    }
-                    let b = work_bounds[col];
-                    (mv == 1 && !b.has_ub())
-                        || (mv == -1 && !b.has_lb())
-                        || mv == NONBASIC_MOVE_FREE
-                });
+            nonbase_index.iter().zip(nonbasic_move).zip(work_dual).any(|((&col, &mv), &d)| {
+                let viol = dual_infeasibility(mv, d);
+                if viol <= polish_tol {
+                    return false;
+                }
+                let b = work_bounds[col];
+                (mv == 1 && !b.has_ub()) || (mv == -1 && !b.has_lb()) || mv == NONBASIC_MOVE_FREE
+            });
         if has_unbounded_violation {
             return Some(polish_tol);
         }
@@ -4235,10 +4145,7 @@ mod tests {
         };
         let (result, dual) = solve_dual_from_basis(&lp, &mut basis, &opts, None);
         assert_eq!(result.status, LpStatus::Optimal);
-        assert_eq!(
-            (result.profile.dual_phase1_pivots, result.iterations),
-            (0, 0)
-        );
+        assert_eq!((result.profile.dual_phase1_pivots, result.iterations), (0, 0));
         assert_eq!(basis.base_index, [0]);
         assert_eq!(basis.nonbasic_move, [0, 1, -1, -1]);
         assert_eq!(result.col_value, [4., 2., 0., 4.]);
@@ -4293,10 +4200,7 @@ mod tests {
             };
             let (result, dual) = solve_dual_from_basis(&lp, &mut basis, &opts, None);
             assert_eq!(result.status, LpStatus::Optimal);
-            assert_eq!(
-                (result.profile.dual_phase1_pivots, result.iterations),
-                (1, 1)
-            );
+            assert_eq!((result.profile.dual_phase1_pivots, result.iterations), (1, 1));
             assert_eq!(basis.base_index, [0]);
             assert_eq!(result.col_value, [b, 0., 7.]);
             assert_eq!(dual.unwrap(), [cx]);
@@ -4322,10 +4226,7 @@ mod tests {
             nonbase_index: (0..n).collect(),
             nonbasic_move: vec![1; n],
         };
-        std::mem::swap(
-            &mut basis.base_index[n - 1],
-            &mut basis.nonbase_index[n - 2],
-        );
+        std::mem::swap(&mut basis.base_index[n - 1], &mut basis.nonbase_index[n - 2]);
         let opts = DualSimplexOptions {
             max_iter: 2 * n,
             ..Default::default()
@@ -4361,10 +4262,7 @@ mod tests {
         };
         let (result, dual) = solve_dual_from_basis(&lp, &mut basis, &opts, None);
         assert_eq!(result.status, LpStatus::Optimal);
-        assert_eq!(
-            (result.profile.dual_phase1_pivots, result.iterations),
-            (0, n - 1)
-        );
+        assert_eq!((result.profile.dual_phase1_pivots, result.iterations), (0, n - 1));
         assert_eq!(result.profile.cost_perturbations, 1);
         assert_eq!(result.col_value, vec![1.; n]);
         let y = dual.unwrap();
@@ -4555,20 +4453,10 @@ mod tests {
                     pair[0] = 2e-9;
                 }
             }
-            let result = solve_attempt(
-                &lp,
-                &opts,
-                false,
-                0,
-                SimplexProfile::default(),
-                Instant::now(),
-            );
+            let result =
+                solve_attempt(&lp, &opts, false, 0, SimplexProfile::default(), Instant::now());
             assert_eq!(result.status, LpStatus::Optimal);
-            assert!(
-                result.profile.cost_perturbations >= min_perturbations,
-                "{:?}",
-                result.profile
-            );
+            assert!(result.profile.cost_perturbations >= min_perturbations, "{:?}", result.profile);
             assert_eq!(result.objective, 0.0);
             assert!(
                 result.col_value[..2 * n]
@@ -4619,12 +4507,7 @@ mod tests {
             assert_eq!((result.primal_residual, result.dual_residual), (0., 0.));
             assert_eq!(dual.unwrap(), [0.0]);
         }
-        assert_eq!(
-            solve_dual_from_basis(&lp, &mut basis, &opts, None)
-                .0
-                .iterations,
-            0
-        );
+        assert_eq!(solve_dual_from_basis(&lp, &mut basis, &opts, None).0.iterations, 0);
     }
 
     #[test]
@@ -5174,10 +5057,7 @@ mod tests {
             [rhs.array, mid.array, rho.array, u_ep.array, after.array]
         };
         let mean = 0.3;
-        assert_eq!(
-            solve(factor.clone(), pivot_solve_history(n, 1, 2, mean)),
-            solve(factor, mean)
-        );
+        assert_eq!(solve(factor.clone(), pivot_solve_history(n, 1, 2, mean)), solve(factor, mean));
     }
 
     #[test]
@@ -5187,11 +5067,7 @@ mod tests {
         let model = chain_model(801, true);
         let adaptive = solve_verified(&model, &DualSimplexOptions::default());
         assert!((adaptive.objective - (1.0 + 800.0 * 8.0 / 7.0)).abs() < 1e-10);
-        assert!(
-            adaptive.profile.devex_pivots > 500,
-            "{:?}",
-            adaptive.profile
-        );
+        assert!(adaptive.profile.devex_pivots > 500, "{:?}", adaptive.profile);
         assert!(adaptive.profile.dse_ftrans < 300);
     }
 
@@ -5352,14 +5228,8 @@ mod tests {
             enable_scaling: false,
             ..Default::default()
         };
-        let result = solve_attempt(
-            &model,
-            &opts,
-            false,
-            0,
-            SimplexProfile::default(),
-            Instant::now(),
-        );
+        let result =
+            solve_attempt(&model, &opts, false, 0, SimplexProfile::default(), Instant::now());
         assert_eq!(result.status, LpStatus::Optimal);
         assert_eq!(result.col_value, [1.0 / coefficient]);
         assert_eq!(result.objective, -1.0 / coefficient);
@@ -5394,14 +5264,8 @@ mod tests {
         let model = badly_scaled_model();
         let small = model.a_value[0];
         let opts = DualSimplexOptions::default();
-        let scaled = solve_attempt(
-            &model,
-            &opts,
-            false,
-            0,
-            SimplexProfile::default(),
-            Instant::now(),
-        );
+        let scaled =
+            solve_attempt(&model, &opts, false, 0, SimplexProfile::default(), Instant::now());
         assert_eq!(scaled.status, LpStatus::NumericalError);
         assert_eq!(scaled.profile.refactor_count, 2);
         let result = solve_lp(&model, &opts);
@@ -5432,10 +5296,7 @@ mod tests {
             ..Default::default()
         };
         let result = solve_lp(&model, &opts);
-        assert_eq!(
-            (result.status, result.iterations),
-            (LpStatus::MaxIterations, 3)
-        );
+        assert_eq!((result.status, result.iterations), (LpStatus::MaxIterations, 3));
         let result = solve_lp(&model, &DualSimplexOptions::default());
         assert_eq!((result.status, result.iterations), (LpStatus::Optimal, 3));
         assert_eq!(result.objective, 10.0 + 1.0 / model.a_value[0]);
@@ -5772,10 +5633,7 @@ mod tests {
         };
         let (resid, ok) =
             original_primal_certificate(&lp_bal, &[1.0 + 2e-16, 1.0], CERTIFICATE_TOL);
-        assert!(
-            ok,
-            "2e-8 rounding residual on 1e8 balance row should pass (resid={resid:e})"
-        );
+        assert!(ok, "2e-8 rounding residual on 1e8 balance row should pass (resid={resid:e})");
         let (_, bad_ok) = original_primal_certificate(&lp_bal, &[1.0 + 1e-5, 1.0], CERTIFICATE_TOL);
         assert!(!bad_ok, "1e3 residual on 1e8 balance row must be rejected");
     }

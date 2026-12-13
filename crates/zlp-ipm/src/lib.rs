@@ -41,9 +41,7 @@ use zlp_simplex::simplex::{
 /// Cap the global Rayon thread pool used by `zlp-ipm` / `faer` to `threads`, preventing
 /// cross-NUMA oversubscription on high-core hosts when `RAYON_NUM_THREADS` is not set.
 pub fn init_rayon_threads(threads: usize) {
-    let _ = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads.max(1))
-        .build_global();
+    let _ = rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).build_global();
 }
 
 /// The IPM entry point preserves the existing LP result contract.
@@ -174,15 +172,7 @@ pub fn solve_ipm_with_probed(
     enable_scaling: bool,
     max_iter: usize,
 ) -> (LpSolution, IpmReport) {
-    solve_ipm_driver(
-        lp,
-        opts,
-        ctl,
-        enable_scaling,
-        None,
-        Some(max_iter),
-        Some((prepared, probed)),
-    )
+    solve_ipm_driver(lp, opts, ctl, enable_scaling, None, Some(max_iter), Some((prepared, probed)))
 }
 
 /// Typical number of numeric factorizations for the auto router's forecast.
@@ -241,9 +231,7 @@ fn solve_ipm_driver(
         (res, report)
     };
     let fits = |cost: &kkt::KktProbeSummary| {
-        let rem = ctl
-            .deadline
-            .map(|d| d.saturating_duration_since(Instant::now()));
+        let rem = ctl.deadline.map(|d| d.saturating_duration_since(Instant::now()));
         symbolic_factor_work_fits(cost, ctl.threads, rem)
     };
     if ctl.is_stopped() {
@@ -295,10 +283,11 @@ fn solve_ipm_driver(
             return finish(stopped_result(stop_or_num_err(ctl), 0), report);
         }
     }
-    let used_ne = pre_probed.as_ref().map_or(
-        opts.kkt.formulation != api::KktFormulation::Augmented,
-        |p| !p.summary.selected_augmented,
-    );
+    let used_ne = pre_probed
+        .as_ref()
+        .map_or(opts.kkt.formulation != api::KktFormulation::Augmented, |p| {
+            !p.summary.selected_augmented
+        });
     let mut exit = match match pre_probed {
         Some(p) => kkt::materialize_kkt(prepared.form(), &opts.kkt, &analysis_ctl, p),
         None => kkt::analyze_kkt(prepared.form(), &opts.kkt, &analysis_ctl),
@@ -351,12 +340,7 @@ fn solve_ipm_driver(
                     | BarrierStatus::MaxIterations
                     | BarrierStatus::NumericalError
             )
-            && exit
-                .iterate
-                .x
-                .iter()
-                .chain(&exit.iterate.y)
-                .all(|v| v.is_finite());
+            && exit.iterate.x.iter().chain(&exit.iterate.y).all(|v| v.is_finite());
         if can_cross {
             report.crossover_attempted = true;
             let t0 = Instant::now();
@@ -387,10 +371,7 @@ fn solve_ipm_driver(
     }
     // Barrier infeasibility/recession indications are hints, never public certificates.
     if ctl.is_stopped() || auto.is_some() || report.memory_limit {
-        return finish(
-            stopped_result(stop_or_num_err(ctl), report.barrier_iterations),
-            report,
-        );
+        return finish(stopped_result(stop_or_num_err(ctl), report.barrier_iterations), report);
     }
     let mut simplex_opts = DualSimplexOptions {
         method: SimplexMethod::Auto,
@@ -469,10 +450,7 @@ fn checked_simplex(
     if res.status == LpStatus::Optimal {
         let tol = simplex_tol(opts);
         let obj = form::original_objective(lp, &res.col_value);
-        for (i, y) in [native, Some(vec![0.0; lp.num_row])]
-            .into_iter()
-            .enumerate()
-        {
+        for (i, y) in [native, Some(vec![0.0; lp.num_row])].into_iter().enumerate() {
             let Some(y) = y else { continue };
             let z = if i == 0 {
                 reduced_costs(lp, &y)
@@ -486,11 +464,7 @@ fn checked_simplex(
             }
         }
         let mut primal = res.col_value.clone();
-        primal.extend(
-            form::original_activities(lp, &res.col_value)
-                .into_iter()
-                .map(|v| -v),
-        );
+        primal.extend(form::original_activities(lp, &res.col_value).into_iter().map(|v| -v));
         let seed = api::CrossoverSeed {
             col_weight: vec![1.0; primal.len()],
             reduced_cost: vec![0.0; primal.len()],
@@ -498,12 +472,8 @@ fn checked_simplex(
             primal,
         };
         if let Ok((b, (p, d, _))) = verified_crossover(lp, &seed, &tol, ctl, opts.enable_scaling) {
-            (
-                res.primal_residual,
-                res.dual_residual,
-                res.objective,
-                res.col_value,
-            ) = (p, d, b.objective, b.col_value);
+            (res.primal_residual, res.dual_residual, res.objective, res.col_value) =
+                (p, d, b.objective, b.col_value);
             *row_dual = Some(b.row_dual);
             return res;
         }
@@ -853,12 +823,7 @@ mod tests {
     fn cancelled_unit_in_original_row_blocks_optimal_and_unbounded() {
         let a = 2.0_f64.powi(30);
         let x = 2.0_f64.powi(24);
-        let lp = model(
-            &[&[a, 1.0, -a]],
-            &[0.0; 3],
-            &[(x, x), (1.0, 1.0), (x, x)],
-            &[(0.0, 0.0)],
-        );
+        let lp = model(&[&[a, 1.0, -a]], &[0.0; 3], &[(x, x), (1.0, 1.0), (x, x)], &[(0.0, 0.0)]);
         let candidate = [x, 1.0, x];
         let prepared = form::PreparedForm::prepare(&lp, false, &Control::default()).unwrap();
         assert_eq!(prepared.form().b, &[-1.0]);
@@ -912,13 +877,8 @@ mod tests {
         assert!(form::feasible_ray_origin(&with_ray, &candidate));
         let mut hint = stopped_result(LpStatus::Unbounded, 0);
         hint.col_value = candidate.to_vec();
-        let result = checked_simplex(
-            &with_ray,
-            hint,
-            &Default::default(),
-            &Control::default(),
-            &mut None,
-        );
+        let result =
+            checked_simplex(&with_ray, hint, &Default::default(), &Control::default(), &mut None);
         assert_eq!(result.status, LpStatus::Unbounded, "{result:?}");
     }
 
@@ -927,13 +887,8 @@ mod tests {
         let lp = model(&[], &[-1.0], &[(0.0, 1.0)], &[]);
         let mut hint = stopped_result(LpStatus::Unbounded, 0);
         hint.col_value = vec![0.0];
-        let result = checked_simplex(
-            &lp,
-            hint,
-            &Default::default(),
-            &Control::default(),
-            &mut None,
-        );
+        let result =
+            checked_simplex(&lp, hint, &Default::default(), &Control::default(), &mut None);
         assert_eq!(result.status, LpStatus::NumericalError, "{result:?}");
     }
 
@@ -970,12 +925,7 @@ mod tests {
 
     #[test]
     fn tiny_positive_slack_has_a_ten_unit_objective_improvement() {
-        let mut lp = model(
-            &[&[1.0, 1.0]],
-            &[-1e11, -1e11],
-            &[(0.0, INF); 2],
-            &[(-INF, 1e-10)],
-        );
+        let mut lp = model(&[&[1.0, 1.0]], &[-1e11, -1e11], &[(0.0, INF); 2], &[(-INF, 1e-10)]);
         lp.obj_offset = 0.0;
         let res = solve_ipm_lp(&lp, &IpmOptions::default(), &Control::default());
         assert_eq!(res.status, LpStatus::Optimal, "{res:?}");
@@ -996,19 +946,9 @@ mod tests {
             ..Default::default()
         };
         let (res, report) = solve_ipm_lp_with_report(lp, &opts, &Control::default());
-        assert_eq!(
-            res.status,
-            LpStatus::Optimal,
-            "{}: {report:?} {res:?}",
-            lp.name
-        );
+        assert_eq!(res.status, LpStatus::Optimal, "{}: {report:?} {res:?}", lp.name);
         let reference = simplex::solve_lp(lp, &DualSimplexOptions::default());
-        assert_eq!(
-            reference.status,
-            LpStatus::Optimal,
-            "{}: {reference:?}",
-            lp.name
-        );
+        assert_eq!(reference.status, LpStatus::Optimal, "{}: {reference:?}", lp.name);
         assert!(
             (res.objective - reference.objective).abs() < 1e-7,
             "{}: IPM {} vs Dual {}",
@@ -1033,22 +973,14 @@ mod tests {
         let mut warm = zlp_simplex::incremental::IncrementalDualSimplex::new(lp, false);
         warm.load_basis(&basic.basis).unwrap();
         let cleaned = warm.solve(1000, None);
-        assert_eq!(
-            cleaned.status,
-            zlp_simplex::incremental::IncLpStatus::Optimal
-        );
+        assert_eq!(cleaned.status, zlp_simplex::incremental::IncLpStatus::Optimal);
         assert!((cleaned.objective - res.objective).abs() < 1e-7);
     }
 
     #[test]
     fn driver_crosses_bounded_free_fixed_ranged_and_degenerate_lps() {
         let cases = [
-            model(
-                &[&[1.0, 1.0]],
-                &[-1.0, -2.0],
-                &[(0.0, 1.0), (0.0, 2.0)],
-                &[(-INF, 3.0)],
-            ),
+            model(&[&[1.0, 1.0]], &[-1.0, -2.0], &[(0.0, 1.0), (0.0, 2.0)], &[(-INF, 3.0)]),
             model(
                 &[&[1.0, 1.0, 0.0], &[1.0, 0.0, 1.0]],
                 &[1.0, 2.0, 1.0],
@@ -1067,12 +999,7 @@ mod tests {
                 &[(0.0, INF), (0.0, INF)],
                 &[(-INF, 1.0), (-INF, 1.0)],
             ),
-            model(
-                &[&[1.0, 1.0]],
-                &[1.0, 1.0],
-                &[(-INF, INF), (-INF, INF)],
-                &[(1.0, 1.0)],
-            ),
+            model(&[&[1.0, 1.0]], &[1.0, 1.0], &[(-INF, INF), (-INF, INF)], &[(1.0, 1.0)]),
             model(
                 &[&[1e-5, 1.0], &[1.0, 1e5]],
                 &[1e-3, 2.0],
@@ -1094,22 +1021,10 @@ mod tests {
     #[test]
     fn driver_confirms_infeasible_and_unbounded_indicators_with_simplex() {
         let cases = [
-            (
-                model(&[&[1.0]], &[1.0], &[(0.0, 1.0)], &[(2.0, INF)]),
-                LpStatus::Infeasible,
-            ),
-            (
-                model(&[&[1.0]], &[-1.0], &[(0.0, INF)], &[(1.0, INF)]),
-                LpStatus::Unbounded,
-            ),
-            (
-                model(&[&[0.0]], &[1.0], &[(-INF, INF)], &[(1.0, 1.0)]),
-                LpStatus::Infeasible,
-            ),
-            (
-                model(&[&[1.0]], &[0.0], &[(2.0, 2.0)], &[(3.0, 3.0)]),
-                LpStatus::Infeasible,
-            ),
+            (model(&[&[1.0]], &[1.0], &[(0.0, 1.0)], &[(2.0, INF)]), LpStatus::Infeasible),
+            (model(&[&[1.0]], &[-1.0], &[(0.0, INF)], &[(1.0, INF)]), LpStatus::Unbounded),
+            (model(&[&[0.0]], &[1.0], &[(-INF, INF)], &[(1.0, 1.0)]), LpStatus::Infeasible),
+            (model(&[&[1.0]], &[0.0], &[(2.0, 2.0)], &[(3.0, 3.0)]), LpStatus::Infeasible),
         ];
         for (lp, expected) in cases {
             let (res, report) =
@@ -1121,12 +1036,7 @@ mod tests {
 
     #[test]
     fn driver_uses_finite_best_iterates_at_iteration_limit_and_checks_original_units() {
-        let lp = model(
-            &[&[1.0, 1.0]],
-            &[-1.0, -2.0],
-            &[(0.0, 1.0), (0.0, 2.0)],
-            &[(-INF, 3.0)],
-        );
+        let lp = model(&[&[1.0, 1.0]], &[-1.0, -2.0], &[(0.0, 1.0), (0.0, 2.0)], &[(-INF, 3.0)]);
         let opts = IpmOptions {
             max_iter: 0,
             ..Default::default()
@@ -1135,12 +1045,7 @@ mod tests {
         assert_eq!(res.status, LpStatus::Optimal, "{report:?}");
         assert_eq!(report.barrier_status, Some(BarrierStatus::MaxIterations));
         assert!(report.crossover_attempted && report.basic_solution.is_some());
-        let bad = model(
-            &[&[1e10]],
-            &[1.0],
-            &[(0.0, 1.0)],
-            &[(10_000_000_500.0, INF)],
-        );
+        let bad = model(&[&[1e10]], &[1.0], &[(0.0, 1.0)], &[(10_000_000_500.0, INF)]);
         let res = solve_ipm_lp(&bad, &IpmOptions::default(), &Control::default());
         assert_ne!(res.status, LpStatus::Optimal, "{res:?}");
     }
@@ -1257,12 +1162,7 @@ mod tests {
             (40.0, 0, None, "ipm-factor-work"),
             (39.0, usize::MAX, None, "ipm-factor-work"),
             (41.0, preparation_bytes, None, "KKT analysis: MemoryBudget"),
-            (
-                41.0,
-                usize::MAX,
-                Some(Instant::now()),
-                "ipm-analysis-deadline",
-            ),
+            (41.0, usize::MAX, Some(Instant::now()), "ipm-analysis-deadline"),
         ] {
             let ctl = Control {
                 max_bytes: grant,
@@ -1275,10 +1175,7 @@ mod tests {
             };
             let (res, report) = try_auto_ipm(&lp, &opts, &ctl, true, admission);
             assert_eq!((res.status, res.iterations), (LpStatus::NumericalError, 0));
-            assert!(
-                report.fallback_reason.as_deref().unwrap().contains(reason),
-                "{report:?}"
-            );
+            assert!(report.fallback_reason.as_deref().unwrap().contains(reason), "{report:?}");
             assert_eq!(report.memory_limit, reason.contains("MemoryBudget"));
             assert_eq!(report.barrier_iterations, 0);
             assert!(report.barrier_status.is_none() && !report.crossover_attempted);
@@ -1297,12 +1194,8 @@ mod tests {
 
     #[test]
     fn small_symbolic_factorization_is_admitted_without_a_deadline() {
-        let lp = model(
-            &[&[1.0, 2.0], &[3.0, 1.0]],
-            &[1.0, 1.0],
-            &[(0.0, INF); 2],
-            &[(1.0, INF); 2],
-        );
+        let lp =
+            model(&[&[1.0, 2.0], &[3.0, 1.0]], &[1.0, 1.0], &[(0.0, INF); 2], &[(1.0, INF); 2]);
         let opts = IpmOptions::default();
         let ctl = Control::default();
         let prepared = form::PreparedForm::prepare(&lp, true, &ctl).unwrap();
@@ -1330,21 +1223,9 @@ mod tests {
         // At 2.5 GFLOP/s sparse rate, forty 3.75-GFLOP factors take 60 seconds.
         assert!(symbolic_factor_work_fits(&sparse(3.75e9), 1, None));
         assert!(!symbolic_factor_work_fits(&sparse(3.85e9), 1, None));
-        assert!(symbolic_factor_work_fits(
-            &sparse(3.75e9),
-            1,
-            Some(Duration::from_secs(120))
-        ));
-        assert!(!symbolic_factor_work_fits(
-            &sparse(3.75e9),
-            1,
-            Some(Duration::from_secs(119))
-        ));
-        assert!(symbolic_factor_work_fits(
-            &sparse(10e9),
-            1,
-            Some(Duration::from_secs(900))
-        ));
+        assert!(symbolic_factor_work_fits(&sparse(3.75e9), 1, Some(Duration::from_secs(120))));
+        assert!(!symbolic_factor_work_fits(&sparse(3.75e9), 1, Some(Duration::from_secs(119))));
+        assert!(symbolic_factor_work_fits(&sparse(10e9), 1, Some(Duration::from_secs(900))));
         // High-intensity supernodal factors scale with arithmetic intensity and threads.
         let dense_10k = kkt::KktProbeSummary {
             selected_augmented: false,
@@ -1353,31 +1234,15 @@ mod tests {
             estimated_bytes: 0,
             dense_cols: 0,
         };
-        assert!(symbolic_factor_work_fits(
-            &dense_10k,
-            1,
-            Some(Duration::from_secs(1500))
-        ));
-        assert!(!symbolic_factor_work_fits(
-            &dense_10k,
-            1,
-            Some(Duration::from_secs(300))
-        ));
-        assert!(symbolic_factor_work_fits(
-            &dense_10k,
-            12,
-            Some(Duration::from_secs(300))
-        ));
+        assert!(symbolic_factor_work_fits(&dense_10k, 1, Some(Duration::from_secs(1500))));
+        assert!(!symbolic_factor_work_fits(&dense_10k, 1, Some(Duration::from_secs(300))));
+        assert!(symbolic_factor_work_fits(&dense_10k, 12, Some(Duration::from_secs(300))));
     }
 
     #[test]
     fn explicit_ipm_passes_the_cli_iteration_allowance_to_cold_recovery() {
-        let lp = model(
-            &[&[1.0, 0.0], &[0.0, 1.0]],
-            &[1.0, 1.0],
-            &[(0.0, INF); 2],
-            &[(1.0, INF); 2],
-        );
+        let lp =
+            model(&[&[1.0, 0.0], &[0.0, 1.0]], &[1.0, 1.0], &[(0.0, INF); 2], &[(1.0, INF); 2]);
         let mut opts = IpmOptions::default();
         // Force a non-memory analysis failure, so all pivots belong to simplex.
         opts.kkt.refinement_tol = 0.0;
@@ -1390,10 +1255,7 @@ mod tests {
             assert_eq!(res.status, status);
             assert!(res.iterations <= limit);
             assert!(report.fallback_time.is_some());
-            assert_eq!(
-                report.fallback_row_dual.is_some(),
-                status == LpStatus::Optimal
-            );
+            assert_eq!(report.fallback_row_dual.is_some(), status == LpStatus::Optimal);
         }
     }
 
@@ -1408,10 +1270,7 @@ mod tests {
                     ..Default::default()
                 };
                 let (res, prices) = solve_simplex_with_dual(&lp, &opts, &Control::default());
-                assert_eq!(
-                    (res.status, res.objective),
-                    (LpStatus::Optimal, lp.obj_offset + 4.0)
-                );
+                assert_eq!((res.status, res.objective), (LpStatus::Optimal, lp.obj_offset + 4.0));
                 assert_eq!(prices.as_deref(), Some([0.25].as_slice()));
             }
         }
@@ -1436,12 +1295,7 @@ mod tests {
             .map(|r| (0..n).map(|j| if r == j { 1.0 } else { 0.0 }).collect())
             .collect();
         let slices: Vec<&[f64]> = rows.iter().map(Vec::as_slice).collect();
-        let lp = model(
-            &slices,
-            &vec![1.0; n],
-            &vec![(0.0, INF); n],
-            &vec![(1.0, INF); n],
-        );
+        let lp = model(&slices, &vec![1.0; n], &vec![(0.0, INF); n], &vec![(1.0, INF); n]);
         let flag = AtomicBool::new(false);
         let ctl = Control {
             cancel: Cancel::new(&flag),

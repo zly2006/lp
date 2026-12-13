@@ -1473,9 +1473,7 @@ impl Presolver {
                 continue;
             }
             let entries = reduced_model.a_start[j]..reduced_model.a_start[j + 1];
-            let scale = reduced_model.a_value[entries]
-                .iter()
-                .fold(1.0_f64, |m, a| m.max(a.abs()));
+            let scale = reduced_model.a_value[entries].iter().fold(1.0_f64, |m, a| m.max(a.abs()));
             if gain[col as usize] > scale {
                 lifted_bounds.push(LiftedBound {
                     col,

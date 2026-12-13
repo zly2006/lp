@@ -312,10 +312,7 @@ impl SparseMatrix {
     fn scatter_row(&self, r: usize, mult: f64, logical: &[i32], mut add: impl FnMut(usize, f64)) {
         let start = self.ar_start[r];
         let end = start + self.ar_ncount[r];
-        for (&col, &a) in self.ar_index[start..end]
-            .iter()
-            .zip(&self.ar_value[start..end])
-        {
+        for (&col, &a) in self.ar_index[start..end].iter().zip(&self.ar_value[start..end]) {
             add(col as usize, mult * a);
         }
         if logical[r] >= 0 {
@@ -327,12 +324,7 @@ impl SparseMatrix {
     fn scatter_row_dense(&self, r: usize, mult: f64, logical: &[i32], values: &mut [f64]) {
         let start = self.ar_start[r];
         let end = start + self.ar_ncount[r];
-        axpy_u4(
-            &self.ar_index[start..end],
-            &self.ar_value[start..end],
-            mult,
-            values,
-        );
+        axpy_u4(&self.ar_index[start..end], &self.ar_value[start..end], mult, values);
         if logical[r] >= 0 {
             values[logical[r] as usize] += mult;
         }
@@ -408,10 +400,7 @@ impl SparseMatrix {
     /// Total nonbasic CSR entries across the active rows of `input`.
     #[inline]
     pub fn nonbasic_row_work(&self, input: &SparseVec) -> usize {
-        input.index[..input.count]
-            .iter()
-            .map(|&r| self.ar_ncount[r])
-            .sum()
+        input.index[..input.count].iter().map(|&r| self.ar_ncount[r]).sum()
     }
 
     /// Estimate whether dense scatter + linear compaction is cheaper than
@@ -567,10 +556,7 @@ impl SparseMatrix {
             let start = self.ar_start[r];
             let end = start + self.ar_ncount[r];
             let mut cnt = 0usize;
-            for (&col, &a) in self.ar_index[start..end]
-                .iter()
-                .zip(&self.ar_value[start..end])
-            {
+            for (&col, &a) in self.ar_index[start..end].iter().zip(&self.ar_value[start..end]) {
                 let v = mult * a;
                 if keep_val(v) {
                     let nb_col = col as usize;
@@ -603,9 +589,8 @@ impl SparseMatrix {
             let coeffs = &self.ar_value[start..start + row_len];
             // First row in non-exact mode: every entry is unseen and `res_arr[nb_col] == 0.0`.
             if idx_pos == 0 && !EXACT {
-                for (slot, (&col, &a)) in res_idx[..row_len]
-                    .iter_mut()
-                    .zip(columns.iter().zip(coeffs))
+                for (slot, (&col, &a)) in
+                    res_idx[..row_len].iter_mut().zip(columns.iter().zip(coeffs))
                 {
                     let nb_col = col as usize;
                     mark[nb_col >> 6] |= 1u64 << (nb_col & 63);
@@ -678,11 +663,7 @@ impl SparseMatrix {
         out.clear();
         if col < self.num_col {
             let (s, e) = (self.a_start[col], self.a_start[col + 1]);
-            for (cnt, (&r, &v)) in self.a_index[s..e]
-                .iter()
-                .zip(&self.a_value[s..e])
-                .enumerate()
-            {
+            for (cnt, (&r, &v)) in self.a_index[s..e].iter().zip(&self.a_value[s..e]).enumerate() {
                 out.array[r as usize] = v;
                 out.index[cnt] = r as usize;
             }
@@ -719,12 +700,7 @@ fn axpy_u4(indices: &[u32], values: &[f64], mult: f64, acc: &mut [f64]) {
     unsafe {
         let ptr = acc.as_mut_ptr();
         for (ic, vc) in idx_chunks.iter().zip(val_chunks) {
-            let (i0, i1, i2, i3) = (
-                ic[0] as usize,
-                ic[1] as usize,
-                ic[2] as usize,
-                ic[3] as usize,
-            );
+            let (i0, i1, i2, i3) = (ic[0] as usize, ic[1] as usize, ic[2] as usize, ic[3] as usize);
             debug_assert!(i0 < acc_len && i1 < acc_len && i2 < acc_len && i3 < acc_len);
             debug_assert!(i0 != i1 && i0 != i2 && i0 != i3 && i1 != i2 && i1 != i3 && i2 != i3);
             let a0 = *ptr.add(i0) + mult * vc[0];
@@ -850,12 +826,7 @@ mod tests {
                     }
                 }
                 matrix.collect_nonbasic_row(&input, &inverse, &mut dual, force);
-                assert!(
-                    dual.array
-                        .iter()
-                        .zip(&expected)
-                        .all(|(a, b)| a.to_bits() == b.to_bits())
-                );
+                assert!(dual.array.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()));
                 let mut order = Vec::new();
                 for &r in &rows {
                     let start = matrix.ar_start[r];
@@ -884,12 +855,7 @@ mod tests {
                         assert_eq!(actual[i], 0.0);
                         actual[i] = v;
                     });
-                    assert!(
-                        actual
-                            .iter()
-                            .zip(&expected)
-                            .all(|(a, b)| a.to_bits() == b.to_bits())
-                    );
+                    assert!(actual.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()));
                 }
             }
         }

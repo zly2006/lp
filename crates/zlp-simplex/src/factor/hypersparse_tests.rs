@@ -61,11 +61,7 @@ fn check(v: &SparseVec, expected: &[f64]) {
     assert_eq!(v.array, expected);
     let mut indices = v.index[..v.count].to_vec();
     indices.sort_unstable();
-    assert!(
-        indices
-            .into_iter()
-            .eq((0..v.size).filter(|&i| expected[i] != 0.0))
-    );
+    assert!(indices.into_iter().eq((0..v.size).filter(|&i| expected[i] != 0.0)));
     assert!(v.marks.iter().all(|&mark| mark == 0));
 }
 
@@ -165,8 +161,7 @@ fn sparse_ft_updates_keep_transpose_rows_and_cancelled_support_in_sync() {
     // The second update removes an old UR edge and creates a row ETA.
     let mut f = LuFactor::new(4);
     let matrix = SparseMatrix::from_csc(4, 0, vec![0], vec![], vec![]);
-    f.build(&matrix, &mut [0, 1, 2, 3], &mut [], &mut [-1; 4])
-        .unwrap();
+    f.build(&matrix, &mut [0, 1, 2, 3], &mut [], &mut [-1; 4]).unwrap();
     f.hyper_history_density = 0.0;
     f.dense_vector_density = 2.0;
     let mut rhs = SparseVec::new(4);
@@ -209,9 +204,7 @@ fn interrupted_factor_can_rebuild() {
     let mut f = LuFactor::new(m);
     let mut basis: Vec<_> = (0..m).collect();
     let mut nonbasis: Vec<_> = (m..2 * m).collect();
-    let mut inverse: Vec<_> = (0..2 * m)
-        .map(|i| if i < m { -1 } else { (i - m) as i32 })
-        .collect();
+    let mut inverse: Vec<_> = (0..2 * m).map(|i| if i < m { -1 } else { (i - m) as i32 }).collect();
     let end = Instant::now() + std::time::Duration::from_millis(5);
     assert_eq!(
         f.build_with_deadline(&matrix, &mut basis, &mut nonbasis, &mut inverse, Some(end))
@@ -219,10 +212,7 @@ fn interrupted_factor_can_rebuild() {
         "Factorization time limit"
     );
     let identity = SparseMatrix::from_csc(m, m, (0..=m).collect(), (0..m).collect(), vec![1.0; m]);
-    assert_eq!(
-        f.build(&identity, &mut basis, &mut nonbasis, &mut inverse),
-        Ok(0)
-    );
+    assert_eq!(f.build(&identity, &mut basis, &mut nonbasis, &mut inverse), Ok(0));
     let mut rhs = SparseVec::new(m);
     rhs.set_unit(m - 1);
     f.ftran(&mut rhs, 0.08);

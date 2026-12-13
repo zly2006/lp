@@ -279,9 +279,7 @@ fn warm_cleanup_budget(num_row: usize, degraded_vertex: bool) -> usize {
     if degraded_vertex {
         num_row.clamp(DEGRADED_CLEANUP_BUDGET_MIN, DEGRADED_CLEANUP_BUDGET_MAX)
     } else {
-        num_row
-            .saturating_mul(4)
-            .clamp(MIN_CLEANUP_BUDGET, MAX_CLEANUP_BUDGET)
+        num_row.saturating_mul(4).clamp(MIN_CLEANUP_BUDGET, MAX_CLEANUP_BUDGET)
     }
 }
 
@@ -510,8 +508,7 @@ fn scan_wide_dual_chunk(
         if a_abs > pivot_tol {
             let exact_ratio = (zk / a).abs();
             if exact_ratio <= limit {
-                ch.candidates
-                    .push((col, chunk_start + local_slot, a, exact_ratio));
+                ch.candidates.push((col, chunk_start + local_slot, a, exact_ratio));
             }
         }
     }
@@ -596,17 +593,10 @@ impl Crossover {
         // Numeric LU fill is data dependent and remains subject to allocator limits.
         let required = total
             .checked_mul(240)
-            .and_then(|v| {
-                lp.a_value
-                    .len()
-                    .checked_mul(64)
-                    .and_then(|nnz| v.checked_add(nnz))
-            })
+            .and_then(|v| lp.a_value.len().checked_mul(64).and_then(|nnz| v.checked_add(nnz)))
             .ok_or("Crossover workspace size overflow")?;
         if required > ctl.max_bytes {
-            return Err(format!(
-                "Crossover workspace needs at least {required} bytes"
-            ));
+            return Err(format!("Crossover workspace needs at least {required} bytes"));
         }
         let mut bounds: Vec<Bounds> = Vec::with_capacity(total);
         bounds.extend(
@@ -643,14 +633,8 @@ impl Crossover {
                 })
                 .fold(0.0_f64, f64::max),
             x_max: seed.primal.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs())),
-            dual_max: seed
-                .reduced_cost
-                .iter()
-                .fold(0.0_f64, |acc, &v| acc.max(v.abs())),
-            y_max: seed
-                .row_dual
-                .iter()
-                .fold(0.0_f64, |acc, &v| acc.max(v.abs())),
+            dual_max: seed.reduced_cost.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs())),
+            y_max: seed.row_dual.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs())),
             cost_max: cost.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs())),
         };
         let mut state = Self {
@@ -664,9 +648,7 @@ impl Crossover {
             factor: LuFactor::new(m),
             base: (n..total).collect(),
             nonbase: (0..n).collect(),
-            inverse: (0..total)
-                .map(|j| if j < n { j as i32 } else { -1 })
-                .collect(),
+            inverse: (0..total).map(|j| if j < n { j as i32 } else { -1 }).collect(),
             bounds,
             cost,
             x: seed.primal.clone(),
@@ -705,10 +687,7 @@ impl Crossover {
     }
 
     fn structural_basic_count(&self) -> usize {
-        self.base
-            .iter()
-            .filter(|&&j| j < self.matrix.num_col)
-            .count()
+        self.base.iter().filter(|&&j| j < self.matrix.num_col).count()
     }
 
     fn is_free(&self, j: usize) -> bool {
@@ -799,13 +778,9 @@ impl Crossover {
     fn tighten_lu_pivot_tol(&mut self) -> bool {
         if self.lu_pivot_tol_idx + 1 < LU_PIVOT_TOL_LADDER.len() {
             self.lu_pivot_tol_idx += 1;
-            self.factor
-                .set_pivot_thresholds(LU_ABS_PIVOT_TOL, self.lu_pivot_tol());
+            self.factor.set_pivot_thresholds(LU_ABS_PIVOT_TOL, self.lu_pivot_tol());
             if xo_profile() {
-                eprintln!(
-                    "crossover LU pivot tolerance tightened to {}",
-                    self.lu_pivot_tol()
-                );
+                eprintln!("crossover LU pivot tolerance tightened to {}", self.lu_pivot_tol());
             }
             true
         } else {
@@ -833,8 +808,7 @@ impl Crossover {
         ctl: &Control<'_>,
     ) -> Result<usize, String> {
         let res = self.refactor_inner(Some((init_abs_tol, rel_tol, verify_abs_tol)), ctl);
-        self.factor
-            .set_pivot_thresholds(LU_ABS_PIVOT_TOL, self.lu_pivot_tol());
+        self.factor.set_pivot_thresholds(LU_ABS_PIVOT_TOL, self.lu_pivot_tol());
         res
     }
 
@@ -846,8 +820,7 @@ impl Crossover {
         check_control(ctl)?;
         let base_rel = self.lu_pivot_tol();
         if let Some((init_abs, rel, _)) = initial_thresholds {
-            self.factor
-                .set_pivot_thresholds(init_abs, rel.max(base_rel));
+            self.factor.set_pivot_thresholds(init_abs, rel.max(base_rel));
         } else {
             self.factor.set_pivot_thresholds(LU_ABS_PIVOT_TOL, base_rel);
         }
@@ -868,8 +841,7 @@ impl Crossover {
                 // rebuild cascades on large rank-deficient bases.
                 if verify_pass == 3 {
                     if let Some((_, rel, verify_abs)) = initial_thresholds {
-                        self.factor
-                            .set_pivot_thresholds(verify_abs, rel.max(base_rel));
+                        self.factor.set_pivot_thresholds(verify_abs, rel.max(base_rel));
                     }
                 } else if verify_pass >= 4 && initial_thresholds.is_some() {
                     self.factor.set_pivot_thresholds(LU_ABS_PIVOT_TOL, base_rel);
@@ -992,9 +964,8 @@ impl Crossover {
         self.updates += 1;
         // The update transforms the spike through the old ETAs and writes
         // the new ETA. Subsequent solves pay again for the retained entries.
-        self.update_work = self
-            .update_work
-            .saturating_add(self.raw.count + self.factor.pf_index.len());
+        self.update_work =
+            self.update_work.saturating_add(self.raw.count + self.factor.pf_index.len());
         self.refactor_if_due(ctl)?;
         Ok(())
     }
@@ -1055,9 +1026,8 @@ impl Crossover {
             self.matrix.update_partition(slot, j, leaving);
         }
         self.updates += 1;
-        self.update_work = self
-            .update_work
-            .saturating_add(self.raw.count + self.factor.pf_index.len());
+        self.update_work =
+            self.update_work.saturating_add(self.raw.count + self.factor.pf_index.len());
         let repaired = self.refactor_if_due(ctl)?;
         Ok(ExchangeOutcome::Exchanged { repaired })
     }
@@ -1174,9 +1144,8 @@ impl Crossover {
             }
             if update_ok {
                 self.updates += 1;
-                self.update_work = self
-                    .update_work
-                    .saturating_add(self.raw.count + self.factor.pf_index.len());
+                self.update_work =
+                    self.update_work.saturating_add(self.raw.count + self.factor.pf_index.len());
                 if self.is_refactor_due() && self.refactor(ctl).is_err() {
                     check_control(ctl)?;
                     return Ok(BasisRepairOutcome::Failed);
@@ -1510,9 +1479,7 @@ impl Crossover {
         require_dominant: bool,
     ) -> bool {
         let range = self.matrix.a_start[j]..self.matrix.a_start[j + 1];
-        let scale = self.matrix.a_value[range.clone()]
-            .iter()
-            .fold(0.0_f64, |v, a| v.max(a.abs()));
+        let scale = self.matrix.a_value[range.clone()].iter().fold(0.0_f64, |v, a| v.max(a.abs()));
         let effective_max_tier = if self.z[j] != 0.0 && self.at_bound(j) {
             max_row_tier.min(1)
         } else if self.is_free(j) {
@@ -1526,10 +1493,7 @@ impl Crossover {
         let pivot = range
             .clone()
             .filter(|&k| {
-                let (p, a) = (
-                    self.matrix.a_index[k] as usize,
-                    self.matrix.a_value[k].abs(),
-                );
+                let (p, a) = (self.matrix.a_index[k] as usize, self.matrix.a_value[k].abs());
                 self.base[p] == self.matrix.num_col + p
                     && self.logical_row_tier(p, keep_logical) <= effective_max_tier
                     && self.crash_eligible_in_row(j, p)
@@ -1538,10 +1502,7 @@ impl Crossover {
                     && (!require_dominant || (a >= col_dom_floor && a >= 0.5 * row_abs_max[p]))
             })
             .min_by_key(|&k| {
-                let (p, a) = (
-                    self.matrix.a_index[k] as usize,
-                    self.matrix.a_value[k].abs(),
-                );
+                let (p, a) = (self.matrix.a_index[k] as usize, self.matrix.a_value[k].abs());
                 let not_col_dom = a < col_dom_floor;
                 let not_row_dom = a < 0.5 * row_abs_max[p];
                 let weak = a < strong_floor;
@@ -1733,11 +1694,7 @@ impl Crossover {
 
     fn push_parallel_columns(&mut self, ctl: &Control<'_>) -> Result<usize, String> {
         let (n, m) = (self.matrix.num_col, self.base.len());
-        if (0..n)
-            .filter(|&j| !self.at_bound(j))
-            .nth(LARGE_BASIS_ROWS - 1)
-            .is_none()
-        {
+        if (0..n).filter(|&j| !self.at_bound(j)).nth(LARGE_BASIS_ROWS - 1).is_none() {
             return Ok(0);
         }
         check_control(ctl)?;
@@ -1751,11 +1708,8 @@ impl Crossover {
             })
             .collect();
         let mut keyed: Vec<(u64, u32, usize)> = if self.threads > 1 && n >= PARALLEL_SCAN_MIN {
-            let (a_start, a_index, a_value) = (
-                &self.matrix.a_start,
-                &self.matrix.a_index,
-                &self.matrix.a_value,
-            );
+            let (a_start, a_index, a_value) =
+                (&self.matrix.a_start, &self.matrix.a_index, &self.matrix.a_value);
             let (x, bounds) = (&self.x, &self.bounds);
             (0..n)
                 .into_par_iter()
@@ -1931,11 +1885,7 @@ impl Crossover {
             .saturating_add(lp.a_value.len().saturating_mul(128 + 64));
         if workspace > ctl.max_bytes
             || ctl.is_stopped()
-            || !lp
-                .a_index
-                .iter()
-                .copied()
-                .eq(self.matrix.a_index.iter().map(|&r| r as usize))
+            || !lp.a_index.iter().copied().eq(self.matrix.a_index.iter().map(|&r| r as usize))
         {
             return false;
         }
@@ -2001,11 +1951,7 @@ impl Crossover {
             }
             _ => return false,
         };
-        point.extend(
-            super::form::original_activities(lp, &point)
-                .into_iter()
-                .map(|a| -a),
-        );
+        point.extend(super::form::original_activities(lp, &point).into_iter().map(|a| -a));
         // Postsolve may split duplicate columns or reconstruct a bound with
         // roundoff. Validate first so a failed face solve leaves the seed intact.
         for (j, &v) in point.iter().enumerate() {
@@ -2235,9 +2181,8 @@ impl Crossover {
                     }
                     deferred = still_deferred;
                 }
-                let (tri_base, tri_nonbase) = saved_tri
-                    .take()
-                    .unwrap_or_else(|| (self.base.clone(), self.nonbase.clone()));
+                let (tri_base, tri_nonbase) =
+                    saved_tri.take().unwrap_or_else(|| (self.base.clone(), self.nonbase.clone()));
                 let mut matched = pending_matched;
                 let mut remaining = deferred;
                 let mut aug_edge_visits = 0usize;
@@ -2408,16 +2353,10 @@ impl Crossover {
                         (0.0, 0.0, 0.0, 0.0)
                     };
                     let matched_snap = matched.then(|| (self.base.clone(), self.nonbase.clone()));
-                    let (primal_lim, y_lim) = (
-                        1.0e4_f64.max(1.0e4 * pre_p),
-                        1.0e4_f64.max(1.0e4 * pre_y.max(pre_c)),
-                    );
+                    let (primal_lim, y_lim) =
+                        (1.0e4_f64.max(1.0e4 * pre_p), 1.0e4_f64.max(1.0e4 * pre_y.max(pre_c)));
                     let check_cond = |me: &mut Self| {
-                        let base_z = me
-                            .base
-                            .iter()
-                            .map(|&j| me.z[j].abs())
-                            .fold(0.0_f64, f64::max);
+                        let base_z = me.base.iter().map(|&j| me.z[j].abs()).fold(0.0_f64, f64::max);
                         let dual_lim = 1.0e4_f64.max(1.0e4 * pre_d.max(base_z));
                         let (pp, pd, py) = me.eval_crash_conditioning();
                         let ok = pp.is_finite()
@@ -2591,10 +2530,7 @@ impl Crossover {
                     .max_by(|&a, &b| {
                         let tier_a = self.logical_row_tier(self.base[a] - n, &keep_logical);
                         let tier_b = self.logical_row_tier(self.base[b] - n, &keep_logical);
-                        tier_b
-                            .cmp(&tier_a)
-                            .then_with(|| mag(a).total_cmp(&mag(b)))
-                            .then(a.cmp(&b))
+                        tier_b.cmp(&tier_a).then_with(|| mag(a).total_cmp(&mag(b))).then(a.cmp(&b))
                     });
                 if let Some(p) = pivot {
                     self.pivot(p, j, ctl)?;
@@ -2674,13 +2610,8 @@ impl Crossover {
             post_y_max = post_y_max.max(v.abs());
         }
         let post_dual_max = if self.threads > 1 && self.nonbase.len() >= PARALLEL_SCAN_MIN {
-            let (matrix, bounds, x, cost, dy) = (
-                &self.matrix,
-                &self.bounds,
-                &self.x,
-                &self.cost,
-                &self.direction.array,
-            );
+            let (matrix, bounds, x, cost, dy) =
+                (&self.matrix, &self.bounds, &self.x, &self.cost, &self.direction.array);
             self.nonbase
                 .par_iter()
                 .map(|&j| {
@@ -2767,13 +2698,8 @@ impl Crossover {
         // tiny coefficient on a free column cannot be filtered from this test.
         // Verify feasibility before mutating or allocating large dense buffers
         // so rejected BFS probes short-circuit without O(n) heap churn.
-        let (matrix, x, bounds, z, dy) = (
-            &self.matrix,
-            &self.x,
-            &self.bounds,
-            &self.z,
-            &self.direction.array,
-        );
+        let (matrix, x, bounds, z, dy) =
+            (&self.matrix, &self.x, &self.bounds, &self.z, &self.direction.array);
         let eval_price = |j: usize| -> Option<f64> {
             let price = shifted_price_from(matrix, j, z[j], dy);
             let b = bounds[j];
@@ -2821,28 +2747,25 @@ impl Crossover {
                 let aborted = AtomicBool::new(false);
                 const CHUNK: usize = 4096;
                 let nonbase = &self.nonbase;
-                prices_buf
-                    .par_chunks_mut(CHUNK)
-                    .enumerate()
-                    .for_each(|(ci, out_chunk)| {
-                        if aborted.load(Ordering::Relaxed) {
+                prices_buf.par_chunks_mut(CHUNK).enumerate().for_each(|(ci, out_chunk)| {
+                    if aborted.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let start = ci * CHUNK;
+                    for (off, dst) in out_chunk.iter_mut().enumerate() {
+                        if (off & 127) == 0 && aborted.load(Ordering::Relaxed) {
                             return;
                         }
-                        let start = ci * CHUNK;
-                        for (off, dst) in out_chunk.iter_mut().enumerate() {
-                            if (off & 127) == 0 && aborted.load(Ordering::Relaxed) {
+                        let j = nonbase[start + off];
+                        match eval_price(j) {
+                            Some(p) => *dst = p,
+                            None => {
+                                aborted.store(true, Ordering::Relaxed);
                                 return;
                             }
-                            let j = nonbase[start + off];
-                            match eval_price(j) {
-                                Some(p) => *dst = p,
-                                None => {
-                                    aborted.store(true, Ordering::Relaxed);
-                                    return;
-                                }
-                            }
                         }
-                    });
+                    }
+                });
                 if aborted.load(Ordering::Relaxed) {
                     return false;
                 }
@@ -3332,11 +3255,8 @@ impl Crossover {
                             sum_row_cnt += self.row.count;
                         }
                         let t_s = prof.then(Instant::now);
-                        let (row_idx, row_arr, nonbase) = (
-                            &self.row.index[..self.row.count],
-                            &self.row.array,
-                            &self.nonbase,
-                        );
+                        let (row_idx, row_arr, nonbase) =
+                            (&self.row.index[..self.row.count], &self.row.array, &self.nonbase);
                         let (mut limit, mut blocked, mut row_max) = (desired.abs(), false, 0.0_f64);
                         candidates.clear();
                         for &slot in row_idx {
@@ -3597,9 +3517,7 @@ impl Crossover {
         }
         let b = self.bounds[j];
         let target = if rate > 0.0 { b.ub } else { b.lb };
-        target
-            .is_finite()
-            .then(|| (target, (target - self.x[j]) / rate, rate_abs))
+        target.is_finite().then(|| (target, (target - self.x[j]) / rate, rate_abs))
     }
 
     fn harris_primal_limit(&self, direction: f64, max_step: f64, tol: f64, pivot_tol: f64) -> f64 {
@@ -3780,8 +3698,7 @@ impl Crossover {
                         })
                         .collect();
                     alts.sort_unstable_by(|a, b| {
-                        b.2.total_cmp(&a.2)
-                            .then_with(|| self.base[a.0].cmp(&self.base[b.0]))
+                        b.2.total_cmp(&a.2).then_with(|| self.base[a.0].cmp(&self.base[b.0]))
                     });
                     for (q, q_bound, _) in alts.into_iter().take(max_alts) {
                         check_control(ctl)?;
@@ -3843,9 +3760,7 @@ impl Crossover {
                                 && (a > pivot_tol || a * max_step > tol)
                         })
                         .max_by(|&a, &b| {
-                            self.direction.array[a]
-                                .abs()
-                                .total_cmp(&self.direction.array[b].abs())
+                            self.direction.array[a].abs().total_cmp(&self.direction.array[b].abs())
                         })
                 })
                 .flatten();
@@ -3913,14 +3828,12 @@ impl Crossover {
                     f64::INFINITY
                 };
                 let opp_blocks_priced = lock_priced_basics
-                    && self.direction.index[..self.direction.count]
-                        .iter()
-                        .any(|&p| {
-                            let a = self.direction.array[p].abs();
-                            self.z[self.base[p]] != 0.
-                                && a != 0.
-                                && (!opp_max.is_finite() || a * opp_max > tol)
-                        });
+                    && self.direction.index[..self.direction.count].iter().any(|&p| {
+                        let a = self.direction.array[p].abs();
+                        self.z[self.base[p]] != 0.
+                            && a != 0.
+                            && (!opp_max.is_finite() || a * opp_max > tol)
+                    });
                 (opp_dir, opp_target, opp_blocks_priced)
             });
             if let Some((opp_dir, opp_target, false)) = opp_candidate
@@ -4009,10 +3922,7 @@ impl Crossover {
             };
             if j < self.matrix.num_col {
                 for k in self.matrix.a_start[j]..self.matrix.a_start[j + 1] {
-                    add(
-                        self.matrix.a_index[k] as usize,
-                        delta * self.matrix.a_value[k],
-                    );
+                    add(self.matrix.a_index[k] as usize, delta * self.matrix.a_value[k]);
                 }
             } else {
                 add(j - self.matrix.num_col, delta);
@@ -4077,24 +3987,14 @@ impl Crossover {
                 let step_alpha = if dp > 0.0 { slack / dp } else { 0.0 };
                 alpha = alpha.min(step_alpha);
                 let tier = if slack <= tol { 2 } else { 1 };
-                update_worst(
-                    tier,
-                    (x1 - b.ub) / slack.max(tol),
-                    p,
-                    PrimalBlockerKind::UpperBound,
-                );
+                update_worst(tier, (x1 - b.ub) / slack.max(tol), p, PrimalBlockerKind::UpperBound);
             } else if b.lb - x1 > tol {
                 violated_count += 1;
                 let slack = (x0 - b.lb).max(0.0);
                 let step_alpha = if dp < 0.0 { slack / (-dp) } else { 0.0 };
                 alpha = alpha.min(step_alpha);
                 let tier = if slack <= tol { 2 } else { 1 };
-                update_worst(
-                    tier,
-                    (b.lb - x1) / slack.max(tol),
-                    p,
-                    PrimalBlockerKind::LowerBound,
-                );
+                update_worst(tier, (b.lb - x1) / slack.max(tol), p, PrimalBlockerKind::LowerBound);
             }
         }
         if violated_count > 0 {
@@ -4118,10 +4018,7 @@ impl Crossover {
     /// is feasible; convexity makes checking its endpoint sufficient.
     #[cfg(test)]
     fn try_joint_primal_push(&mut self, variables: &[usize], tol: f64) -> bool {
-        matches!(
-            self.eval_joint_primal_push(variables, tol),
-            JointPrimalOutcome::Committed
-        )
+        matches!(self.eval_joint_primal_push(variables, tol), JointPrimalOutcome::Committed)
     }
 
     /// Filter a blocked joint primal push batch using one BTRAN on the worst
@@ -4492,17 +4389,10 @@ impl Crossover {
             return Ok(self.snap_nonbasics());
         }
         let lock_priced_basics = self.base.iter().any(|&j| self.z[j] != 0.);
-        let mut pending: Vec<_> = self
-            .nonbase
-            .iter()
-            .copied()
-            .filter(|&j| !self.at_bound(j))
-            .collect();
+        let mut pending: Vec<_> =
+            self.nonbase.iter().copied().filter(|&j| !self.at_bound(j)).collect();
         if xo_profile() {
-            eprintln!(
-                "crossover primal_push: interior_nonbasics={}",
-                pending.len()
-            );
+            eprintln!("crossover primal_push: interior_nonbasics={}", pending.len());
         }
         // The primal phase uses only CSC. Updating the row partition at each
         // exchange repeatedly searches long linking rows for the old slot.
@@ -4564,12 +4454,8 @@ impl Crossover {
         let mut micro_buf: Vec<usize> = Vec::new();
         loop {
             total_passes += 1;
-            let (pivot_tol, updates_before, lu_before, count) = (
-                PUSH_PIVOT_LEVELS[pivot_level],
-                self.updates,
-                self.lu_builds,
-                pending.len(),
-            );
+            let (pivot_tol, updates_before, lu_before, count) =
+                (PUSH_PIVOT_LEVELS[pivot_level], self.updates, self.lu_builds, pending.len());
             let t_pass = prof.then(Instant::now);
             let (mut deferred, mut locked_deferred) = (Vec::new(), Vec::new());
             // During Pass 1 on wide queues, exchanges open up tight basic slacks
@@ -4847,9 +4733,7 @@ impl Crossover {
             let mut col = SparseVec::new(self.base.len());
             self.matrix.collect_col(j, &mut col);
             if self.factor.update(&mut col, p).is_err() {
-                return Ok(CleanupStep::Blocked(
-                    "Cleanup exchange rejected without refactor",
-                ));
+                return Ok(CleanupStep::Blocked("Cleanup exchange rejected without refactor"));
             }
             for &r in &self.raw.index[..self.raw.count] {
                 self.y[r] += step * self.raw.array[r];
@@ -4865,9 +4749,8 @@ impl Crossover {
                 self.matrix.update_partition(slot, j, leaving);
             }
             self.updates += 1;
-            self.update_work = self
-                .update_work
-                .saturating_add(col.count + self.factor.pf_index.len());
+            self.update_work =
+                self.update_work.saturating_add(col.count + self.factor.pf_index.len());
             return Ok(CleanupStep::Advanced { refactored: false });
         }
         for &r in &self.raw.index[..self.raw.count] {
@@ -4881,9 +4764,7 @@ impl Crossover {
         self.x[leaving] = bound;
         self.pivot(p, j, ctl)?;
         if self.inverse[j] >= 0 {
-            return Ok(CleanupStep::Blocked(
-                "Cleanup exchange required singular basis repair",
-            ));
+            return Ok(CleanupStep::Blocked("Cleanup exchange required singular basis repair"));
         }
         Ok(CleanupStep::Advanced {
             refactored: self.updates == 0,
@@ -4926,10 +4807,7 @@ impl Crossover {
     }
 
     fn cleanup_pivot_is_stable(&self, p: usize, j: usize, pivot_tol: f64) -> bool {
-        let (row, col) = (
-            self.row.array[self.inverse[j] as usize],
-            self.direction.array[p],
-        );
+        let (row, col) = (self.row.array[self.inverse[j] as usize], self.direction.array[p]);
         let (row_abs, col_abs) = (row.abs(), col.abs());
         if row_abs.min(col_abs) <= pivot_tol || !consistent_pivot(col, row) {
             return false;
@@ -4987,12 +4865,9 @@ impl Crossover {
         // the strongest admissible pivot before that limit.
         let limit = candidates
             .clone()
-            .fold(f64::INFINITY, |lim, (_, ratio, a)| {
-                lim.min(ratio + harris_tol / a)
-            });
-        let mut admissible: Vec<_> = candidates
-            .filter(|&(_, ratio, a)| a > pivot_tol && ratio <= limit)
-            .collect();
+            .fold(f64::INFINITY, |lim, (_, ratio, a)| lim.min(ratio + harris_tol / a));
+        let mut admissible: Vec<_> =
+            candidates.filter(|&(_, ratio, a)| a > pivot_tol && ratio <= limit).collect();
         // Try the strongest first. If fresh forward and backward solves
         // disagree, another Harris-admissible column may still be stable.
         admissible.sort_unstable_by(|l, r| r.2.total_cmp(&l.2).then(l.0.cmp(&r.0)));
@@ -5007,9 +4882,7 @@ impl Crossover {
                 break;
             }
         }
-        Ok(CleanupStep::Blocked(
-            "Dual crossover cleanup has no stable blocker",
-        ))
+        Ok(CleanupStep::Blocked("Dual crossover cleanup has no stable blocker"))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5048,9 +4921,7 @@ impl Crossover {
             self.move_primal(j, target - self.x[j]);
             self.x[j] = target;
         } else {
-            return Ok(CleanupStep::Blocked(
-                "Crossover cleanup has no stable primal blocker",
-            ));
+            return Ok(CleanupStep::Blocked("Crossover cleanup has no stable primal blocker"));
         }
         Ok(CleanupStep::Advanced { refactored: false })
     }
@@ -5089,9 +4960,7 @@ impl Crossover {
             .max(self.seed_scale.dual_max)
             .max(self.seed_scale.y_max)
             .max(self.seed_scale.cost_max);
-        let primal_ref = 1.0_f64
-            .max(self.seed_scale.primal_max)
-            .max(self.seed_scale.x_max);
+        let primal_ref = 1.0_f64.max(self.seed_scale.primal_max).max(self.seed_scale.x_max);
         let dual_infeas = v.dual_max > tol.dual_tol && v.dual_count > 0;
         let primal_infeas = v.primal_max > tol.primal_tol && v.primal_count > 0;
         if (dual_infeas
@@ -5166,10 +5035,8 @@ impl Crossover {
             self.refresh_vertex();
             let repaired_v = self.vertex_residuals(tol);
             let repaired_cond = self.vertex_condition(tol, &repaired_v);
-            let repaired_score = repaired_v
-                .dual_max
-                .max(repaired_v.primal_max)
-                .max(self.vertex_y_max());
+            let repaired_score =
+                repaired_v.dual_max.max(repaired_v.primal_max).max(self.vertex_y_max());
             if repaired_cond == VertexCondition::Healthy {
                 if xo_profile() {
                     eprintln!(
@@ -5205,10 +5072,7 @@ impl Crossover {
             self.refresh_vertex();
             let pruned_v = self.vertex_residuals(tol);
             let pruned_cond = self.vertex_condition(tol, &pruned_v);
-            let pruned_score = pruned_v
-                .dual_max
-                .max(pruned_v.primal_max)
-                .max(self.vertex_y_max());
+            let pruned_score = pruned_v.dual_max.max(pruned_v.primal_max).max(self.vertex_y_max());
             if pruned_cond == VertexCondition::Healthy {
                 if xo_profile() {
                     eprintln!(
@@ -5419,21 +5283,16 @@ impl Crossover {
                     // All bounds and reduced costs are clean; only accumulated FT
                     // drift remains. One fresh LU resolves equality/dual residuals
                     // without paying for a full warm-simplex handoff.
-                    if self
-                        .refactor_with_initial_thresholds(1e-10, 0.25, 1e-10, ctl)
-                        .is_ok()
-                    {
+                    if self.refactor_with_initial_thresholds(1e-10, 0.25, 1e-10, ctl).is_ok() {
                         self.refresh_vertex();
                         v = self.vertex_residuals(tol);
                     }
                 }
-                return Ok(
-                    if v.primal_max > tol.primal_tol || v.dual_max > tol.dual_tol {
-                        QuickCleanup::Handoff(step_count)
-                    } else {
-                        QuickCleanup::Candidate(step_count)
-                    },
-                );
+                return Ok(if v.primal_max > tol.primal_tol || v.dual_max > tol.dual_tol {
+                    QuickCleanup::Handoff(step_count)
+                } else {
+                    QuickCleanup::Candidate(step_count)
+                });
             } else {
                 if allow_refactor && self.updates != 0 {
                     self.refactor(ctl)?;
@@ -5495,11 +5354,8 @@ impl Crossover {
         copy_solve_rhs(&mut self.direction, &costs);
         self.factor.btran(&mut self.direction, self.btran_density);
         let y = self.direction.array.clone();
-        let (mut x, mut rhs, mut z) = (
-            vec![0.; self.x.len()],
-            vec![0.; self.base.len()],
-            vec![0.; self.z.len()],
-        );
+        let (mut x, mut rhs, mut z) =
+            (vec![0.; self.x.len()], vec![0.; self.base.len()], vec![0.; self.z.len()]);
         if self.threads > 1 && self.nonbase.len() >= PARALLEL_SCAN_MIN {
             let (matrix, cost, bounds, sx) = (&self.matrix, &self.cost, &self.bounds, &self.x);
             let evaluated: Option<Vec<(usize, f64, f64)>> = self
@@ -5637,9 +5493,7 @@ impl Crossover {
         tol: &Tolerances,
         ctl: &Control<'_>,
     ) -> Result<(QuickCleanup, CleanupMethod), String> {
-        self.profile_phase("dual_push", |s| {
-            s.dual_push_with_budget(tol.dual_tol, ctl, ctl)
-        })?;
+        self.profile_phase("dual_push", |s| s.dual_push_with_budget(tol.dual_tol, ctl, ctl))?;
         let snapped = self.profile_phase("primal_push", |s| {
             s.primal_push_with_budget(tol.primal_tol, ctl, ctl)
         })?;
@@ -5675,9 +5529,8 @@ impl Crossover {
         // mark the vertex Degraded so warm simplex cleanup uses a tight
         // deterministic budget instead of burning tens of thousands of pivots.
         if cond == VertexCondition::Healthy && snapped > 0 && v.primal_count >= 512 {
-            let snap_ref = 1.0_f64
-                .max(self.seed_scale.primal_max)
-                .max(0.01 * self.seed_scale.x_max);
+            let snap_ref =
+                1.0_f64.max(self.seed_scale.primal_max).max(0.01 * self.seed_scale.x_max);
             if v.primal_max > 1.0e3 * snap_ref {
                 cond = VertexCondition::Degraded;
             }
@@ -5777,10 +5630,7 @@ impl Crossover {
         self.x.truncate(lp.num_col);
         self.z.truncate(lp.num_col);
         if let Some(s) = scaling.filter(|s| s.scaled) {
-            for (&cs, (xv, zv)) in s
-                .col_scale
-                .iter()
-                .zip(self.x.iter_mut().zip(self.z.iter_mut()))
+            for (&cs, (xv, zv)) in s.col_scale.iter().zip(self.x.iter_mut().zip(self.z.iter_mut()))
             {
                 *xv *= cs;
                 *zv /= cs;
@@ -5862,11 +5712,8 @@ fn build_scaled_crossover_input(
         &mut scaled_lp.row_lb,
         &mut scaled_lp.row_ub,
     );
-    let (mut primal, mut reduced_cost, mut col_weight) = (
-        Vec::with_capacity(total),
-        Vec::with_capacity(total),
-        Vec::with_capacity(total),
-    );
+    let (mut primal, mut reduced_cost, mut col_weight) =
+        (Vec::with_capacity(total), Vec::with_capacity(total), Vec::with_capacity(total));
     let mut push_scaled = |idx: usize, scale: f64| {
         primal.push(seed.primal[idx] * scale);
         reduced_cost.push(seed.reduced_cost[idx] / scale);
@@ -5883,9 +5730,7 @@ fn build_scaled_crossover_input(
     for r in 0..m {
         push_scaled(n + r, scaling.row_scale[r]);
     }
-    let row_dual = (0..m)
-        .map(|r| seed.row_dual[r] / scaling.row_scale[r])
-        .collect();
+    let row_dual = (0..m).map(|r| seed.row_dual[r] / scaling.row_scale[r]).collect();
     let scaled_seed = CrossoverSeed {
         primal,
         row_dual,
@@ -5957,9 +5802,7 @@ pub(crate) fn run_crossover_with_scaling(
     {
         if xo_profile() {
             let extrema = |s: &[f64]| {
-                s.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), &v| {
-                    (lo.min(v), hi.max(v))
-                })
+                s.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), &v| (lo.min(v), hi.max(v)))
             };
             let ((rmin, rmax), (cmin, cmax)) =
                 (extrema(&scaling.row_scale), extrema(&scaling.col_scale));
@@ -6024,36 +5867,32 @@ pub(crate) fn run_crossover_with_scaling(
     // The IPM verifier expects canonical CSC. Preserve the original units
     // and bounds, using the already summed columns in that uncommon case.
     let canonical;
-    let certificate_model = if lp.a_index.iter().copied().eq(state
-        .matrix
-        .a_index
-        .iter()
-        .map(|&r| r as usize))
-    {
-        lp
-    } else {
-        let a_start = std::mem::take(&mut state.matrix.a_start);
-        let a_index: Vec<usize> = std::mem::take(&mut state.matrix.a_index)
-            .into_iter()
-            .map(|r| r as usize)
-            .collect();
-        let mut a_value = std::mem::take(&mut state.matrix.a_value);
-        if let Some(ref s) = active_scaling {
-            for c in 0..lp.num_col {
-                let cs = s.col_scale[c];
-                for k in a_start[c]..a_start[c + 1] {
-                    a_value[k] /= s.row_scale[a_index[k]] * cs;
+    let certificate_model =
+        if lp.a_index.iter().copied().eq(state.matrix.a_index.iter().map(|&r| r as usize)) {
+            lp
+        } else {
+            let a_start = std::mem::take(&mut state.matrix.a_start);
+            let a_index: Vec<usize> = std::mem::take(&mut state.matrix.a_index)
+                .into_iter()
+                .map(|r| r as usize)
+                .collect();
+            let mut a_value = std::mem::take(&mut state.matrix.a_value);
+            if let Some(ref s) = active_scaling {
+                for c in 0..lp.num_col {
+                    let cs = s.col_scale[c];
+                    for k in a_start[c]..a_start[c + 1] {
+                        a_value[k] /= s.row_scale[a_index[k]] * cs;
+                    }
                 }
             }
-        }
-        canonical = LpModel {
-            a_start,
-            a_index,
-            a_value,
-            ..lp.clone()
+            canonical = LpModel {
+                a_start,
+                a_index,
+                a_value,
+                ..lp.clone()
+            };
+            &canonical
         };
-        &canonical
-    };
     let (spent, check_candidate) = match quick {
         QuickCleanup::Candidate(steps) => (steps, true),
         QuickCleanup::Handoff(steps) => (steps, handoff_candidate),
@@ -6201,9 +6040,7 @@ fn warm_cleanup_with_cert_tol(
         .saturating_mul(1024)
         .saturating_add(lp.a_value.len().saturating_mul(128));
     if required > ctl.max_bytes {
-        return Err(format!(
-            "Warm simplex workspace needs at least {required} bytes"
-        ));
+        return Err(format!("Warm simplex workspace needs at least {required} bytes"));
     }
     let methods = if preferred == CleanupMethod::Primal {
         [SimplexMethod::Primal, SimplexMethod::Dual]
@@ -6391,16 +6228,11 @@ fn warm_cleanup_with_cert_tol(
             }
         }
         let method_name = if primal { "primal" } else { "dual" };
-        last_error = Some(format!(
-            "Crossover warm {method_name} simplex ended with {:?}",
-            result.status
-        ));
+        last_error =
+            Some(format!("Crossover warm {method_name} simplex ended with {:?}", result.status));
         if primal
             && (result.profile.stall_bailout
-                || matches!(
-                    result.status,
-                    LpStatus::NumericalError | LpStatus::MaxIterations
-                ))
+                || matches!(result.status, LpStatus::NumericalError | LpStatus::MaxIterations))
         {
             // The primal solver exported its current partition (or kept the
             // warm basis). Hand off to warm dual with a fresh perturbation
@@ -6431,14 +6263,12 @@ fn warm_cleanup_with_cert_tol(
                 // unless the basis is already primal-feasible (only dual infeasible),
                 // Dual fell back to Phase 1, or plateau retries are exhausted.
                 opts.seed = opts.seed.wrapping_add(1);
-                let primal_feasible_only = result
-                    .profile
-                    .warm_infeasibilities
-                    .is_some_and(|(p, d)| p == 0 && d > 0)
-                    || (result.primal_residual.is_finite()
-                        && result.primal_residual <= opts.primal_tol
-                        && result.dual_residual.is_finite()
-                        && result.dual_residual > opts.dual_tol);
+                let primal_feasible_only =
+                    result.profile.warm_infeasibilities.is_some_and(|(p, d)| p == 0 && d > 0)
+                        || (result.primal_residual.is_finite()
+                            && result.primal_residual <= opts.primal_tol
+                            && result.dual_residual.is_finite()
+                            && result.dual_residual > opts.dual_tol);
                 if primal_feasible_only {
                     if !promote_method(&mut attempts, SimplexMethod::Primal) {
                         attempts.push_back((SimplexMethod::Primal, scaled));
@@ -6475,10 +6305,7 @@ fn warm_cleanup_with_cert_tol(
         }
         if !attempts.is_empty()
             && (primal
-                || matches!(
-                    result.status,
-                    LpStatus::NumericalError | LpStatus::MaxIterations
-                ))
+                || matches!(result.status, LpStatus::NumericalError | LpStatus::MaxIterations))
         {
             // Preserve the existing Phase 1 recovery allowance for a tall or
             // degenerate dual attempt within a deterministic pivot budget.
@@ -6554,11 +6381,7 @@ fn max_scaled_unsupported_dual(lp: &LpModel, solution: &BasicSolution) -> f64 {
             worst = worst.max(v.abs() / scale);
         }
     }
-    let y_scale = 1.0
-        + solution
-            .row_dual
-            .iter()
-            .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    let y_scale = 1.0 + solution.row_dual.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
     for (r, &v) in solution.row_dual.iter().enumerate() {
         if (v > 0. && !lower_bound(lp.row_lb[r]).is_finite())
             || (v < 0. && !upper_bound(lp.row_ub[r]).is_finite())
@@ -6709,13 +6532,9 @@ mod tests {
         lp.a_start = vec![0];
         lp.a_index.clear();
         for b in 0..copies {
-            lp.a_start.extend(
-                block.a_start[1..]
-                    .iter()
-                    .map(|k| k + b * block.a_value.len()),
-            );
-            lp.a_index
-                .extend(block.a_index.iter().map(|r| r + b * block.num_row));
+            lp.a_start
+                .extend(block.a_start[1..].iter().map(|k| k + b * block.a_value.len()));
+            lp.a_index.extend(block.a_index.iter().map(|r| r + b * block.num_row));
         }
         lp
     }
@@ -6838,9 +6657,7 @@ mod tests {
         let mut nonbase = snap.nonbase_index.clone();
         let mut factor = LuFactor::new(m);
         assert_eq!(
-            factor
-                .build(&matrix, &mut base, &mut nonbase, &mut inverse)
-                .unwrap(),
+            factor.build(&matrix, &mut base, &mut nonbase, &mut inverse).unwrap(),
             0,
             "exported basis is singular"
         );
@@ -6884,14 +6701,7 @@ mod tests {
     fn simplex_warm_start_from_crossover_keeps_upper_sides_and_native_duals() {
         // A zero-cost column at its upper bound distinguishes the handed-off
         // vertex from the equally optimal lower side chosen by a cold start.
-        let block = model(
-            &[&[16., 0.]],
-            &[3., 0.],
-            &[0.; 2],
-            &[INF, 7.],
-            &[32.],
-            &[INF],
-        );
+        let block = model(&[&[16., 0.]], &[3., 0.], &[0.; 2], &[INF, 7.], &[32.], &[INF]);
         let rows = 64;
         let mut lp = block_diagonal(&block, rows);
         lp.row_lb[rows - 1] = 0.;
@@ -6910,10 +6720,7 @@ mod tests {
         let cold = solve_lp(&lp, &opts);
         let mut basis = vertex.basis;
         let (warm, dual) = solve_dual_from_basis(&lp, &mut basis, &opts, None);
-        assert_eq!(
-            (cold.status, warm.status),
-            (LpStatus::Optimal, LpStatus::Optimal)
-        );
+        assert_eq!((cold.status, warm.status), (LpStatus::Optimal, LpStatus::Optimal));
         assert_eq!((cold.iterations, warm.iterations), (rows, 1));
         let row_dual = dual.unwrap();
         assert_eq!(row_dual, vec![3. / 16.; rows]);
@@ -6945,14 +6752,8 @@ mod tests {
         // All but one row bind at the seed. Equal-cost duplicate columns
         // give each binding row a nonbasic with exactly zero reduced cost.
         let rows = 32;
-        let block = model(
-            &[&[16., 16., 0.]],
-            &[-2., -2., 0.],
-            &[0.; 3],
-            &[INF, INF, 7.],
-            &[-INF],
-            &[32.],
-        );
+        let block =
+            model(&[&[16., 16., 0.]], &[-2., -2., 0.], &[0.; 3], &[INF, INF, 7.], &[-INF], &[32.]);
         let lp = block_diagonal(&block, rows);
         let mut x = [2., 0., 7.].repeat(rows);
         x[3 * (rows - 1)] = 0.;
@@ -6965,10 +6766,7 @@ mod tests {
         HANDOFF_ATTEMPTS.with_borrow_mut(Vec::clear);
         let solution = run_crossover_with_scaling(&lp, &initial, &tol, &ctl, false).unwrap();
         HANDOFF_ATTEMPTS.with_borrow(|a| {
-            assert_eq!(
-                a.as_slice(),
-                [(SimplexMethod::Primal, LpStatus::Optimal, 1)]
-            )
+            assert_eq!(a.as_slice(), [(SimplexMethod::Primal, LpStatus::Optimal, 1)])
         });
         assert_eq!(solution.objective, -4. * rows as f64);
         assert_eq!(solution.row_dual, vec![-0.125; rows]);
@@ -7023,10 +6821,7 @@ mod tests {
         HANDOFF_ATTEMPTS.with_borrow_mut(Vec::clear);
         let solution = run_crossover_with_scaling(&lp, &initial, &tol, &ctl, false).unwrap();
         HANDOFF_ATTEMPTS.with_borrow(|a| {
-            assert_eq!(
-                a.as_slice(),
-                [(SimplexMethod::Primal, LpStatus::Optimal, 1)]
-            )
+            assert_eq!(a.as_slice(), [(SimplexMethod::Primal, LpStatus::Optimal, 1)])
         });
         assert_eq!(solution.objective, -2.);
         assert_eq!(dual.objective, solution.objective);
@@ -7066,10 +6861,7 @@ mod tests {
         let pivots = stalled.iterations;
         assert_eq!(pivots, 4000);
         assert_eq!(pivots, stalled.profile.degenerate_pivots);
-        assert_eq!(
-            exported.base_index.iter().filter(|&&j| j < n).count(),
-            pivots
-        );
+        assert_eq!(exported.base_index.iter().filter(|&&j| j < n).count(), pivots);
 
         HANDOFF_ATTEMPTS.with_borrow_mut(Vec::clear);
         let solution =
@@ -7123,15 +6915,9 @@ mod tests {
         let lp = block_diagonal(&block, 8);
         let basis = logical_basis(&lp, vec![1; 8]);
         let tol = tolerances();
-        let error = simplex_handoff(
-            &lp,
-            basis.clone(),
-            CleanupMethod::Dual,
-            2,
-            &tol,
-            &Control::default(),
-        )
-        .unwrap_err();
+        let error =
+            simplex_handoff(&lp, basis.clone(), CleanupMethod::Dual, 2, &tol, &Control::default())
+                .unwrap_err();
         assert!(error.contains("MaxIterations"), "{error}");
 
         let ctl = Control {
@@ -7180,10 +6966,7 @@ mod tests {
         let v = state.vertex_residuals(&tol);
         assert_eq!((v.primal_count, v.dual_count), (20_769, 2));
         assert_eq!((v.primal_max, v.dual_max), (0.005033, 0.2929));
-        assert_eq!(
-            (quick, preferred),
-            (QuickCleanup::Handoff(0), CleanupMethod::Dual)
-        );
+        assert_eq!((quick, preferred), (QuickCleanup::Handoff(0), CleanupMethod::Dual));
 
         // At exactly 4:1 the larger normalized violation breaks the tie.
         for (primal, dual, preferred) in [
@@ -7303,21 +7086,12 @@ mod tests {
         let basis = logical_basis(&lp, vec![1, 1, -1]);
         HANDOFF_ATTEMPTS.with_borrow_mut(Vec::clear);
         let tol = tolerances();
-        let solution = simplex_handoff(
-            &lp,
-            basis,
-            CleanupMethod::Dual,
-            100,
-            &tol,
-            &Control::default(),
-        )
-        .unwrap();
+        let solution =
+            simplex_handoff(&lp, basis, CleanupMethod::Dual, 100, &tol, &Control::default())
+                .unwrap();
         HANDOFF_ATTEMPTS.with_borrow(|a| {
             assert!(a.len() >= 2);
-            assert_eq!(
-                (a[0].0, a[0].1),
-                (SimplexMethod::Dual, LpStatus::NumericalError)
-            );
+            assert_eq!((a[0].0, a[0].1), (SimplexMethod::Dual, LpStatus::NumericalError));
             let last = a.last().unwrap();
             assert_eq!((last.0, last.1), (SimplexMethod::Primal, LpStatus::Optimal));
         });
@@ -7427,10 +7201,7 @@ mod tests {
             state.quick_cleanup(&tol, &ctl).unwrap(),
             QuickCleanup::Handoff(QUICK_CLEANUP_LIMIT)
         );
-        assert_eq!(
-            state.base.iter().filter(|&&j| j < rows).count(),
-            QUICK_CLEANUP_LIMIT
-        );
+        assert_eq!(state.base.iter().filter(|&&j| j < rows).count(), QUICK_CLEANUP_LIMIT);
         assert!(state.cleanup_leaving(&tol, false).is_some());
         let mut basis = BasisSnapshot {
             num_row: rows,
@@ -7492,14 +7263,8 @@ mod tests {
             let mut warm = IncrementalDualSimplex::new(&lp, false);
             warm.load_basis(&solution.basis).unwrap();
             assert_eq!(warm.save_basis().base_index, solution.basis.base_index);
-            assert_eq!(
-                warm.save_basis().nonbase_index,
-                solution.basis.nonbase_index
-            );
-            assert_eq!(
-                warm.save_basis().nonbasic_move,
-                solution.basis.nonbasic_move
-            );
+            assert_eq!(warm.save_basis().nonbase_index, solution.basis.nonbase_index);
+            assert_eq!(warm.save_basis().nonbasic_move, solution.basis.nonbasic_move);
             let result = warm.solve(100, None);
             assert_eq!(result.status, IncLpStatus::Optimal);
             assert!((result.objective - solution.objective).abs() < 1e-8);
@@ -7596,14 +7361,7 @@ mod tests {
 
     #[test]
     fn joint_pushes_use_cancellation_and_leave_rejected_points_intact() {
-        let lp = model(
-            &[&[1., 1.], &[1., 1.]],
-            &[0.; 2],
-            &[0.; 2],
-            &[1.; 2],
-            &[1.; 2],
-            &[1.; 2],
-        );
+        let lp = model(&[&[1., 1.], &[1., 1.]], &[0.; 2], &[0.; 2], &[1.; 2], &[1.; 2], &[1.; 2]);
         let mut initial = seed(&lp, &[0.25, 0.75]);
         initial.row_dual = vec![1., -1.];
         initial.reduced_cost[2..].copy_from_slice(&[-1., 1.]);
@@ -7625,14 +7383,8 @@ mod tests {
 
     #[test]
     fn crash_augmenting_path_reassigns_an_occupied_row() {
-        let lp = model(
-            &[&[1., 1.], &[1., 0.]],
-            &[0.; 2],
-            &[0.; 2],
-            &[1.; 2],
-            &[1., 0.5],
-            &[1., 0.5],
-        );
+        let lp =
+            model(&[&[1., 1.], &[1., 0.]], &[0.; 2], &[0.; 2], &[1.; 2], &[1., 0.5], &[1., 0.5]);
         let ctl = Control::default();
         let mut state = Crossover::new(&lp, &seed(&lp, &[0.5; 2]), &ctl).unwrap();
         state.exchange(0, 0);
@@ -7676,9 +7428,7 @@ mod tests {
         // clears Harris, but the incoming U diagonal would be too small.
         let point = state.x.clone();
         assert_ne!(
-            state
-                .try_primal_push(1, 1e-12, false, PIVOT_ZERO_TOL, &ctl)
-                .unwrap(),
+            state.try_primal_push(1, 1e-12, false, PIVOT_ZERO_TOL, &ctl).unwrap(),
             PrimalPushStatus::Pushed
         );
         assert_eq!(state.base, [0]);
@@ -7695,14 +7445,7 @@ mod tests {
         let big = 1e3;
         for (x0, bound) in [(250., 0.), (750., 1000.)] {
             let rhs = weak * x0;
-            let lp = model(
-                &[&[weak, big]],
-                &[weak, big],
-                &[0., 0.],
-                &[1000., 0.],
-                &[rhs],
-                &[rhs],
-            );
+            let lp = model(&[&[weak, big]], &[weak, big], &[0., 0.], &[1000., 0.], &[rhs], &[rhs]);
             let initial = seed(&lp, &[x0, 0.]);
             let ctl = Control::default();
             let tol = tolerances();
@@ -7728,14 +7471,7 @@ mod tests {
 
     #[test]
     fn dual_push_pivots_without_violating_admissible_signs() {
-        let lp = model(
-            &[&[1., 1.]],
-            &[2., 1.],
-            &[0., 0.],
-            &[INF, INF],
-            &[0.],
-            &[0.],
-        );
+        let lp = model(&[&[1., 1.]], &[2., 1.], &[0., 0.], &[INF, INF], &[0.], &[0.]);
         let mut initial = seed(&lp, &[0., 0.]);
         initial.reduced_cost = vec![2., 1., 0.];
         let ctl = Control::default();
@@ -7754,14 +7490,8 @@ mod tests {
 
     #[test]
     fn singular_repair_rebuilds_nonbasic_values_and_partition() {
-        let lp = model(
-            &[&[1., 1.], &[1., 1.]],
-            &[1., 2.],
-            &[0., 0.],
-            &[2., 2.],
-            &[1., 1.],
-            &[1., 1.],
-        );
+        let lp =
+            model(&[&[1., 1.], &[1., 1.]], &[1., 2.], &[0., 0.], &[2., 2.], &[1., 1.], &[1., 1.]);
         let initial = seed(&lp, &[0.5, 0.5]);
         let ctl = Control::default();
         let mut state = Crossover::new(&lp, &initial, &ctl).unwrap();
@@ -7790,13 +7520,9 @@ mod tests {
     #[test]
     fn cleanup_pivots_on_small_unsupported_cost_before_certificate_repair() {
         let lp = model(&[&[1.0]], &[-2e-9], &[0.0], &[INF], &[-INF], &[100.0]);
-        let solution = run_crossover(
-            &lp,
-            &seed(&lp, &[0.0]),
-            &Tolerances::default(),
-            &Control::default(),
-        )
-        .unwrap();
+        let solution =
+            run_crossover(&lp, &seed(&lp, &[0.0]), &Tolerances::default(), &Control::default())
+                .unwrap();
         assert_eq!(solution.col_value, [100.0]);
         assert_eq!(solution.row_dual, [-2e-9]);
     }
@@ -7805,14 +7531,7 @@ mod tests {
     fn cleanup_batches_full_solves_across_sparse_pivots_and_bound_flips() {
         let ctl = Control::default();
         // Each block needs a bound flip in column 0 and a pivot in column 1.
-        let block = model(
-            &[&[0., 1.]],
-            &[-1., -2.],
-            &[0.; 2],
-            &[1., INF],
-            &[-INF],
-            &[2.],
-        );
+        let block = model(&[&[0., 1.]], &[-1., -2.], &[0.; 2], &[1., INF], &[-INF], &[2.]);
         let lp = block_diagonal(&block, 128);
         let mut state = Crossover::new(&lp, &seed(&lp, &vec![0.; lp.num_col]), &ctl).unwrap();
         assert!(matches!(
@@ -7825,11 +7544,7 @@ mod tests {
         }
         assert_eq!(state.residuals(), (0., 0.));
         assert_eq!(state.full_primal_solves, state.full_dual_solves);
-        assert!(
-            (2..=4).contains(&state.full_primal_solves),
-            "{}",
-            state.full_primal_solves
-        );
+        assert!((2..=4).contains(&state.full_primal_solves), "{}", state.full_primal_solves);
     }
 
     #[test]
@@ -7840,14 +7555,8 @@ mod tests {
         for dual in [false, true] {
             let costs = if dual { [2., 1.] } else { [-2., -1.] };
             let lo = if dual { 3. } else { -INF };
-            let block = model(
-                &[&[2., 0.5], &[1., 3.]],
-                &costs,
-                &[0.; 2],
-                &[INF; 2],
-                &[lo; 2],
-                &[4.; 2],
-            );
+            let block =
+                model(&[&[2., 0.5], &[1., 3.]], &costs, &[0.; 2], &[INF; 2], &[lo; 2], &[4.; 2]);
             let lp = block_diagonal(&block, 64);
             let mut state = Crossover::new(&lp, &seed(&lp, &vec![0.; lp.num_col]), &ctl).unwrap();
             state.recompute_primal();
@@ -7867,9 +7576,7 @@ mod tests {
                 } else {
                     state
                         .primal_cleanup_step(
-                            state
-                                .cleanup_entering(tolerances().dual_tol, false)
-                                .unwrap(),
+                            state.cleanup_entering(tolerances().dual_tol, false).unwrap(),
                             &tolerances(),
                             CLEANUP_PIVOT_TOL,
                             false,
@@ -7882,16 +7589,10 @@ mod tests {
                 let (x, y, z) = (state.x.clone(), state.y.clone(), state.z.clone());
                 state.recompute_primal();
                 state.recompute_dual();
-                for (updated, solved) in x
-                    .iter()
-                    .chain(&y)
-                    .chain(&z)
-                    .zip(state.x.iter().chain(&state.y).chain(&state.z))
+                for (updated, solved) in
+                    x.iter().chain(&y).chain(&z).zip(state.x.iter().chain(&state.y).chain(&state.z))
                 {
-                    assert!(
-                        (updated - solved).abs() < 1e-12,
-                        "{updated} versus {solved}"
-                    );
+                    assert!((updated - solved).abs() < 1e-12, "{updated} versus {solved}");
                 }
                 // Continue from the incremental values, including their roundoff.
                 (state.x, state.y, state.z) = (x, y, z);
@@ -7903,14 +7604,7 @@ mod tests {
     fn warm_cleanup_handles_primal_dual_and_neither_feasible_bases() {
         // These seeds intentionally precede barrier convergence. With only
         // logical basics they exercise all three cleanup entry conditions.
-        let lp = model(
-            &[&[1., 1.]],
-            &[-2., -1.],
-            &[0., 0.],
-            &[2., 2.],
-            &[-INF],
-            &[1.],
-        );
+        let lp = model(&[&[1., 1.]], &[-2., -1.], &[0., 0.], &[2., 2.], &[-INF], &[1.]);
         let ctl = Control::default();
         for x in [[0., 0.], [2., 2.]] {
             let mut state = Crossover::new(&lp, &seed(&lp, &x), &ctl).unwrap();
@@ -7922,14 +7616,7 @@ mod tests {
             assert_eq!(state.x[..2], [1., 0.]);
             assert!(state.base.contains(&0));
         }
-        let lp = model(
-            &[&[1., 1.]],
-            &[2., 1.],
-            &[0., 0.],
-            &[INF, INF],
-            &[1.],
-            &[1.],
-        );
+        let lp = model(&[&[1., 1.]], &[2., 1.], &[0., 0.], &[INF, INF], &[1.], &[1.]);
         let mut state = Crossover::new(&lp, &seed(&lp, &[0., 0.]), &ctl).unwrap();
         assert!(matches!(
             state.quick_cleanup(&tolerances(), &ctl).unwrap(),
@@ -7978,14 +7665,7 @@ mod tests {
 
     #[test]
     fn a_tiny_harris_blocker_is_not_mistaken_for_a_full_step() {
-        let lp = model(
-            &[&[1., 1e-12]],
-            &[0., -1.],
-            &[0., 0.],
-            &[1., INF],
-            &[0.],
-            &[0.],
-        );
+        let lp = model(&[&[1., 1e-12]], &[0., -1.], &[0., 0.], &[1., INF], &[0.], &[0.]);
         let ctl = Control::default();
         let mut state = Crossover::new(&lp, &seed(&lp, &[0., 0.]), &ctl).unwrap();
         state.pivot(0, 0, &ctl).unwrap();
@@ -7999,20 +7679,11 @@ mod tests {
 
     #[test]
     fn empty_rows_columns_and_free_nonbasics_are_legal() {
-        let lp = model(
-            &[],
-            &[1., -1., 0., 3.],
-            &[2., -INF, -INF, 4.],
-            &[INF, 3., INF, 4.],
-            &[],
-            &[],
-        );
+        let lp =
+            model(&[], &[1., -1., 0., 3.], &[2., -INF, -INF, 4.], &[INF, 3., INF, 4.], &[], &[]);
         let solution = solve_and_compare(&lp, &seed(&lp, &[3., 2., 5., 4.]), false);
         assert_eq!(solution.col_value, vec![2., 3., 0., 4.]);
-        assert_eq!(
-            solution.basis.nonbasic_move,
-            vec![1, -1, NONBASIC_MOVE_FREE, 0]
-        );
+        assert_eq!(solution.basis.nonbasic_move, vec![1, -1, NONBASIC_MOVE_FREE, 0]);
         let lp = model(&[&[], &[]], &[], &[], &[], &[-1., 0.], &[1., 0.]);
         solve_and_compare(&lp, &seed(&lp, &[]), true);
     }
@@ -8106,14 +7777,8 @@ mod tests {
 
     #[test]
     fn competitive_singleton_is_crashed_before_a_heavier_overlapping_column() {
-        let lp = model(
-            &[&[1., 1.], &[2., 0.]],
-            &[0.; 2],
-            &[0.; 2],
-            &[1.; 2],
-            &[-INF; 2],
-            &[INF; 2],
-        );
+        let lp =
+            model(&[&[1., 1.], &[2., 0.]], &[0.; 2], &[0.; 2], &[1.; 2], &[-INF; 2], &[INF; 2]);
         let mut initial = seed(&lp, &[0.5; 2]);
         initial.col_weight[..2].copy_from_slice(&[10., 6.]);
         let ctl = Control::default();
@@ -8148,14 +7813,7 @@ mod tests {
     #[test]
     fn large_crash_keeps_barrier_weights_after_complementary_dropping() {
         // Two columns compete for each row. Dropping snaps both to zero.
-        let block = model(
-            &[&[1., 1.]],
-            &[2e-4, 1e-4],
-            &[0.; 2],
-            &[1.; 2],
-            &[1.],
-            &[1.],
-        );
+        let block = model(&[&[1., 1.]], &[2e-4, 1e-4], &[0.; 2], &[1.; 2], &[1.], &[1.]);
         let rows = 188_696;
         let lp = block_diagonal(&block, rows);
         let mut initial = seed(&lp, &vec![1e-5; lp.num_col]);
@@ -8257,14 +7915,7 @@ mod tests {
 
     #[test]
     fn timed_out_preferred_cleanup_yields_the_basis_to_the_other_method() {
-        let block = model(
-            &[&[1.], &[1.], &[1.], &[1.]],
-            &[0.],
-            &[0.],
-            &[1.],
-            &[1.; 4],
-            &[1.; 4],
-        );
+        let block = model(&[&[1.], &[1.], &[1.], &[1.]], &[0.], &[0.], &[1.], &[1.; 4], &[1.; 4]);
         let lp = block_diagonal(&block, 8);
         let ctl = Control {
             deadline: Some(Instant::now() + Duration::from_secs(10)),
@@ -8274,31 +7925,17 @@ mod tests {
         // Expire only the preferred method's slice, with the caller's
         // deadline still live. Both methods see a real degenerate tall LP.
         for (preferred, first, next) in [
-            (
-                CleanupMethod::DualPhaseTwo,
-                SimplexMethod::Dual,
-                SimplexMethod::Primal,
-            ),
-            (
-                CleanupMethod::Primal,
-                SimplexMethod::Primal,
-                SimplexMethod::Dual,
-            ),
+            (CleanupMethod::DualPhaseTwo, SimplexMethod::Dual, SimplexMethod::Primal),
+            (CleanupMethod::Primal, SimplexMethod::Primal, SimplexMethod::Dual),
         ] {
             let opts = DualSimplexOptions {
                 deadline: Some(Instant::now()),
                 ..handoff_options(100, &tol, &ctl)
             };
             HANDOFF_ATTEMPTS.with_borrow_mut(Vec::clear);
-            let sol = warm_cleanup(
-                &lp,
-                logical_basis(&lp, vec![1; 8]),
-                preferred,
-                opts,
-                &tol,
-                &ctl,
-            )
-            .unwrap();
+            let sol =
+                warm_cleanup(&lp, logical_basis(&lp, vec![1; 8]), preferred, opts, &tol, &ctl)
+                    .unwrap();
             HANDOFF_ATTEMPTS.with_borrow(|a| {
                 assert_eq!(a[0], (first, LpStatus::TimeLimit, 0));
                 assert_eq!((a[1].0, a[1].1), (next, LpStatus::Optimal));
@@ -8317,21 +7954,12 @@ mod tests {
             ..tolerances()
         };
         let ctl = Control::default();
-        let sol = simplex_handoff(
-            &lp,
-            logical_basis(&lp, vec![1]),
-            CleanupMethod::Dual,
-            100,
-            &tol,
-            &ctl,
-        )
-        .unwrap();
+        let sol =
+            simplex_handoff(&lp, logical_basis(&lp, vec![1]), CleanupMethod::Dual, 100, &tol, &ctl)
+                .unwrap();
         assert_eq!(sol.col_value, [upper]);
         assert_eq!(sol.objective, -0.25);
-        assert_eq!(
-            super::super::form::verify_basic(&lp, &sol, &tol).unwrap(),
-            (0., 0., 0., 0.)
-        );
+        assert_eq!(super::super::form::verify_basic(&lp, &sol, &tol).unwrap(), (0., 0., 0., 0.));
     }
 
     #[test]
@@ -8366,12 +7994,7 @@ mod tests {
         assert_eq!(sol.col_dual[0], noise);
         certify(&lp, &mut sol, &tolerances(), &Control::default()).unwrap();
         assert_eq!(sol.col_dual[0], 0.);
-        assert_eq!(
-            super::super::form::verify_basic(&lp, &sol, &tolerances())
-                .unwrap()
-                .1,
-            -noise
-        );
+        assert_eq!(super::super::form::verify_basic(&lp, &sol, &tolerances()).unwrap().1, -noise);
         let strict = Tolerances {
             dual_tol: (-noise).next_down(),
             ..tolerances()
@@ -8397,10 +8020,7 @@ mod tests {
         let basis = state.take_basis();
         let mut sol = state.into_solution(&lp, basis);
         certify(&lp, &mut sol, &tol, &ctl).unwrap();
-        assert_eq!(
-            super::super::form::verify_basic(&lp, &sol, &tol).unwrap().1,
-            a * step
-        );
+        assert_eq!(super::super::form::verify_basic(&lp, &sol, &tol).unwrap().1, a * step);
     }
 
     #[test]
@@ -8452,14 +8072,7 @@ mod tests {
 
     #[test]
     fn cancelled_push_does_not_snap_an_interior_point() {
-        let lp = model(
-            &[&[1., 1.]],
-            &[1., 2.],
-            &[-INF, 0.],
-            &[INF, INF],
-            &[1.],
-            &[1.],
-        );
+        let lp = model(&[&[1., 1.]], &[1., 2.], &[-INF, 0.], &[INF, INF], &[1.], &[1.]);
         let mut state = Crossover::new(&lp, &seed(&lp, &[0.5, 0.5]), &Control::default()).unwrap();
         let expired = Control {
             deadline: Some(Instant::now()),
@@ -8540,15 +8153,11 @@ mod tests {
         state.pivot(1, 1, &ctl).unwrap();
         let builds = state.lu_builds;
         assert_eq!(
-            state
-                .try_primal_push(0, 1e-10, false, PIVOT_ZERO_TOL, &ctl)
-                .unwrap(),
+            state.try_primal_push(0, 1e-10, false, PIVOT_ZERO_TOL, &ctl).unwrap(),
             PrimalPushStatus::BlockedSmallPivot
         );
         assert_eq!(
-            state
-                .try_primal_push(0, 1e-10, false, RETRY_PIVOT_TOL, &ctl)
-                .unwrap(),
+            state.try_primal_push(0, 1e-10, false, RETRY_PIVOT_TOL, &ctl).unwrap(),
             PrimalPushStatus::Pushed
         );
         assert_eq!(state.lu_builds, builds);
@@ -8858,14 +8467,7 @@ mod tests {
         let m = 64;
         let rows: Vec<_> = (0..m).map(|r| [if r == 0 { 1. } else { 0. }, 1.]).collect();
         let borrowed: Vec<_> = rows.iter().map(|row| &row[..]).collect();
-        let lp = model(
-            &borrowed,
-            &[0.; 2],
-            &[0.; 2],
-            &[1.; 2],
-            &vec![0.; m],
-            &vec![1.; m],
-        );
+        let lp = model(&borrowed, &[0.; 2], &[0.; 2], &[1.; 2], &vec![0.; m], &vec![1.; m]);
         let ctl = Control::default();
         let mut state = Crossover::new(&lp, &seed(&lp, &[0.; 2]), &ctl).unwrap();
         state.pivot(0, 0, &ctl).unwrap();
@@ -8901,13 +8503,9 @@ mod tests {
     #[test]
     fn loose_caller_tolerance_does_not_certify_a_small_reduced_cost_violation() {
         let lp = model(&[], &[-5e-8], &[0.], &[1.], &[], &[]);
-        let result = run_crossover(
-            &lp,
-            &seed(&lp, &[0.]),
-            &Tolerances::default(),
-            &Control::default(),
-        )
-        .unwrap();
+        let result =
+            run_crossover(&lp, &seed(&lp, &[0.]), &Tolerances::default(), &Control::default())
+                .unwrap();
         assert_eq!(result.col_value, [1.]);
         verify(&lp, &result);
     }
@@ -8923,13 +8521,9 @@ mod tests {
         };
         for case in 0..64 {
             let (m, n) = (3, 6);
-            let rows: Vec<Vec<_>> = (0..m)
-                .map(|_| (0..n).map(|_| (next() % 9) as f64 - 4.0).collect())
-                .collect();
-            let activity: Vec<f64> = rows
-                .iter()
-                .map(|row| row.iter().sum::<f64>() * 0.5)
-                .collect();
+            let rows: Vec<Vec<_>> =
+                (0..m).map(|_| (0..n).map(|_| (next() % 9) as f64 - 4.0).collect()).collect();
+            let activity: Vec<f64> = rows.iter().map(|row| row.iter().sum::<f64>() * 0.5).collect();
             let lower: Vec<_> = activity.iter().map(|a| a - 0.375).collect();
             let upper: Vec<_> = activity.iter().map(|a| a + 0.625).collect();
             let costs: Vec<_> = (0..n).map(|_| (next() % 11) as f64 - 5.0).collect();
@@ -8954,10 +8548,7 @@ mod tests {
                 },
             );
             assert_eq!(reference.status, LpStatus::Optimal, "case {case}");
-            assert!(
-                (reference.objective - solution.objective).abs() < 1e-8,
-                "case {case}"
-            );
+            assert!((reference.objective - solution.objective).abs() < 1e-8, "case {case}");
         }
     }
 
@@ -8975,13 +8566,8 @@ mod tests {
         );
         let unbounded = model(&[], &[-1.], &[0.], &[INF], &[], &[]);
         assert!(
-            run_crossover(
-                &unbounded,
-                &seed(&unbounded, &[1.]),
-                &tolerances(),
-                &Control::default()
-            )
-            .is_err()
+            run_crossover(&unbounded, &seed(&unbounded, &[1.]), &tolerances(), &Control::default())
+                .is_err()
         );
     }
 
@@ -8991,12 +8577,7 @@ mod tests {
         assert!(Crossover::stalled_push_pass(100, 100, RETRY_PIVOT_TOL, 1));
         assert!(Crossover::stalled_push_pass(20, 30, RETRY_PIVOT_TOL, 1));
         assert!(!Crossover::stalled_push_pass(10, 30, RETRY_PIVOT_TOL, 1));
-        assert!(Crossover::stalled_push_pass(
-            5,
-            30,
-            RETRY_PIVOT_TOL,
-            MAX_PUSH_PASSES
-        ));
+        assert!(Crossover::stalled_push_pass(5, 30, RETRY_PIVOT_TOL, MAX_PUSH_PASSES));
         assert!(Crossover::stalled_push_pass(20, 30, CLEANUP_PIVOT_TOL, 1));
         assert!(!Crossover::stalled_push_pass(10, 30, CLEANUP_PIVOT_TOL, 1));
     }
@@ -9008,14 +8589,7 @@ mod tests {
         // pivot (below RETRY_PIVOT_TOL = 1e-8, above CLEANUP_PIVOT_TOL = 1e-10).
         // primal_push must refactor and relax to 1e-10 instead of snapping.
         let pivot = 1e-9;
-        let block = model(
-            &[&[1.0, pivot]],
-            &[0.0, 0.0],
-            &[0.0, 0.0],
-            &[0.8, 1e9],
-            &[1.0],
-            &[1.0],
-        );
+        let block = model(&[&[1.0, pivot]], &[0.0, 0.0], &[0.0, 0.0], &[0.8, 1e9], &[1.0], &[1.0]);
         let copies = 24;
         let lp = block_diagonal(&block, copies);
         let initial = seed(&lp, &[0.6, 0.4e9].repeat(copies));
@@ -9065,14 +8639,7 @@ mod tests {
         //    valid optimal basic solution passing verify_ipm_basic.
         // 2. Under default tolerances (1e-7, 1e-7, 1e-7), warm_cleanup polishes
         //    the 3e-7 dual residual and certifies within 1e-7.
-        let lp = model(
-            &[&[1.0, 1.0]],
-            &[-3e-7, 0.0],
-            &[0.0, 0.0],
-            &[1.0, 1.0],
-            &[1.0],
-            &[1.0],
-        );
+        let lp = model(&[&[1.0, 1.0]], &[-3e-7, 0.0], &[0.0, 0.0], &[1.0, 1.0], &[1.0], &[1.0]);
         let initial = seed(&lp, &[0.0, 1.0]);
         let relaxed_tol = Tolerances {
             primal_tol: 1e-7,
@@ -9113,12 +8680,8 @@ mod tests {
         };
         let tol = tolerances();
         let mut state = Crossover::new(&lp, &initial, &ctl).unwrap();
-        state
-            .dual_push_with_budget(tol.dual_tol, &ctl, &expired_push)
-            .unwrap();
-        let snapped = state
-            .primal_push_with_budget(tol.primal_tol, &ctl, &expired_push)
-            .unwrap();
+        state.dual_push_with_budget(tol.dual_tol, &ctl, &expired_push).unwrap();
+        let snapped = state.primal_push_with_budget(tol.primal_tol, &ctl, &expired_push).unwrap();
         assert!(snapped > 0);
         state.prepare_vertex(&ctl).unwrap();
         let v = state.vertex_residuals(&tol);
@@ -9163,14 +8726,7 @@ mod tests {
         rhs[0] = 1.0;
         rhs[nodes / 2] = -1.0;
         let borrowed: Vec<_> = rows.iter().map(Vec::as_slice).collect();
-        let lp = model(
-            &borrowed,
-            &costs,
-            &vec![0.0; num_col],
-            &vec![1.0; num_col],
-            &rhs,
-            &rhs,
-        );
+        let lp = model(&borrowed, &costs, &vec![0.0; num_col], &vec![1.0; num_col], &rhs, &rhs);
         let initial = seed(&lp, &x);
         let tol = tolerances();
         let ctl = Control {
@@ -9221,14 +8777,7 @@ mod tests {
         // Row 0 has tiny |z| = 1e-3 (small weight); row 1 has huge |z| = 1e4
         // (huge weight). Descending |z| order must push row 1 first, pivoting
         // col 0 into row 1 instead of row 0.
-        let lp = model(
-            &[&[1.0], &[1.0]],
-            &[0.0],
-            &[0.0],
-            &[INF],
-            &[0.0, 0.0],
-            &[0.0, 0.0],
-        );
+        let lp = model(&[&[1.0], &[1.0]], &[0.0], &[0.0], &[INF], &[0.0, 0.0], &[0.0, 0.0]);
         let mut initial = seed(&lp, &[0.0]);
         // Logical 1 (row 0) and logical 2 (row 1) are fixed at 0 and start basic.
         initial.reduced_cost = vec![0.0, 1e-3, 1e4];
@@ -9253,14 +8802,7 @@ mod tests {
         // by tiny rate 1e-12 -> SmallPivot!).
         // Row 1: 1.0 * x0 + s1 = 1e6, with s1 >= -2e6 (i.e. x0 <= 2e6): pushing
         // x0 UP (+1) decreases s1 cleanly with rate 1.0 and pivots x0 into row 1!
-        let lp = model(
-            &[&[1e-12], &[1.0]],
-            &[0.0],
-            &[0.0],
-            &[INF],
-            &[1e-6, -INF],
-            &[INF, 2e6],
-        );
+        let lp = model(&[&[1e-12], &[1.0]], &[0.0], &[0.0], &[INF], &[1e-6, -INF], &[INF, 2e6]);
         let initial = seed(&lp, &[1e6]);
         let ctl = Control::default();
         let mut state = Crossover::new(&lp, &initial, &ctl).unwrap();
@@ -9271,11 +8813,7 @@ mod tests {
         );
         state.prepare_vertex(&ctl).unwrap();
         let v = state.vertex_residuals(&tolerances());
-        assert!(
-            v.primal_max <= 1e-8,
-            "primal residual blew up after push: {:.3e}",
-            v.primal_max
-        );
+        assert!(v.primal_max <= 1e-8, "primal residual blew up after push: {:.3e}", v.primal_max);
     }
 
     #[test]
@@ -9283,14 +8821,8 @@ mod tests {
         // Row 0 has a locked priced basic logical (fixed at 0, z != 0) coupled
         // to nonbasic x0 by pure sub-tolerance noise 1e-15 (|1e-15 * 1.0| <= 1e-8).
         // Row 1 has an unpriced basic slack allowing x0 = 1.0 to push cleanly to 0.
-        let lp = model(
-            &[&[1e-15], &[1.0]],
-            &[0.0],
-            &[0.0],
-            &[10.0],
-            &[1e-15, -10.0],
-            &[1e-15, 10.0],
-        );
+        let lp =
+            model(&[&[1e-15], &[1.0]], &[0.0], &[0.0], &[10.0], &[1e-15, -10.0], &[1e-15, 10.0]);
         let mut initial = seed(&lp, &[1.0]);
         initial.reduced_cost[1] = 1.0; // locked priced basic on row 0
         let ctl = Control::default();
@@ -9363,9 +8895,7 @@ mod tests {
         state.z[n + (n - 1)] = 1.0;
         let builds_before = state.lu_builds;
         let mut pending: Vec<_> = (0..n).map(|r| (r, n + r)).collect();
-        state
-            .joint_dual_push_batches(&mut pending, 1e-10, &ctl, &ctl)
-            .unwrap();
+        state.joint_dual_push_batches(&mut pending, 1e-10, &ctl, &ctl).unwrap();
         assert_eq!(state.lu_builds, builds_before);
         // The small-price band (256 rows) was retired in one batch (768 -> 512),
         // and the clean bisected half of the remaining 512 rows was retired as
@@ -9423,9 +8953,7 @@ mod tests {
         let mut state = Crossover::new(&lp, &initial, &ctl).unwrap();
         state.z[1] = 1.0; // lock interior basic logical
         assert_eq!(
-            state
-                .try_primal_push(0, 1e-10, true, PIVOT_ZERO_TOL, &ctl)
-                .unwrap(),
+            state.try_primal_push(0, 1e-10, true, PIVOT_ZERO_TOL, &ctl).unwrap(),
             PrimalPushStatus::BlockedLockedBasic
         );
         let snapped = state.primal_push(1e-10, &ctl).unwrap();
@@ -9459,11 +8987,7 @@ mod tests {
             .expect("badly scaled LP must activate scaling");
         assert!(scaling.scaled);
         let col_ratio = scaling.col_scale.iter().copied().fold(0.0_f64, f64::max)
-            / scaling
-                .col_scale
-                .iter()
-                .copied()
-                .fold(f64::INFINITY, f64::min);
+            / scaling.col_scale.iter().copied().fold(f64::INFINITY, f64::min);
         assert!(
             col_ratio >= 1e6,
             "expected large column equilibration span, got {col_ratio:.3e}"
@@ -9474,11 +8998,7 @@ mod tests {
             .expect("equilibrated crossover must succeed");
         super::super::form::verify_basic(&lp, &sol, &tol)
             .expect("solution must pass strict original-unit verification");
-        assert!(
-            (sol.objective - 2.0).abs() <= 1e-7,
-            "unexpected objective: {}",
-            sol.objective
-        );
+        assert!((sol.objective - 2.0).abs() <= 1e-7, "unexpected objective: {}", sol.objective);
     }
 
     #[test]
@@ -9574,9 +9094,7 @@ mod tests {
 
         state.column(1);
         assert_eq!(
-            state
-                .try_commit_primal_pivot(1, 1, 0.0, -1.0, &ctl)
-                .unwrap(),
+            state.try_commit_primal_pivot(1, 1, 0.0, -1.0, &ctl).unwrap(),
             CommitPrimalPivot::Rejected,
             "try_commit_primal_pivot must reject 1e-9 inverse-growth pivot"
         );
@@ -9620,9 +9138,7 @@ mod tests {
             v.dual_max
         );
 
-        let repaired = state
-            .repair_ill_conditioned_vertex(&tol, &ctl, &mut v)
-            .unwrap();
+        let repaired = state.repair_ill_conditioned_vertex(&tol, &ctl, &mut v).unwrap();
         assert_eq!(
             repaired,
             VertexCondition::Healthy,
@@ -9707,14 +9223,7 @@ mod tests {
         // Crash must displace the equality row logical instead of the inactive slack,
         // leaving 0 priced basics and 0 interior nonbasic slacks.
         let copies = LARGE_BASIS_ROWS / 2 + 64;
-        let block = model(
-            &[&[1.0], &[1.0]],
-            &[1.0],
-            &[-INF],
-            &[INF],
-            &[-INF, 1.0],
-            &[10.0, 1.0],
-        );
+        let block = model(&[&[1.0], &[1.0]], &[1.0], &[-INF], &[INF], &[-INF, 1.0], &[10.0, 1.0]);
         let lp = block_diagonal(&block, copies);
         let mut initial = seed(&lp, &vec![1.0; copies]);
         for r in 0..copies {
@@ -9725,11 +9234,7 @@ mod tests {
         let mut state = Crossover::new(&lp, &initial, &ctl).unwrap();
         state.crash(&ctl).unwrap();
         let priced_basics = state.base.iter().filter(|&&j| state.z[j] != 0.0).count();
-        let interior_nonbasics = state
-            .nonbase
-            .iter()
-            .filter(|&&j| !state.at_bound(j))
-            .count();
+        let interior_nonbasics = state.nonbase.iter().filter(|&&j| !state.at_bound(j)).count();
         assert_eq!(priced_basics, 0);
         assert_eq!(interior_nonbasics, 0);
     }
@@ -9926,16 +9431,10 @@ mod tests {
             state.z[locked_basic] = 1.0;
 
             let builds_before = state.lu_builds;
-            let mut pending: Vec<usize> = state
-                .nonbase
-                .iter()
-                .copied()
-                .filter(|&j| !state.at_bound(j))
-                .collect();
+            let mut pending: Vec<usize> =
+                state.nonbase.iter().copied().filter(|&j| !state.at_bound(j)).collect();
             assert_eq!(pending.len(), n);
-            state
-                .joint_primal_push_batches(&mut pending, 1e-10, &ctl, &ctl)
-                .unwrap();
+            state.joint_primal_push_batches(&mut pending, 1e-10, &ctl, &ctl).unwrap();
             let retired = n - pending.len();
             assert_eq!(state.lu_builds, builds_before);
             assert!(
@@ -10012,15 +9511,9 @@ mod tests {
         let ctl = Control::default();
         let mut state = Crossover::new(&lp, &seed(&lp, &x0), &ctl).unwrap();
         let builds_before = state.lu_builds;
-        let mut pending: Vec<usize> = state
-            .nonbase
-            .iter()
-            .copied()
-            .filter(|&j| !state.at_bound(j))
-            .collect();
-        state
-            .joint_primal_push_batches(&mut pending, 1e-10, &ctl, &ctl)
-            .unwrap();
+        let mut pending: Vec<usize> =
+            state.nonbase.iter().copied().filter(|&j| !state.at_bound(j)).collect();
+        state.joint_primal_push_batches(&mut pending, 1e-10, &ctl, &ctl).unwrap();
         let retired = n - pending.len();
         assert_eq!(state.lu_builds, builds_before);
         assert!(
@@ -10124,15 +9617,9 @@ mod tests {
             };
             let mut state = Crossover::new(&lp_strided, &init_strided, &ctl).unwrap();
             let builds_before = state.lu_builds;
-            let mut pending: Vec<usize> = state
-                .nonbase
-                .iter()
-                .copied()
-                .filter(|&j| !state.at_bound(j))
-                .collect();
-            state
-                .joint_primal_push_batches(&mut pending, 1e-10, &ctl, &ctl)
-                .unwrap();
+            let mut pending: Vec<usize> =
+                state.nonbase.iter().copied().filter(|&j| !state.at_bound(j)).collect();
+            state.joint_primal_push_batches(&mut pending, 1e-10, &ctl, &ctl).unwrap();
             let retired = n - pending.len();
             assert_eq!(state.lu_builds, builds_before);
             assert!(
@@ -10199,10 +9686,7 @@ mod tests {
             state.prepare_vertex(&ctl).unwrap();
             let v = state.vertex_residuals(&tolerances());
             assert!(v.primal_max <= 1e-8, "primal_max={:.3e}", v.primal_max);
-            (
-                state.base.clone(),
-                state.x.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            )
+            (state.base.clone(), state.x.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
         };
         assert_eq!(run_micro(1), run_micro(4));
     }
@@ -10231,14 +9715,7 @@ mod tests {
         // One-sided [0, INF) variable at x0 = 0 with 1e7 cost/dual scale and
         // pure IEEE-754 cancellation residual rc = -5e-10 (5e-17 relative).
         let c = 1e7_f64;
-        let lp_large = model(
-            &[&[1.0, 1.0]],
-            &[c, c],
-            &[0.0, 0.0],
-            &[INF, 10.0],
-            &[1.0],
-            &[1.0],
-        );
+        let lp_large = model(&[&[1.0, 1.0]], &[c, c], &[0.0, 0.0], &[INF, 10.0], &[1.0], &[1.0]);
         let tol = Tolerances::default();
         let strict_tol = Tolerances {
             primal_tol: CERTIFICATE_TOL,
@@ -10266,14 +9743,8 @@ mod tests {
 
         // Contrast: unit-scale LP with a genuine -5e-8 unsupported reduced cost
         // must still be strictly rejected.
-        let lp_unit = model(
-            &[&[1.0, 1.0]],
-            &[-5e-8, 0.0],
-            &[0.0, 0.0],
-            &[INF, 10.0],
-            &[1.0],
-            &[1.0],
-        );
+        let lp_unit =
+            model(&[&[1.0, 1.0]], &[-5e-8, 0.0], &[0.0, 0.0], &[INF, 10.0], &[1.0], &[1.0]);
         let mut sol_unit = BasicSolution {
             objective: 0.0,
             col_value: vec![0.0, 1.0],
@@ -10300,10 +9771,7 @@ mod tests {
         assert_eq!(warm_cleanup_budget(85_115, false), MAX_CLEANUP_BUDGET);
         assert_eq!(MAX_CLEANUP_BUDGET, 25_000);
         assert_eq!(warm_cleanup_budget(18_440, false), MAX_CLEANUP_BUDGET);
-        assert_eq!(
-            warm_cleanup_budget(32_768, true),
-            DEGRADED_CLEANUP_BUDGET_MAX
-        );
+        assert_eq!(warm_cleanup_budget(32_768, true), DEGRADED_CLEANUP_BUDGET_MAX);
     }
 
     #[test]
@@ -10426,14 +9894,8 @@ mod tests {
         assert_eq!(dep, 1, "expected exactly 1 linearly dependent equality row");
         assert!(state.dependent_eq_rows[1]);
         // Independent equality logical 5 (row 2) must be pivoted out for x2 (max |r|*weight).
-        assert!(
-            state.inverse[5] >= 0,
-            "independent equality logical must leave basis"
-        );
-        assert!(
-            state.base.contains(&2),
-            "max-volume column x2 must enter basis"
-        );
+        assert!(state.inverse[5] >= 0, "independent equality logical must leave basis");
+        assert!(state.base.contains(&2), "max-volume column x2 must enter basis");
         // Dependent row 1 dual y[1] and slack price z[4] must be zeroed while preserving A^T y = c.
         assert_eq!(state.y[1], 0.0);
         assert_eq!(state.z[4], 0.0);
@@ -10552,10 +10014,7 @@ mod tests {
             (
                 sol.basis.base_index,
                 sol.basis.nonbase_index,
-                sol.col_value
-                    .iter()
-                    .map(|v| v.to_bits())
-                    .collect::<Vec<_>>(),
+                sol.col_value.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 sol.row_dual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 sol.col_dual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             )

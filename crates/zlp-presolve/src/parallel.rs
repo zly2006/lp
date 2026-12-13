@@ -362,10 +362,9 @@ impl Presolver {
             }
             let (out, merged) = match axis {
                 ParallelAxis::Row => self.merge_parallel_rows(keep.0, other.0, scale),
-                ParallelAxis::Column => (
-                    LoopOutcome::Continue,
-                    self.merge_parallel_cols(keep.0, other.0, scale),
-                ),
+                ParallelAxis::Column => {
+                    (LoopOutcome::Continue, self.merge_parallel_cols(keep.0, other.0, scale))
+                }
             };
             if out != LoopOutcome::Continue || merged {
                 return (out, merged.then_some(keep));

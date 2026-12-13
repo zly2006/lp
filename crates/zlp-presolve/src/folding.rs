@@ -161,13 +161,7 @@ pub(super) fn fold(model: &LpModel, deadline: Option<Instant>) -> Option<FoldedM
                 h1 = h1.wrapping_add(splitmix64(bits));
                 h2 ^= splitmix64(bits.rotate_left(17));
             }
-            (
-                end - beg,
-                h1,
-                h2,
-                model.row_lb[r].to_bits(),
-                model.row_ub[r].to_bits(),
-            )
+            (end - beg, h1, h2, model.row_lb[r].to_bits(), model.row_ub[r].to_bits())
         }),
         deadline,
     )?;
@@ -210,12 +204,7 @@ fn refine(
     let mut groups = vec![Vec::new(); rows.count() + columns.count()];
     let mut column_groups = columns.count();
     let mut color = rows.colors;
-    color.extend(
-        columns
-            .colors
-            .into_iter()
-            .map(|c| c + groups.len() - column_groups),
-    );
+    color.extend(columns.colors.into_iter().map(|c| c + groups.len() - column_groups));
     let mut positions = vec![0; num_nodes];
     for (node, &group) in color.iter().enumerate() {
         positions[node] = groups[group].len();
@@ -292,10 +281,7 @@ fn refine(
                     return None;
                 }
                 for p in beg..end {
-                    add_edge(
-                        model.num_row + row_entries.col[p] as usize,
-                        row_entries.val[p],
-                    );
+                    add_edge(model.num_row + row_entries.col[p] as usize, row_entries.val[p]);
                 }
             } else {
                 let c = node - model.num_row;
@@ -366,18 +352,12 @@ fn refine(
                         }
                     }
                     let first_sig = &signatures[bucket[0]];
-                    if bucket[1..]
-                        .iter()
-                        .any(|&node| &signatures[node] != first_sig)
-                    {
+                    if bucket[1..].iter().any(|&node| &signatures[node] != first_sig) {
                         bucket.sort_unstable_by(|&a, &b| signatures[a].cmp(&signatures[b]));
                     }
                 } else {
                     let first_val = sigs[bucket[0]].first;
-                    if bucket[1..]
-                        .iter()
-                        .any(|&node| sigs[node].first != first_val)
-                    {
+                    if bucket[1..].iter().any(|&node| sigs[node].first != first_val) {
                         bucket.sort_unstable_by_key(|&node| sigs[node].first);
                     }
                 }
@@ -595,21 +575,9 @@ fn build_folded_model(
             num_col: columns.count(),
             obj_offset: model.obj_offset,
             col_cost,
-            col_lb: columns
-                .representatives
-                .iter()
-                .map(|&c| model.col_lb[c])
-                .collect(),
-            col_ub: columns
-                .representatives
-                .iter()
-                .map(|&c| model.col_ub[c])
-                .collect(),
-            col_is_int: columns
-                .representatives
-                .iter()
-                .map(|&c| model.col_is_int[c])
-                .collect(),
+            col_lb: columns.representatives.iter().map(|&c| model.col_lb[c]).collect(),
+            col_ub: columns.representatives.iter().map(|&c| model.col_ub[c]).collect(),
+            col_is_int: columns.representatives.iter().map(|&c| model.col_is_int[c]).collect(),
             row_lb,
             row_ub,
             a_start,

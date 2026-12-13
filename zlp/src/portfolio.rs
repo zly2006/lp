@@ -292,21 +292,13 @@ mod tests {
         assert_eq!(alloc.iter().sum::<usize>(), 16);
         assert!(alloc[2] >= 8, "winning arm should dominate: {alloc:?}");
         // Untouched arms 1 and 3 get starvation-guard exploration slots.
-        assert!(
-            alloc[1] >= 1 && alloc[3] >= 1,
-            "starvation guard: {alloc:?}"
-        );
+        assert!(alloc[1] >= 1 && alloc[3] >= 1, "starvation guard: {alloc:?}");
     }
 
     #[test]
     fn portfolio_ignores_nan_and_respects_caps() {
         let mut p = AdaptivePortfolio::<3>::default();
-        p.record_round(
-            1,
-            &[0, 1, 99],
-            &[(0, f64::NAN), (1, -5.0)],
-            Some((2, f64::INFINITY)),
-        );
+        p.record_round(1, &[0, 1, 99], &[(0, f64::NAN), (1, -5.0)], Some((2, f64::INFINITY)));
         let alloc = p.allocate(2, 10, &[1, 0, 0], &[2, 3, 1], &[f64::NAN, 0.0, 0.0]);
         assert_eq!(alloc, [2, 3, 1]);
     }

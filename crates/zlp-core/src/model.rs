@@ -243,11 +243,7 @@ pub fn validate_model(lp: &LpModel) -> Result<(), String> {
         || lp.row_lb.len() != m
         || lp.row_ub.len() != m
         || !lp.obj_offset.is_finite()
-        || lp
-            .col_cost
-            .iter()
-            .chain(&lp.a_value)
-            .any(|v| !v.is_finite())
+        || lp.col_cost.iter().chain(&lp.a_value).any(|v| !v.is_finite())
     {
         return Err("invalid model dimensions or nonfinite coefficients".into());
     }
@@ -262,12 +258,7 @@ pub fn validate_model(lp: &LpModel) -> Result<(), String> {
             return Err("CSC row IDs must be canonical and in range".into());
         }
     }
-    for (&l, &u) in lp
-        .col_lb
-        .iter()
-        .zip(&lp.col_ub)
-        .chain(lp.row_lb.iter().zip(&lp.row_ub))
-    {
+    for (&l, &u) in lp.col_lb.iter().zip(&lp.col_ub).chain(lp.row_lb.iter().zip(&lp.row_ub)) {
         let (l, u) = (normalize_bound(l), normalize_bound(u));
         if l.is_nan() || u.is_nan() || l > u || l == f64::INFINITY || u == f64::NEG_INFINITY {
             return Err("invalid model bounds".into());

@@ -81,12 +81,7 @@ impl PreparedForm {
             .checked_add(lp.num_col)
             .and_then(|d| d.checked_add(1))
             .and_then(|d| d.checked_mul(256))
-            .and_then(|d| {
-                lp.a_value
-                    .len()
-                    .checked_mul(32)
-                    .and_then(|a| d.checked_add(a))
-            });
+            .and_then(|d| lp.a_value.len().checked_mul(32).and_then(|a| d.checked_add(a)));
         let required_bytes = bytes.unwrap_or(usize::MAX);
         if bytes.is_none() || required_bytes > ctl.max_bytes {
             return Err(KktError::MemoryBudget {
@@ -228,9 +223,7 @@ impl PreparedForm {
             let l = scale_value(-bound(lp.row_ub[r]), rs)?;
             let u = scale_value(-bound(lp.row_lb[r]), rs)?;
             if l >= u {
-                return Err(KktError::FactorFailed(
-                    "scaled logical bounds collapsed".into(),
-                ));
+                return Err(KktError::FactorFailed("scaled logical bounds collapsed".into()));
             }
             prepared.lower.push(l);
             prepared.upper.push(u);
@@ -243,9 +236,7 @@ impl PreparedForm {
                 .chain(&prepared.value)
                 .any(|v| !v.is_finite())
         {
-            return Err(KktError::FactorFailed(
-                "overflow during form preparation".into(),
-            ));
+            return Err(KktError::FactorFailed("overflow during form preparation".into()));
         }
         // Do not reapply the simplex infinity sentinel after scaling: a large
         // finite scaled side must still have its complementarity pair.
@@ -301,17 +292,10 @@ impl PreparedForm {
         let it = &exit.iterate;
         assert_eq!(it.x.len(), self.c.len(), "barrier primal dimension");
         assert_eq!(it.y.len(), self.b.len(), "barrier dual dimension");
-        assert_eq!(
-            exit.barrier_diag.len(),
-            self.c.len(),
-            "barrier diagonal dimension"
-        );
+        assert_eq!(exit.barrier_diag.len(), self.c.len(), "barrier diagonal dimension");
         let mut primal = self.primal_template.clone();
         let row_dual: Vec<_> =
-            it.y.iter()
-                .zip(&self.scaling.row_scale)
-                .map(|(y, r)| y * r)
-                .collect();
+            it.y.iter().zip(&self.scaling.row_scale).map(|(y, r)| y * r).collect();
         let mut reduced_cost = vec![0.0; primal.len()];
         let mut col_weight = vec![0.0; primal.len()];
         let values = self.unscaled_value.as_deref().unwrap_or(&self.value);
@@ -375,17 +359,13 @@ fn ranking_weight(lower: f64, upper: f64, h: f64, primal_scale: f64) -> f64 {
 fn scale_value(value: f64, scale: f64) -> Result<f64, KktError> {
     let scaled = value * scale;
     if value.is_finite() && (!scaled.is_finite() || (value != 0.0 && scaled == 0.0)) {
-        return Err(KktError::FactorFailed(
-            "overflow or underflow during scaling".into(),
-        ));
+        return Err(KktError::FactorFailed("overflow or underflow during scaling".into()));
     }
     Ok(scaled)
 }
 
 fn crosses_infinity_threshold(lower: f64, upper: f64, factor: f64) -> bool {
-    [lower, upper]
-        .iter()
-        .any(|v| v.is_finite() && (v * factor).abs() >= 0.5 * INF)
+    [lower, upper].iter().any(|v| v.is_finite() && (v * factor).abs() >= 0.5 * INF)
 }
 
 /// Normalize the simplex sentinel before any barrier scaling/arithmetic.
@@ -405,10 +385,7 @@ fn geometric_scaling(
     ctl: &Control<'_>,
 ) -> Result<Scaling, KktError> {
     let mut scaling = Scaling::identity(m, n);
-    if value
-        .iter()
-        .all(|v| v.abs() == 0.0 || (0.1..=10.0).contains(&v.abs()))
-    {
+    if value.iter().all(|v| v.abs() == 0.0 || (0.1..=10.0).contains(&v.abs())) {
         return Ok(scaling);
     }
     let mut rmin = vec![f64::INFINITY; m];
@@ -517,12 +494,8 @@ pub fn verify_basic(
         }
         seen[j] = true;
     }
-    let (act_diff, mut primal_ok) = max_difference_scaled(
-        &sol.row_activity,
-        &kkt.activity,
-        &kkt.row_scales,
-        tol.primal_tol,
-    )?;
+    let (act_diff, mut primal_ok) =
+        max_difference_scaled(&sol.row_activity, &kkt.activity, &kkt.row_scales, tol.primal_tol)?;
     let (dual_diff, mut dual_ok) = max_difference_scaled(
         &sol.col_dual,
         &kkt.reduced_cost[..n],
@@ -556,9 +529,7 @@ pub fn verify_basic(
             -1 if u.is_finite() && l < u => ((x - u).abs(), z.max(0.0)),
             NONBASIC_MOVE_FREE if !l.is_finite() && !u.is_finite() => (x.abs(), z.abs()),
             _ => {
-                return Err(format!(
-                    "illegal nonbasic move at slot {slot}, variable {j}"
-                ));
+                return Err(format!("illegal nonbasic move at slot {slot}, variable {j}"));
             }
         };
         primal = primal.max(pe);
@@ -581,10 +552,7 @@ mod tests {
     use zlp_core::BasisSnapshot;
 
     fn close(a: f64, b: f64) {
-        assert!(
-            (a - b).abs() <= 1e-10 * (1.0 + a.abs().max(b.abs())),
-            "{a} != {b}"
-        );
+        assert!((a - b).abs() <= 1e-10 * (1.0 + a.abs().max(b.abs())), "{a} != {b}");
     }
 
     fn mixed_model() -> LpModel {
@@ -627,19 +595,12 @@ mod tests {
             .enumerate()
             .map(|(j, &original)| x[original] / p.scaling.col_scale[j])
             .collect();
-        v.extend(
-            p.logical_row
-                .iter()
-                .map(|&r| -a[r as usize] * p.scaling.row_scale[r as usize]),
-        );
+        v.extend(p.logical_row.iter().map(|&r| -a[r as usize] * p.scaling.row_scale[r as usize]));
         BarrierExit {
             status: BarrierStatus::Stalled,
             iterate: Interior {
                 x: v,
-                y: y.iter()
-                    .zip(&p.scaling.row_scale)
-                    .map(|(y, rs)| y / rs)
-                    .collect(),
+                y: y.iter().zip(&p.scaling.row_scale).map(|(y, rs)| y / rs).collect(),
                 sl: vec![2.0; p.finite_lower.len()],
                 zl: vec![99.0; p.finite_lower.len()],
                 su: vec![3.0; p.finite_upper.len()],
@@ -680,13 +641,7 @@ mod tests {
                 assert_eq!((f.lower[6], f.upper[6]), (-60.0, -40.0));
             } else {
                 assert!(p.scaling().scaled);
-                assert!(
-                    p.scaling
-                        .col_scale
-                        .iter()
-                        .chain(&p.scaling.row_scale)
-                        .any(|&s| s != 1.0)
-                );
+                assert!(p.scaling.col_scale.iter().chain(&p.scaling.row_scale).any(|&s| s != 1.0));
             }
             let e = exit_for(&p, &x, &a, &[0.0; 5]);
             let mut lhs = [0.0; 5];
@@ -701,12 +656,7 @@ mod tests {
             for (lhs, rhs) in lhs.iter().zip(f.b) {
                 close(*lhs, *rhs);
             }
-            let obj =
-                f.c.iter()
-                    .zip(&e.iterate.x)
-                    .map(|(c, x)| c * x)
-                    .sum::<f64>()
-                    + f.offset;
+            let obj = f.c.iter().zip(&e.iterate.x).map(|(c, x)| c * x).sum::<f64>() + f.offset;
             close(obj, 9.0);
             let again = p.form();
             assert_eq!(f.structural.value.as_ptr(), again.structural.value.as_ptr());
@@ -755,18 +705,12 @@ mod tests {
     #[test]
     fn ranking_handles_zero_infinite_negative_and_nan_curvature() {
         assert_eq!(ranking_weight(1.0, 1.0, f64::NAN, 1.0), 0.0);
-        assert_eq!(
-            ranking_weight(f64::NEG_INFINITY, f64::INFINITY, f64::NAN, 1.0),
-            f64::MAX
-        );
+        assert_eq!(ranking_weight(f64::NEG_INFINITY, f64::INFINITY, f64::NAN, 1.0), f64::MAX);
         assert_eq!(ranking_weight(0.0, 1.0, 0.0, 1.0), f64::MAX);
         assert_eq!(ranking_weight(0.0, 1.0, f64::INFINITY, 1.0), 0.0);
         assert_eq!(ranking_weight(0.0, 1.0, -1.0, 1.0), 0.0);
         assert_eq!(ranking_weight(0.0, 1.0, f64::NAN, 1.0), 0.0);
-        assert_eq!(
-            ranking_weight(0.0, 1.0, f64::MIN_POSITIVE, f64::MAX),
-            f64::MAX
-        );
+        assert_eq!(ranking_weight(0.0, 1.0, f64::MIN_POSITIVE, f64::MAX), f64::MAX);
     }
 
     fn empty_model(m: usize, n: usize) -> LpModel {
@@ -864,18 +808,12 @@ mod tests {
             cancel: Cancel::new(&cancelled),
             ..Control::default()
         };
-        assert!(matches!(
-            PreparedForm::prepare(&lp, true, &ctl),
-            Err(KktError::Interrupted)
-        ));
+        assert!(matches!(PreparedForm::prepare(&lp, true, &ctl), Err(KktError::Interrupted)));
         let ctl = Control {
             deadline: Some(Instant::now()),
             ..Control::default()
         };
-        assert!(matches!(
-            PreparedForm::prepare(&lp, true, &ctl),
-            Err(KktError::Interrupted)
-        ));
+        assert!(matches!(PreparedForm::prepare(&lp, true, &ctl), Err(KktError::Interrupted)));
         let ctl = Control {
             max_bytes: 1,
             ..Control::default()
@@ -1180,10 +1118,7 @@ mod tests {
             &Control::default()
         ));
         assert_eq!(sol.row_dual, [0., 1.5]);
-        assert_eq!(
-            verify_basic(&lp, &sol, &Tolerances::default()).unwrap(),
-            (0., 0., 0., 0.)
-        );
+        assert_eq!(verify_basic(&lp, &sol, &Tolerances::default()).unwrap(), (0., 0., 0., 0.));
     }
 
     #[test]
@@ -1264,15 +1199,9 @@ mod tests {
             let seed = p.crossover_seed(&exit_for(&p, &x, &a, &y));
             // In both columns the two large terms cancel exactly and the
             // last term equals the cost. Losing the cost gives -1/360.
-            let (_, primal, dual) = verify_primal_dual(
-                &lp,
-                &x,
-                &seed.row_dual,
-                &[0., 0.],
-                small * (x[0] + x[1]),
-                &tol,
-            )
-            .unwrap();
+            let (_, primal, dual) =
+                verify_primal_dual(&lp, &x, &seed.row_dual, &[0., 0.], small * (x[0] + x[1]), &tol)
+                    .unwrap();
             assert!(primal < 1e-9 && dual < 1e-9);
             assert_eq!(seed.reduced_cost, [0., 0., -large, large, -small]);
             assert_eq!(seed.primal, [x[0], x[1], -a[0], -a[1], -a[2]]);
@@ -1359,9 +1288,7 @@ mod tests {
         // unchanged. The same pair now exceeds the offset-free tolerance.
         lp.col_cost[0] = 0.;
         lp.obj_offset = 2.5e6;
-        let err = OriginalKkt::evaluate(&lp, &x, &[], 2.5e6, &tol)
-            .err()
-            .unwrap();
+        let err = OriginalKkt::evaluate(&lp, &x, &[], 2.5e6, &tol).err().unwrap();
         assert!(err.contains("complementarity"), "{err}");
     }
 
@@ -1381,10 +1308,7 @@ mod tests {
             &Tolerances::default(),
         )
         .unwrap_err();
-        assert!(
-            err.contains("original residuals") && err.contains("column 0"),
-            "{err}"
-        );
+        assert!(err.contains("original residuals") && err.contains("column 0"), "{err}");
     }
 
     #[test]
@@ -1530,10 +1454,7 @@ mod tests {
                 let err =
                     verify_primal_dual(&lp, &[0.], &[0.], &[price], 0., &Tolerances::default())
                         .unwrap_err();
-                assert!(
-                    err.contains("gap") || err.contains("complementarity"),
-                    "{err}"
-                );
+                assert!(err.contains("gap") || err.contains("complementarity"), "{err}");
             }
         }
     }

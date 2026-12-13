@@ -404,10 +404,7 @@ impl DualRow {
                 select_theta = if remain_theta > select_theta {
                     remain_theta
                 } else {
-                    select_theta
-                        .next_up()
-                        .max(select_theta * (1.0 + 4.0 * f64::EPSILON))
-                        .max(1e-15)
+                    select_theta.next_up().max(select_theta * (1.0 + 4.0 * f64::EPSILON)).max(1e-15)
                 };
             }
             if total_change >= total_delta || work_count == full_count {
@@ -466,8 +463,7 @@ impl DualRow {
         self.flip_vars.clear();
         if theta != 0.0 {
             let flip_end = self.work_group[break_group];
-            self.flip_vars
-                .extend(data[..flip_end].iter().map(|c| c.index as usize));
+            self.flip_vars.extend(data[..flip_end].iter().map(|c| c.index as usize));
         }
         self.work_count = self.flip_vars.len();
         Some(col_in)
@@ -558,10 +554,8 @@ mod tests {
         let final_compare = (0.1 * largest).min(1.0);
         for group in groups.into_iter().rev() {
             let members = &entries[group.clone()];
-            let Some(strongest) = members
-                .iter()
-                .rev()
-                .max_by(|a, b| a.pivot_abs.total_cmp(&b.pivot_abs))
+            let Some(strongest) =
+                members.iter().rev().max_by(|a, b| a.pivot_abs.total_cmp(&b.pivot_abs))
             else {
                 continue;
             };
@@ -570,10 +564,7 @@ mod tests {
             }
             let thresh = row.ratio_max_drt * strongest.pivot_abs;
             let mut best = strongest;
-            let mut best_key = (
-                priorities[best.index as usize],
-                mapping[best.index as usize],
-            );
+            let mut best_key = (priorities[best.index as usize], mapping[best.index as usize]);
             for c in members {
                 if c.pivot_abs >= thresh {
                     let key = (priorities[c.index as usize], mapping[c.index as usize]);
@@ -583,10 +574,7 @@ mod tests {
                     }
                 }
             }
-            let flips = entries[..group.start]
-                .iter()
-                .map(|c| c.index as usize)
-                .collect();
+            let flips = entries[..group.start].iter().map(|c| c.index as usize).collect();
             return (Some(best.index as usize), flips);
         }
         (None, Vec::new())
@@ -798,10 +786,7 @@ mod tests {
         let bounds = [Bounds::new(-INF, INF), Bounds::new(0.0, INF)];
         row.choose_possible(&alpha, &nb_move, &dual, 1e-8);
 
-        assert_eq!(
-            row.choose_final(&alpha, &nb_move, &nb_idx, &dual, &bounds, &[0, 1]),
-            Some(0)
-        );
+        assert_eq!(row.choose_final(&alpha, &nb_move, &nb_idx, &dual, &bounds, &[0, 1]), Some(0));
         assert_eq!(row.work_theta, 0.0);
     }
 

@@ -410,13 +410,8 @@ fn primal_attempt(
         &mut aq_vec,
     );
 
-    let (init_infeas_cnt, _) = recompute_p1_cost(
-        &basic_primal,
-        &base_index,
-        &work_bounds,
-        opts.primal_tol,
-        &mut p1_cost,
-    );
+    let (init_infeas_cnt, _) =
+        recompute_p1_cost(&basic_primal, &base_index, &work_bounds, opts.primal_tol, &mut p1_cost);
     let mut phase: u8 = if init_infeas_cnt > 0 { 1 } else { 2 };
 
     let profile_warm = warm.is_some() && std::env::var_os("ZLP_CROSSOVER_PROFILE").is_some();
@@ -636,13 +631,8 @@ fn primal_attempt(
     };
     let relaxed_bounds = |j: usize, level: usize, jitter: f64| {
         let b = orig_bounds[j];
-        let (lb, ub) = outward_bounds(
-            b.lb,
-            b.ub,
-            base_shift,
-            BOUND_SHIFT_FACTORS[level - 1],
-            jitter,
-        );
+        let (lb, ub) =
+            outward_bounds(b.lb, b.ub, base_shift, BOUND_SHIFT_FACTORS[level - 1], jitter);
         Bounds::new(lb, ub)
     };
 
@@ -727,11 +717,7 @@ fn primal_attempt(
                     continue;
                 }
 
-                if basic_primal
-                    .iter()
-                    .chain(&work_dual)
-                    .any(|v| !v.is_finite())
-                {
+                if basic_primal.iter().chain(&work_dual).any(|v| !v.is_finite()) {
                     recover_basis!(None, "nonfinite primal or dual value");
                 }
 
@@ -845,10 +831,7 @@ fn primal_attempt(
                         work_dual[i] * value_on_side(b.lb, b.ub, nonbasic_move[i])
                     })
                     .sum();
-                (
-                    count_dual_infeasibilities(&nonbasic_move, &work_dual, opts.dual_tol),
-                    objective,
-                )
+                (count_dual_infeasibilities(&nonbasic_move, &work_dual, opts.dual_tol), objective)
             }) {
                 prof.stalled_windows += 1;
                 warm_stalled = true;
@@ -1085,12 +1068,8 @@ fn primal_attempt(
         if aq_vec.count != 0 {
             reinversion.record_solve(&factor);
         }
-        let hint = pivot_solve_history(
-            num_row,
-            aq_vec.count,
-            last_ftran_support,
-            history_density_ftran,
-        );
+        let hint =
+            pivot_solve_history(num_row, aq_vec.count, last_ftran_support, history_density_ftran);
         factor.ftran_save_mid(&mut aq_vec, &mut aq_mid, hint);
         last_ftran_support = aq_mid.count.max(aq_vec.count);
         history_density_ftran = 0.95 * history_density_ftran + 0.05 * aq_vec.density();
@@ -1348,10 +1327,7 @@ fn primal_attempt(
                 prof.basis_pivots += 1;
                 prof.primal_phase1_pivots += usize::from(phase == 1);
 
-                if factor
-                    .update_precomputed(&aq_mid, &btran_u_ep, row_out)
-                    .is_err()
-                {
+                if factor.update_precomputed(&aq_mid, &btran_u_ep, row_out).is_err() {
                     if let Some(t_upd) = t_upd {
                         prof.update_secs += t_upd.elapsed().as_secs_f64() * time_scale;
                     }
@@ -1557,15 +1533,7 @@ fn crash_start_basis_impl(
         return false;
     }
     let start = Instant::now();
-    let accepted = try_crash_basis(
-        matrix,
-        factor,
-        &pivots,
-        base,
-        nonbase,
-        inverse,
-        opts.deadline,
-    );
+    let accepted = try_crash_basis(matrix, factor, &pivots, base, nonbase, inverse, opts.deadline);
     profile.factor_secs += start.elapsed().as_secs_f64();
     profile.refactor_count += 1;
     if accepted {
@@ -1647,12 +1615,8 @@ fn triangular_crash(
         for &r in &rows {
             let rb = bounds[n + r];
             if rb.is_fixed() {
-                let degree = matrix
-                    .unpartitioned_row(r)
-                    .0
-                    .iter()
-                    .filter(|&&c| !blocked[c as usize])
-                    .count();
+                let degree =
+                    matrix.unpartitioned_row(r).0.iter().filter(|&&c| !blocked[c as usize]).count();
                 remaining[r] = degree;
                 if degree == 1 && (slack[r] - rb.lb).abs() > tol {
                     singletons.push_back(r);
@@ -1739,10 +1703,8 @@ fn try_crash_basis(
         inverse[pivot.column] = -1;
         inverse[n + pivot.row] = pivot.column as i32;
     }
-    if matches!(
-        factor.build_with_deadline(matrix, base, nonbase, inverse, deadline),
-        Ok(0)
-    ) && well_conditioned_triangular_factor(factor)
+    if matches!(factor.build_with_deadline(matrix, base, nonbase, inverse, deadline), Ok(0))
+        && well_conditioned_triangular_factor(factor)
     {
         return true;
     }
@@ -2201,12 +2163,8 @@ impl PrimalPricing {
                 {
                     self.examined_slots += end - first;
                 }
-                let (score, offset) = best_in_group(
-                    &dual[first..end],
-                    &moves[first..end],
-                    &weights[first..end],
-                    tol,
-                );
+                let (score, offset) =
+                    best_in_group(&dual[first..end], &moves[first..end], &weights[first..end], tol);
                 let winner = if offset == usize::MAX {
                     usize::MAX
                 } else {
@@ -2296,9 +2254,7 @@ fn collect_flip_displacement(
 ) -> bool {
     collect_bound_displacement(
         matrix,
-        flips
-            .iter()
-            .map(|&(i, bound)| (nonbase[i], bound, values[i])),
+        flips.iter().map(|&(i, bound)| (nonbase[i], bound, values[i])),
         sums,
         rhs,
     )
@@ -2341,16 +2297,8 @@ fn phase_one_long_step(
         // A row within feasibility tolerance is already priced at slope zero.
         // Only include transitions ahead of that slope in this direction.
         for (bound, movement, crosses) in [
-            (
-                b.lb,
-                1,
-                (delta > 0.0 && slope < 0.0) || (delta < 0.0 && slope >= 0.0),
-            ),
-            (
-                b.ub,
-                -1,
-                (delta < 0.0 && slope > 0.0) || (delta > 0.0 && slope <= 0.0),
-            ),
+            (b.lb, 1, (delta > 0.0 && slope < 0.0) || (delta < 0.0 && slope >= 0.0)),
+            (b.ub, -1, (delta < 0.0 && slope > 0.0) || (delta > 0.0 && slope <= 0.0)),
         ] {
             if !crosses || bound.abs() >= INF * 0.5 {
                 continue;
@@ -2630,16 +2578,8 @@ mod tests {
 
     #[test]
     fn audit_primal_deadline_reaches_crash_and_refactor_builds() {
-        let lp = make_lp(
-            1,
-            1,
-            vec![1.0],
-            vec![0.0],
-            vec![INF],
-            vec![1.0],
-            vec![1.0],
-            &[(0, 0, 1.0)],
-        );
+        let lp =
+            make_lp(1, 1, vec![1.0], vec![0.0], vec![INF], vec![1.0], vec![1.0], &[(0, 0, 1.0)]);
         let opts = DualSimplexOptions {
             deadline: Some(Instant::now()),
             enable_scaling: false,
@@ -2648,14 +2588,8 @@ mod tests {
         // Call the attempt directly so the dispatcher's deadline guard cannot
         // hide a factorization that forgot to receive the deadline.
         for unscaled in [false, true] {
-            let result = solve_attempt(
-                &lp,
-                &opts,
-                unscaled,
-                0,
-                SimplexProfile::default(),
-                Instant::now(),
-            );
+            let result =
+                solve_attempt(&lp, &opts, unscaled, 0, SimplexProfile::default(), Instant::now());
             assert_eq!(result.status, LpStatus::TimeLimit);
             assert_eq!(result.iterations, 0);
             assert_eq!(result.profile.refactor_count, if unscaled { 1 } else { 2 });
@@ -2693,16 +2627,8 @@ mod tests {
         }
         let mut costs = vec![0.0; n];
         costs[0] = -0.02;
-        let lp = make_lp(
-            2,
-            n,
-            costs,
-            vec![0.0; n],
-            vec![INF; n],
-            vec![-INF; 2],
-            vec![1.0; 2],
-            &entries,
-        );
+        let lp =
+            make_lp(2, n, costs, vec![0.0; n], vec![INF; n], vec![-INF; 2], vec![1.0; 2], &entries);
         let scaled = solve_attempt(
             &lp,
             &DualSimplexOptions::default(),
@@ -2723,12 +2649,7 @@ mod tests {
                 ..Default::default()
             };
             let result = solve_lp(&lp, &opts);
-            assert_eq!(
-                result.status,
-                LpStatus::Unbounded,
-                "{method:?}: {:?}",
-                result.status
-            );
+            assert_eq!(result.status, LpStatus::Unbounded, "{method:?}: {:?}", result.status);
         }
     }
 
@@ -2813,16 +2734,8 @@ mod tests {
                 vec![],
                 &[],
             );
-            let inverted_column = make_lp(
-                0,
-                1,
-                vec![cost],
-                vec![1.0],
-                vec![0.999999999],
-                vec![],
-                vec![],
-                &[],
-            );
+            let inverted_column =
+                make_lp(0, 1, vec![cost], vec![1.0], vec![0.999999999], vec![], vec![], &[]);
             for lp in [&empty_columns, &empty_rows, &inverted_column] {
                 for method in [
                     SimplexMethod::Dual,
@@ -2836,11 +2749,7 @@ mod tests {
                             ..Default::default()
                         },
                     );
-                    assert_eq!(
-                        result.status,
-                        LpStatus::Infeasible,
-                        "{method:?}: {result:?}"
-                    );
+                    assert_eq!(result.status, LpStatus::Infeasible, "{method:?}: {result:?}");
                 }
             }
         }
@@ -2940,18 +2849,8 @@ mod tests {
             ..Default::default()
         };
         let crash = solve_primal_lp(&lp, &opts);
-        let slack = solve_attempt(
-            &lp,
-            &opts,
-            true,
-            0,
-            SimplexProfile::default(),
-            Instant::now(),
-        );
-        assert_eq!(
-            (crash.status, slack.status),
-            (LpStatus::Optimal, LpStatus::Optimal)
-        );
+        let slack = solve_attempt(&lp, &opts, true, 0, SimplexProfile::default(), Instant::now());
+        assert_eq!((crash.status, slack.status), (LpStatus::Optimal, LpStatus::Optimal));
         assert_eq!((crash.iterations, slack.iterations), (0, m));
         assert_eq!(crash.col_value, slack.col_value);
         assert_eq!(crash.objective, m as f64);
@@ -2972,16 +2871,7 @@ mod tests {
                 rhs[row(c)] = 1.;
             }
         }
-        let lp = make_lp(
-            m,
-            m,
-            vec![1.; m],
-            vec![0.; m],
-            vec![INF; m],
-            rhs.clone(),
-            rhs,
-            &entries,
-        );
+        let lp = make_lp(m, m, vec![1.; m], vec![0.; m], vec![INF; m], rhs.clone(), rhs, &entries);
         let opts = DualSimplexOptions {
             method: SimplexMethod::Dual,
             max_iter: 1,
@@ -3019,10 +2909,7 @@ mod tests {
                 nonbasic_move: vec![1; m],
             };
             let (result, _) = solve(&lp, &mut start, &opts, None);
-            assert_eq!(
-                (result.status, result.iterations),
-                (LpStatus::MaxIterations, 1)
-            );
+            assert_eq!((result.status, result.iterations), (LpStatus::MaxIterations, 1));
         }
     }
 
@@ -3064,10 +2951,7 @@ mod tests {
             ..opts
         };
         let result = solve_lp(&lp, &one_pivot);
-        assert_eq!(
-            (result.status, result.iterations),
-            (LpStatus::MaxIterations, 1)
-        );
+        assert_eq!((result.status, result.iterations), (LpStatus::MaxIterations, 1));
         assert_eq!(result.profile.refactor_count, 2);
         assert!(result.primal_residual <= 1.);
 
@@ -3100,19 +2984,9 @@ mod tests {
             Bounds::new(-1., -1.),
             Bounds::new(-3., -3.),
         ];
-        let pivots = triangular_crash(
-            &matrix,
-            &bounds,
-            &[0.; 8],
-            &[0., 0., 0., 0., 1.],
-            1e-7,
-            false,
-            false,
-        );
-        assert_eq!(
-            pivots.iter().map(|p| (p.row, p.column)).collect::<Vec<_>>(),
-            [(1, 0), (0, 1)]
-        );
+        let pivots =
+            triangular_crash(&matrix, &bounds, &[0.; 8], &[0., 0., 0., 0., 1.], 1e-7, false, false);
+        assert_eq!(pivots.iter().map(|p| (p.row, p.column)).collect::<Vec<_>>(), [(1, 0), (0, 1)]);
         assert_eq!((pivots[1].slack_move, pivots[1].slack_bound), (-1, -4.0));
     }
 
@@ -3139,10 +3013,7 @@ mod tests {
             None
         ));
         assert_eq!((base, nonbase, inverse), ([2, 3], [0, 1], [0, 1, -1, -1]));
-        assert_eq!(
-            factor.build(&matrix, &mut base, &mut nonbase, &mut inverse),
-            Ok(0)
-        );
+        assert_eq!(factor.build(&matrix, &mut base, &mut nonbase, &mut inverse), Ok(0));
         let natural = triangular_crash(
             &matrix,
             &[
@@ -3167,16 +3038,8 @@ mod tests {
         entries.extend((1..m).map(|r| (r, r - 1, -2.0)));
         let mut rhs = vec![-1.0; m];
         rhs[0] = 1.0;
-        let lp = make_lp(
-            m,
-            m,
-            vec![0.0; m],
-            vec![0.0; m],
-            vec![INF; m],
-            rhs.clone(),
-            rhs,
-            &entries,
-        );
+        let lp =
+            make_lp(m, m, vec![0.0; m], vec![0.0; m], vec![INF; m], rhs.clone(), rhs, &entries);
         let opts = DualSimplexOptions {
             enable_scaling: false,
             max_iter: 0,
@@ -3304,9 +3167,7 @@ mod tests {
         // z_r. All but the last row already bind at the crossover vertex.
         let m = 32;
         let n = 2 * m + 1;
-        let scale: Vec<_> = (0..m)
-            .map(|r| if r % 2 == 0 { 64.0 } else { 0.0625 })
-            .collect();
+        let scale: Vec<_> = (0..m).map(|r| if r % 2 == 0 { 64.0 } else { 0.0625 }).collect();
         let entries: Vec<_> = (0..2 * m).map(|j| (j % m, j, scale[j % m])).collect();
         let mut lp = make_lp(
             m,
@@ -3343,10 +3204,7 @@ mod tests {
             // Reusing the returned optimum must require no further exchanges.
             for pivots in [1, 0] {
                 let (result, y) = solve_primal_from_basis(&lp, &mut basis, &opts, None);
-                assert_eq!(
-                    (result.status, result.iterations),
-                    (LpStatus::Optimal, pivots)
-                );
+                assert_eq!((result.status, result.iterations), (LpStatus::Optimal, pivots));
                 assert_eq!(result.objective, -4.0 * m as f64);
                 assert_eq!((result.primal_residual, result.dual_residual), (0.0, 0.0));
                 assert_eq!(result.col_value[n - 1], 7.0);
@@ -3415,10 +3273,7 @@ mod tests {
             nonbasic_move: vec![1, 1],
         };
         let (result, y) = solve_primal_from_basis(&lp, &mut basis, &Default::default(), None);
-        assert_eq!(
-            (result.status, result.iterations, y),
-            (LpStatus::NumericalError, 0, None)
-        );
+        assert_eq!((result.status, result.iterations, y), (LpStatus::NumericalError, 0, None));
         assert_eq!(result.dual_residual, 4e-7);
         assert_eq!(basis.base_index, [2, 3]);
     }
@@ -3693,9 +3548,8 @@ mod tests {
         // Each row has 0 <= 2x + z <= 1. Flipping x or z alone is
         // blocked. Flipping both moves the basic slack from 0 to -1.
         let rows = 8;
-        let entries: Vec<_> = (0..rows)
-            .flat_map(|r| [(r, 2 * r, 2.0), (r, 2 * r + 1, 1.0)])
-            .collect();
+        let entries: Vec<_> =
+            (0..rows).flat_map(|r| [(r, 2 * r, 2.0), (r, 2 * r + 1, 1.0)]).collect();
         let lp = make_lp(
             rows,
             2 * rows,
@@ -3747,10 +3601,7 @@ mod tests {
             ..opts
         };
         let (partial, y) = solve_primal_with_dual(&lp, &limited);
-        assert_eq!(
-            (partial.status, partial.iterations, y),
-            (LpStatus::MaxIterations, 2, None)
-        );
+        assert_eq!((partial.status, partial.iterations, y), (LpStatus::MaxIterations, 2, None));
         assert_eq!(partial.objective, -2.0);
         assert_eq!(partial.primal_residual, 0.0);
     }
@@ -3882,9 +3733,7 @@ mod tests {
         let lp = make_lp(
             m,
             n,
-            (0..n)
-                .map(|c| if c % 3 == 0 { -1.0 } else { 0.5 })
-                .collect(),
+            (0..n).map(|c| if c % 3 == 0 { -1.0 } else { 0.5 }).collect(),
             vec![0.0; n],
             vec![5.0; n],
             row_lb,
@@ -3941,18 +3790,8 @@ mod tests {
             method: SimplexMethod::Primal,
             ..Default::default()
         };
-        let scaled = solve_attempt(
-            &lp,
-            &opts,
-            false,
-            0,
-            SimplexProfile::default(),
-            Instant::now(),
-        );
-        assert_eq!(
-            (scaled.status, scaled.iterations),
-            (LpStatus::NumericalError, 1)
-        );
+        let scaled = solve_attempt(&lp, &opts, false, 0, SimplexProfile::default(), Instant::now());
+        assert_eq!((scaled.status, scaled.iterations), (LpStatus::NumericalError, 1));
         // Initial slacks, fresh LU after the first pivot, then stronger Markowitz.
         assert_eq!(scaled.profile.refactor_count, 3);
         let result = solve_lp(&lp, &opts);
@@ -3965,15 +3804,9 @@ mod tests {
         assert_eq!(y.unwrap(), [-1.0 / small, 0.0, -2.0]);
         opts.max_iter = 2;
         let limited = solve_lp(&lp, &opts);
-        assert_eq!(
-            (limited.status, limited.iterations),
-            (LpStatus::MaxIterations, 2)
-        );
+        assert_eq!((limited.status, limited.iterations), (LpStatus::MaxIterations, 2));
         let (native, y) = solve_primal_with_dual(&lp, &opts);
-        assert_eq!(
-            (native.status, native.iterations, y),
-            (LpStatus::MaxIterations, 2, None)
-        );
+        assert_eq!((native.status, native.iterations, y), (LpStatus::MaxIterations, 2, None));
     }
 
     #[test]
@@ -4032,21 +3865,9 @@ mod tests {
         let (result, y) = solve_primal_from_basis(&lp, &mut basis, &opts, None);
         assert_eq!((result.status, result.iterations), (LpStatus::Optimal, 1));
         assert_eq!(result.col_value, vec![0.; n]);
-        assert_eq!(
-            (
-                result.objective,
-                result.primal_residual,
-                result.dual_residual
-            ),
-            (0., 0., 0.)
-        );
+        assert_eq!((result.objective, result.primal_residual, result.dual_residual), (0., 0., 0.));
         assert_eq!(y.unwrap()[n], -1.0);
-        assert_eq!(
-            solve_primal_from_basis(&lp, &mut basis, &opts, None)
-                .0
-                .iterations,
-            0
-        );
+        assert_eq!(solve_primal_from_basis(&lp, &mut basis, &opts, None).0.iterations, 0);
     }
 
     #[test]
@@ -4070,11 +3891,7 @@ mod tests {
         assert_eq!(result.iterations, n);
         assert_eq!(result.col_value, vec![0.0; n]);
         assert_eq!(
-            (
-                result.objective,
-                result.primal_residual,
-                result.dual_residual
-            ),
+            (result.objective, result.primal_residual, result.dual_residual),
             (0.0, 0.0, 0.0)
         );
 
@@ -4085,10 +3902,7 @@ mod tests {
             ..Default::default()
         };
         let limited = solve_primal_lp(&lp, &opts);
-        assert_eq!(
-            (limited.status, limited.iterations),
-            (LpStatus::MaxIterations, 20)
-        );
+        assert_eq!((limited.status, limited.iterations), (LpStatus::MaxIterations, 20));
         assert_eq!(limited.col_value, vec![0.0; n]);
         assert_eq!((limited.objective, limited.primal_residual), (0.0, 0.0));
     }
@@ -4188,10 +4002,7 @@ mod tests {
         assert_eq!(result.col_value, vec![0.; n]);
         assert!(prices.is_some());
         let (polished, _) = solve_primal_from_basis(&lp, &mut basis, &opts, None);
-        assert_eq!(
-            (polished.status, polished.iterations),
-            (LpStatus::Optimal, 0)
-        );
+        assert_eq!((polished.status, polished.iterations), (LpStatus::Optimal, 0));
     }
 
     #[test]
@@ -4204,16 +4015,7 @@ mod tests {
         cost[n - 1] = 0.;
         let mut row_upper = vec![INF; n];
         row_upper[n - 1] = 3.;
-        let lp = make_lp(
-            n,
-            n,
-            cost,
-            vec![0.; n],
-            vec![3.; n],
-            vec![3.; n],
-            row_upper,
-            &entries,
-        );
+        let lp = make_lp(n, n, cost, vec![0.; n], vec![3.; n], vec![3.; n], row_upper, &entries);
         let mut basis = WarmBasis {
             num_row: n,
             base_index: (n..2 * n).collect(),
@@ -4227,11 +4029,7 @@ mod tests {
         assert_eq!(result.col_value, vec![3.; n]);
         assert_eq!((result.primal_residual, result.dual_residual), (0., 0.));
         assert!(y.is_some());
-        let slot = basis
-            .nonbase_index
-            .iter()
-            .position(|&j| j == n - 1)
-            .unwrap();
+        let slot = basis.nonbase_index.iter().position(|&j| j == n - 1).unwrap();
         assert_eq!(basis.nonbasic_move[slot], -1);
     }
 
@@ -4266,12 +4064,7 @@ mod tests {
             column.index[..column.count].reverse();
         }
         assert_eq!(
-            bland_entering(
-                &[-1, 2, 1, 0],
-                &[-9.0, -5.0, 3.0],
-                &[1, 1, NONBASIC_MOVE_FREE],
-                1e-7
-            ),
+            bland_entering(&[-1, 2, 1, 0], &[-9.0, -5.0, 3.0], &[1, 1, NONBASIC_MOVE_FREE], 1e-7),
             Some((2, -1.0))
         );
     }
@@ -4377,10 +4170,7 @@ mod tests {
                 );
                 assert_eq!(dual.map(f64::to_bits), expected_dual.map(f64::to_bits));
                 if valid {
-                    assert_eq!(
-                        weights.map(f64::to_bits),
-                        expected_weights.map(f64::to_bits)
-                    );
+                    assert_eq!(weights.map(f64::to_bits), expected_weights.map(f64::to_bits));
                 }
             }
         }
@@ -4423,10 +4213,7 @@ mod tests {
         let mut weights = vec![1.0; n];
         let mut dual = vec![0.0; n];
         dual[n - 1] = -8.0;
-        assert_eq!(
-            pricing.choose(&dual, &moves, &weights, 1e-7),
-            Some((n - 1, 1.0))
-        );
+        assert_eq!(pricing.choose(&dual, &moves, &weights, 1e-7), Some((n - 1, 1.0)));
 
         // A pivot can replace a cached slot with a fixed leaving variable.
         // The last group also contains a free column moving down from zero.
@@ -4435,10 +4222,7 @@ mod tests {
         moves[n - 1] = 0;
         moves[n - 2] = NONBASIC_MOVE_FREE;
         dual[n - 2] = 4.0;
-        assert_eq!(
-            pricing.choose(&dual, &moves, &weights, 1e-7),
-            Some((n - 2, -1.0))
-        );
+        assert_eq!(pricing.choose(&dual, &moves, &weights, 1e-7), Some((n - 2, -1.0)));
 
         // The cached free column still improves, but now has lower merit
         // than a smaller raw violation in the next group to be scanned.
@@ -4446,20 +4230,14 @@ mod tests {
         pricing.changed(1);
         weights[n - 2] = 64.0;
         dual[1] = -2.0;
-        assert_eq!(
-            pricing.choose(&dual, &moves, &weights, 1e-7),
-            Some((1, 1.0))
-        );
+        assert_eq!(pricing.choose(&dual, &moves, &weights, 1e-7), Some((1, 1.0)));
         dual.fill(0.0);
         pricing.invalidate_all();
         assert_eq!(pricing.choose(&dual, &moves, &weights, 1e-7), None);
         dual[n / 2] = -5e-8;
         pricing.changed(n / 2);
         assert_eq!(pricing.choose(&dual, &moves, &weights, 1e-7), None);
-        assert_eq!(
-            pricing.choose(&dual, &moves, &weights, 1e-9),
-            Some((n / 2, 1.0))
-        );
+        assert_eq!(pricing.choose(&dual, &moves, &weights, 1e-9), Some((n / 2, 1.0)));
     }
 
     #[test]
@@ -4474,10 +4252,7 @@ mod tests {
         let slot = n / 2;
         costs[slot] = -1.0;
         pricing.changed(slot);
-        assert_eq!(
-            pricing.choose(&costs, &moves, &weights, 1e-7),
-            Some((slot, 1.0))
-        );
+        assert_eq!(pricing.choose(&costs, &moves, &weights, 1e-7), Some((slot, 1.0)));
         assert_eq!(pricing.examined_slots - n, 1);
         costs[slot] = 0.0;
         pricing.changed(slot);
@@ -4738,10 +4513,7 @@ mod tests {
                 )
             };
             assert!(matches!(check(1.5), PrimalRatioResult::Flip));
-            assert!(matches!(
-                check(0.5),
-                PrimalRatioResult::Pivot { row: 0, .. }
-            ));
+            assert!(matches!(check(0.5), PrimalRatioResult::Pivot { row: 0, .. }));
         }
     }
 
@@ -4780,16 +4552,7 @@ mod tests {
         }
         let row_lb = vec![-INF; m];
         let row_ub = vec![20.0; m];
-        let lp = make_lp(
-            m,
-            n,
-            col_cost,
-            vec![0.0; n],
-            col_ub,
-            row_lb,
-            row_ub,
-            &triplets,
-        );
+        let lp = make_lp(m, n, col_cost, vec![0.0; n], col_ub, row_lb, row_ub, &triplets);
         assert_matches_dual(&lp);
     }
 
@@ -4900,9 +4663,7 @@ mod tests {
         let mut row_ub = vec![0.0; total_rows];
         row_lb[n] = 1.0;
         row_ub[n] = 1.0;
-        let lp = make_lp(
-            total_rows, total_cols, costs, col_lb, col_ub, row_lb, row_ub, &entries,
-        );
+        let lp = make_lp(total_rows, total_cols, costs, col_lb, col_ub, row_lb, row_ub, &entries);
         let mut basis = WarmBasis {
             num_row: total_rows,
             base_index: (total_cols..total_cols + total_rows).collect(),

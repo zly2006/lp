@@ -203,10 +203,7 @@ pub struct BarrierOnlyOutcome {
 pub fn solve_barrier_only(orig: &LpModel, opts: &BarrierOnlyOptions) -> Option<BarrierOnlyOutcome> {
     let now = Instant::now();
     if opts.deadline.is_some_and(|dl| now >= dl)
-        || opts
-            .cancel
-            .as_ref()
-            .is_some_and(|f| f.load(Ordering::Relaxed))
+        || opts.cancel.as_ref().is_some_and(|f| f.load(Ordering::Relaxed))
     {
         return None;
     }
@@ -221,12 +218,7 @@ pub fn solve_barrier_only(orig: &LpModel, opts: &BarrierOnlyOptions) -> Option<B
             PresolveStatus::EmptyOptimal => {
                 let x = p.postsolve.recover_primal(&[]);
                 let primal_obj = orig.obj_offset
-                    + orig
-                        .col_cost
-                        .iter()
-                        .zip(&x)
-                        .map(|(&c, &v)| c * v)
-                        .sum::<f64>();
+                    + orig.col_cost.iter().zip(&x).map(|(&c, &v)| c * v).sum::<f64>();
                 let y = vec![0.0; orig.num_row];
                 let cert = p.reduced_model.obj_offset;
                 return Some(BarrierOnlyOutcome {
@@ -308,13 +300,8 @@ pub fn solve_barrier_only(orig: &LpModel, opts: &BarrierOnlyOptions) -> Option<B
         }
         None => (x_red.to_vec(), y_red.to_vec(), cert_red),
     };
-    let primal_obj = orig.obj_offset
-        + orig
-            .col_cost
-            .iter()
-            .zip(&col_value)
-            .map(|(&c, &v)| c * v)
-            .sum::<f64>();
+    let primal_obj =
+        orig.obj_offset + orig.col_cost.iter().zip(&col_value).map(|(&c, &v)| c * v).sum::<f64>();
     Some(BarrierOnlyOutcome {
         status: exit.status,
         col_value,
@@ -371,17 +358,11 @@ impl AutoPlan {
     ) -> Self {
         let dim = rows.saturating_add(cols);
         let simplex_bytes = estimate_simplex_bytes(rows, cols, nnz);
-        let reserve_bytes = dim
-            .saturating_add(1)
-            .saturating_mul(768)
-            .saturating_add(nnz.saturating_mul(32));
-        let prepare_bytes = dim
-            .saturating_add(1)
-            .saturating_mul(256)
-            .saturating_add(nnz.saturating_mul(32));
-        let crossover_bytes = dim
-            .saturating_mul(240)
-            .saturating_add(nnz.saturating_mul(64));
+        let reserve_bytes =
+            dim.saturating_add(1).saturating_mul(768).saturating_add(nnz.saturating_mul(32));
+        let prepare_bytes =
+            dim.saturating_add(1).saturating_mul(256).saturating_add(nnz.saturating_mul(32));
+        let crossover_bytes = dim.saturating_mul(240).saturating_add(nnz.saturating_mul(64));
         let ipm_bytes = reserve_bytes.saturating_add(prepare_bytes.max(crossover_bytes));
         let ipm_admitted = ipm_bytes != usize::MAX && ipm_bytes <= budget;
         let simplex = if rows != 0 && cols >= 2_000 && cols >= rows.saturating_mul(4) {
@@ -475,10 +456,7 @@ impl SolveAttempt {
     fn from_ipm(result: SolveResult, report: IpmReport) -> Self {
         Self {
             result,
-            dual: report
-                .basic_solution
-                .map(|b| b.row_dual)
-                .or(report.fallback_row_dual),
+            dual: report.basic_solution.map(|b| b.row_dual).or(report.fallback_row_dual),
             ipm_memory_limit: report.memory_limit,
         }
     }
@@ -500,10 +478,7 @@ fn log_ipm_report(report: &IpmReport) {
         report.crossover_time.as_secs_f64(),
         report.fallback_time.unwrap_or_default().as_secs_f64(),
         usize::from(report.fallback_time.is_some()),
-        report
-            .fallback_reason
-            .as_ref()
-            .map_or(String::new(), |r| format!(" ({r})"))
+        report.fallback_reason.as_ref().map_or(String::new(), |r| format!(" ({r})"))
     );
 }
 
@@ -726,9 +701,7 @@ fn solve_auto_parallel(
     }
     let ill_scaled = is_badly_scaled_lp(lp);
     let par_plan = {
-        let guard = global_lp_portfolio()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = global_lp_portfolio().lock().unwrap_or_else(|e| e.into_inner());
         plan_parallel_portfolio(&guard, threads, ctl.max_bytes, lp.num_row, plan, ill_scaled)
     };
     let simplex_budget = par_plan.simplex_budget;
@@ -904,15 +877,8 @@ fn solve_auto_parallel(
     });
 
     {
-        let mut guard = global_lp_portfolio()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.record_round(
-            par_plan.round,
-            &launched_arms,
-            &[],
-            win_arm.map(|a| (a, 1.0)),
-        );
+        let mut guard = global_lp_portfolio().lock().unwrap_or_else(|e| e.into_inner());
+        guard.record_round(par_plan.round, &launched_arms, &[], win_arm.map(|a| (a, 1.0)));
     }
 
     if outcome.result.status == LpStatus::NumericalError
@@ -954,10 +920,7 @@ fn solve_auto(
         let pivot_limit = plan.observation_pivots(opts, ctl);
         local.max_iter = pivot_limit.unwrap_or(opts.max_iter);
         if let Some(cap) = pivot_limit {
-            println!(
-                "Auto: observe={} pivot_limit={cap}",
-                simplex_label(local.method)
-            );
+            println!("Auto: observe={} pivot_limit={cap}", simplex_label(local.method));
         }
         let deadline = opts.deadline.into_iter().chain(ctl.deadline).min();
         let watch_stall = deadline.map_or(pivot_limit.is_some(), |end| {
@@ -1039,10 +1002,7 @@ fn solve_auto(
         used = used.saturating_add(res.iterations);
         local.max_iter -= res.iterations;
         local.method = alternate(local.method);
-        println!(
-            "Auto: fallback={} reason=simplex-numerical",
-            simplex_label(local.method)
-        );
+        println!("Auto: fallback={} reason=simplex-numerical", simplex_label(local.method));
         drop((res, dual));
         (res, dual) = solve_simplex_with_dual(lp, &local, ctl);
     }
@@ -1317,8 +1277,7 @@ fn solve_probed_dualized(
             .map(|b| b.row_dual)
             .or_else(|| report.fallback_row_dual.take())
         && let Some((x, y, obj)) =
-            plan.dualized
-                .recover_primal_dual(&res.col_value, &pi_d, res.objective)
+            plan.dualized.recover_primal_dual(&res.col_value, &pi_d, res.objective)
     {
         res.col_value = x;
         res.objective = obj;
@@ -1493,9 +1452,7 @@ fn try_auto_barrier(
     if ctl.is_stopped() {
         return (terminal_result(LpStatus::TimeLimit), IpmReport::default());
     }
-    let remaining = ctl
-        .deadline
-        .map(|end| end.saturating_duration_since(Instant::now()));
+    let remaining = ctl.deadline.map(|end| end.saturating_duration_since(Instant::now()));
 
     // Fast-path dualization for overwhelmingly tall-and-skinny LPs (e.g. support10 105k x 9k):
     // probing the huge primal KKT first wastes seconds and often trips `barrier_work_fits`
@@ -1505,12 +1462,7 @@ fn try_auto_barrier(
         && lp.num_row >= 4 * lp.num_col.max(1)
         && let Some(d_plan) =
             probe_dualize_candidate(lp, None, &opts, ctl, scaling, (3, 10), "Dualize(fast)")
-        && barrier_work_fits(
-            &d_plan.probed.summary,
-            opts.max_iter,
-            ctl.threads,
-            remaining,
-        )
+        && barrier_work_fits(&d_plan.probed.summary, opts.max_iter, ctl.threads, remaining)
     {
         preprobed_dual = Some(d_plan);
     }
@@ -1538,9 +1490,7 @@ fn try_auto_barrier(
                     .map_err(|e| ("KKT analysis", e))
             })
     };
-    let remaining = ctl
-        .deadline
-        .map(|end| end.saturating_duration_since(Instant::now()));
+    let remaining = ctl.deadline.map(|end| end.saturating_duration_since(Instant::now()));
 
     // Even when the primal KKT exceeds `barrier_work_fits` (or fails), still try
     // dualization on eligible tall models before bailing out to Simplex.
@@ -1552,12 +1502,7 @@ fn try_auto_barrier(
         )
         && let Some(d_plan) =
             probe_dualize_candidate(lp, None, &opts, ctl, scaling, (3, 10), "Dualize(fallback)")
-        && barrier_work_fits(
-            &d_plan.probed.summary,
-            opts.max_iter,
-            ctl.threads,
-            remaining,
-        )
+        && barrier_work_fits(&d_plan.probed.summary, opts.max_iter, ctl.threads, remaining)
     {
         preprobed_dual = Some(d_plan);
     }
@@ -1611,18 +1556,15 @@ fn try_auto_barrier(
                 ),
                 false,
             )),
-            Err((phase, err)) => Err((
-                format!("{phase}: {err:?}"),
-                matches!(err, KktError::MemoryBudget { .. }),
-            )),
+            Err((phase, err)) => {
+                Err((format!("{phase}: {err:?}"), matches!(err, KktError::MemoryBudget { .. })))
+            }
         }
     };
 
     let (reason, memory_limit) = match admitted {
         Ok((primal_plan, dual_plan, eff_price, eff_aug)) => {
-            let rem_now = ctl
-                .deadline
-                .map(|end| end.saturating_duration_since(Instant::now()));
+            let rem_now = ctl.deadline.map(|end| end.saturating_duration_since(Instant::now()));
             let (ipm_price, simplex_price, trial_budget) = simplex_trial_budget_from_prices(
                 lp.num_row,
                 lp.num_col,
@@ -1764,10 +1706,7 @@ fn tolerances(opts: &DualSimplexOptions) -> Tolerances {
 pub type WorkResult = (SolveResult, f64);
 
 pub fn is_terminal(res: &SolveResult) -> bool {
-    matches!(
-        res.status,
-        LpStatus::Optimal | LpStatus::Infeasible | LpStatus::Unbounded
-    )
+    matches!(res.status, LpStatus::Optimal | LpStatus::Infeasible | LpStatus::Unbounded)
 }
 
 pub fn dispatch(
@@ -1784,10 +1723,7 @@ pub fn dispatch_with_threads(
     threads: usize,
     work: impl Fn(Method, &Control<'_>) -> WorkResult + Sync,
 ) -> WorkResult {
-    dispatch_controlled(method, deadline, threads, None, None, |m, c| {
-        (work(m, c), ())
-    })
-    .0
+    dispatch_controlled(method, deadline, threads, None, None, |m, c| (work(m, c), ())).0
 }
 
 fn dispatch_controlled<T: Send>(
@@ -1812,9 +1748,8 @@ fn dispatch_controlled<T: Send>(
             },
         );
     }
-    let cancel = Arc::new(AtomicBool::new(
-        external_cancel.is_some_and(|f| f.load(Ordering::Relaxed)),
-    ));
+    let cancel =
+        Arc::new(AtomicBool::new(external_cancel.is_some_and(|f| f.load(Ordering::Relaxed))));
     let worker_budget = max_bytes / 2;
     let ipm_threads = if threads > 1 { threads - 1 } else { 1 };
     thread::scope(|scope| {
@@ -1845,10 +1780,7 @@ fn dispatch_controlled<T: Send>(
                 cancel.store(true, Ordering::Release);
                 return result;
             }
-            if failure
-                .as_ref()
-                .is_none_or(|old| old.0.0.status == LpStatus::NumericalError)
-            {
+            if failure.as_ref().is_none_or(|old| old.0.0.status == LpStatus::NumericalError) {
                 failure = Some(result);
             }
         }
@@ -1861,9 +1793,7 @@ pub fn parse_threads(value: Option<&str>) -> Result<usize, &'static str> {
         .ok_or("--threads requires a positive integer")?
         .parse()
         .map_err(|_| "--threads requires a positive integer")?;
-    (threads > 0)
-        .then_some(threads)
-        .ok_or("--threads must be at least 1")
+    (threads > 0).then_some(threads).ok_or("--threads must be at least 1")
 }
 
 pub fn parse_deadline(value: Option<&str>, now: Instant) -> Result<Instant, &'static str> {
@@ -1888,9 +1818,7 @@ pub fn iteration_limit(explicit: Option<usize>, time_limit: Option<Duration>) ->
 
 pub fn presolve_deadline(deadline: Option<Instant>, now: Instant) -> Instant {
     let cap = deadline.map_or(Duration::from_secs(20), |dl| {
-        dl.saturating_duration_since(now)
-            .mul_f64(0.15)
-            .min(Duration::from_secs(20))
+        dl.saturating_duration_since(now).mul_f64(0.15).min(Duration::from_secs(20))
     });
     now + cap
 }
@@ -1968,13 +1896,7 @@ fn rejected_residuals(
             lp.row_ub[r]
         };
         if y[r] != 0.0 {
-            dual = dual.max(support_err(
-                "row",
-                r,
-                y[r],
-                side,
-                row.bound_violation(side, side),
-            ));
+            dual = dual.max(support_err("row", r, y[r], side, row.bound_violation(side, side)));
         }
     }
     format!(
@@ -2008,9 +1930,7 @@ fn finish_postsolve_controlled(
         && res.col_value.len() == pre.reduced_model.num_col
     {
         let x = pre.postsolve.recover_primal(&res.col_value);
-        let (y, z) = pre
-            .postsolve
-            .recover_dual(&pre.reduced_model, &res.col_value, &y);
+        let (y, z) = pre.postsolve.recover_dual(&pre.reduced_model, &res.col_value, &y);
         match verify_primal_dual(orig, &x, &y, &z, res.objective, &tolerances(opts)) {
             Ok((obj, primal, dual)) => {
                 res.col_value = x;
@@ -2069,12 +1989,7 @@ pub fn solve_model_with_method_and_threads(
     threads: usize,
 ) -> (SolveResult, Option<PresolveStats>, f64, f64) {
     let out = solve_model_controlled(orig, opts, enable_presolve, method, threads, None, None);
-    (
-        out.result,
-        out.presolve_stats,
-        out.presolve_secs,
-        out.postsolve_secs,
-    )
+    (out.result, out.presolve_stats, out.presolve_secs, out.postsolve_secs)
 }
 
 fn solve_model_controlled(
@@ -2105,44 +2020,27 @@ fn solve_model_controlled(
         }
     };
     if !enable_presolve {
-        let ((res, _), dual) = dispatch_controlled(
-            method,
-            opts.deadline,
-            threads,
-            cancel,
-            max_bytes,
-            |w, ctl| {
+        let ((res, _), dual) =
+            dispatch_controlled(method, opts.deadline, threads, cancel, max_bytes, |w, ctl| {
                 let att = solve_once(orig, opts, w, ctl, "original");
                 ((att.result, 0.0), att.dual)
-            },
-        );
+            });
         return build_outcome(res, dual, None, 0.0, 0.0);
     }
     let start = Instant::now();
     let pre = presolve_with_deadline(orig, Some(presolve_deadline(opts.deadline, start)));
     let pre_secs = start.elapsed().as_secs_f64();
     let Some(pre) = pre else {
-        let ((res, _), dual) = dispatch_controlled(
-            method,
-            opts.deadline,
-            threads,
-            cancel,
-            max_bytes,
-            |w, ctl| {
+        let ((res, _), dual) =
+            dispatch_controlled(method, opts.deadline, threads, cancel, max_bytes, |w, ctl| {
                 let att = solve_once(orig, opts, w, ctl, "original");
                 ((att.result, 0.0), att.dual)
-            },
-        );
+            });
         return build_outcome(res, dual, None, pre_secs, 0.0);
     };
     let ((res, post_secs), dual) = match pre.status {
-        PresolveStatus::Infeasible | PresolveStatus::Unbounded => dispatch_controlled(
-            method,
-            opts.deadline,
-            threads,
-            cancel,
-            max_bytes,
-            |w, ctl| {
+        PresolveStatus::Infeasible | PresolveStatus::Unbounded => {
+            dispatch_controlled(method, opts.deadline, threads, cancel, max_bytes, |w, ctl| {
                 let fallback = Instant::now();
                 let att = solve_once(orig, opts, w, ctl, "original");
                 eprintln!(
@@ -2151,15 +2049,10 @@ fn solve_model_controlled(
                     pre.status
                 );
                 ((att.result, 0.0), att.dual)
-            },
-        ),
-        PresolveStatus::EmptyOptimal | PresolveStatus::Reduced => dispatch_controlled(
-            method,
-            opts.deadline,
-            threads,
-            cancel,
-            max_bytes,
-            |w, ctl| {
+            })
+        }
+        PresolveStatus::EmptyOptimal | PresolveStatus::Reduced => {
+            dispatch_controlled(method, opts.deadline, threads, cancel, max_bytes, |w, ctl| {
                 let attempt = if pre.status == PresolveStatus::EmptyOptimal {
                     if w == Method::Auto {
                         println!("Auto: route=Presolve ipm_admission=unneeded");
@@ -2171,8 +2064,8 @@ fn solve_model_controlled(
                     solve_once(&pre.reduced_model, opts, w, ctl, "reduced")
                 };
                 finish_postsolve_controlled(orig, &pre, attempt, opts, w, ctl)
-            },
-        ),
+            })
+        }
     };
     build_outcome(res, dual, Some(pre.stats), pre_secs, post_secs)
 }
@@ -2300,18 +2193,9 @@ mod tests {
         assert_eq!(default_budget_for_host_ram(Some(2048 * GIB)), 64 * GIB);
 
         // Env overrides: ZLP_MEMORY_BUDGET_BYTES wins over ZLP_MEMORY_LIMIT_MB.
-        assert_eq!(
-            parse_memory_budget_override(Some("42949672960"), Some("1024")),
-            Some(40 * GIB)
-        );
-        assert_eq!(
-            parse_memory_budget_override(None, Some("32768")),
-            Some(32 * GIB)
-        );
-        assert_eq!(
-            parse_memory_budget_override(Some("0"), Some("invalid")),
-            None
-        );
+        assert_eq!(parse_memory_budget_override(Some("42949672960"), Some("1024")), Some(40 * GIB));
+        assert_eq!(parse_memory_budget_override(None, Some("32768")), Some(32 * GIB));
+        assert_eq!(parse_memory_budget_override(Some("0"), Some("invalid")), None);
 
         // On a 768 GiB HPC node (48 GiB/worker), Dual2_5000 / dlr2 / thk_48 are
         // all admitted to Simplex instead of failing immediately with NumericalError.
@@ -2410,11 +2294,7 @@ mod tests {
             ..ctl
         };
         let (_, report) = try_auto_barrier(&lp, &DualSimplexOptions::default(), opts, &ctl, true);
-        assert_eq!(
-            report.barrier_status,
-            Some(BarrierStatus::MaxIterations),
-            "{report:?}"
-        );
+        assert_eq!(report.barrier_status, Some(BarrierStatus::MaxIterations), "{report:?}");
         assert_eq!(report.barrier_iterations, 1);
     }
 
@@ -2429,37 +2309,12 @@ mod tests {
             estimated_bytes: 663_594_579,
             dense_cols: 0,
         };
-        assert!(barrier_work_fits(
-            &probe,
-            200,
-            1,
-            Some(Duration::from_secs(1500))
-        ));
-        assert!(barrier_work_fits(
-            &probe,
-            200,
-            1,
-            Some(Duration::from_secs(120))
-        ));
-        assert!(!barrier_work_fits(
-            &probe,
-            200,
-            1,
-            Some(Duration::from_secs(60))
-        ));
-        assert!(barrier_work_fits(
-            &probe,
-            1,
-            1,
-            Some(Duration::from_secs(120))
-        ));
+        assert!(barrier_work_fits(&probe, 200, 1, Some(Duration::from_secs(1500))));
+        assert!(barrier_work_fits(&probe, 200, 1, Some(Duration::from_secs(120))));
+        assert!(!barrier_work_fits(&probe, 200, 1, Some(Duration::from_secs(60))));
+        assert!(barrier_work_fits(&probe, 1, 1, Some(Duration::from_secs(120))));
         // With 4 threads, supernodal throughput scales up so supportcase10 fits in 120s.
-        assert!(barrier_work_fits(
-            &probe,
-            200,
-            4,
-            Some(Duration::from_secs(120))
-        ));
+        assert!(barrier_work_fits(&probe, 200, 4, Some(Duration::from_secs(120))));
     }
 
     #[test]
@@ -2479,22 +2334,10 @@ mod tests {
                 max_bytes: grant,
                 ..ctl
             };
-            let (res, report) = try_auto_barrier(
-                &lp,
-                &DualSimplexOptions::default(),
-                opts.clone(),
-                &ctl,
-                true,
-            );
+            let (res, report) =
+                try_auto_barrier(&lp, &DualSimplexOptions::default(), opts.clone(), &ctl, true);
             assert_eq!((res.status, res.iterations), (LpStatus::NumericalError, 0));
-            assert!(
-                report
-                    .fallback_reason
-                    .as_deref()
-                    .unwrap()
-                    .starts_with(reason),
-                "{report:?}"
-            );
+            assert!(report.fallback_reason.as_deref().unwrap().starts_with(reason), "{report:?}");
             assert_eq!(report.memory_limit, reason.contains("MemoryBudget"));
             assert!(report.barrier_status.is_none() && !report.crossover_attempted);
             assert!(report.fallback_time.is_none());
@@ -2552,10 +2395,7 @@ mod tests {
             ..opts
         };
         let SolveAttempt { result: first, .. } = solve_auto(&lp, &limited, &ctl, &plan);
-        assert_eq!(
-            (first.status, first.iterations),
-            (LpStatus::MaxIterations, cap)
-        );
+        assert_eq!((first.status, first.iterations), (LpStatus::MaxIterations, cap));
 
         let SolveAttempt {
             result: sol, dual, ..
@@ -2580,10 +2420,7 @@ mod tests {
             ..opts
         };
         let (expected, _) = solve_simplex_with_dual(&lp, &alternate_opts, &small_grant);
-        assert_eq!(
-            expected.iterations, 0,
-            "primal crash should solve these diagonal rows"
-        );
+        assert_eq!(expected.iterations, 0, "primal crash should solve these diagonal rows");
         let SolveAttempt {
             result: res, dual, ..
         } = solve_auto(&lp, &opts, &small_grant, &plan);
@@ -2601,10 +2438,7 @@ mod tests {
         plan.simplex = SimplexMethod::Primal;
         plan.reserve_bytes = plan_for_shape(n, n, n, ctl.max_bytes).reserve_bytes;
         let SolveAttempt { result: first, .. } = solve_auto(&lp, &limited, &ctl, &plan);
-        assert_eq!(
-            (first.status, first.iterations),
-            (LpStatus::MaxIterations, cap)
-        );
+        assert_eq!((first.status, first.iterations), (LpStatus::MaxIterations, cap));
         let SolveAttempt {
             result: sol, dual, ..
         } = solve_auto(&lp, &opts, &ctl, &plan);
@@ -2677,10 +2511,7 @@ mod tests {
     fn timed_iteration_default_is_uncapped_and_explicit_limits_win() {
         let tl = Some(Duration::from_secs(1500));
         assert_eq!(iteration_limit(None, tl), usize::MAX);
-        assert_eq!(
-            iteration_limit(None, None),
-            DualSimplexOptions::default().max_iter
-        );
+        assert_eq!(iteration_limit(None, None), DualSimplexOptions::default().max_iter);
         for limit in [0, 7, 300_000] {
             assert_eq!(iteration_limit(Some(limit), tl), limit);
             assert_eq!(iteration_limit(Some(limit), None), limit);
@@ -2780,10 +2611,7 @@ mod tests {
     fn max_objective_is_restored_after_reduced_postsolve() {
         let input = b"OBJSENSE MAX\nROWS\n N OBJ\n L A\n L B\n L C\nCOLUMNS\n X OBJ 1 A 1\n X C 1\n Y OBJ 1 A 1\n Y B 1\n Z OBJ 1 B 1\n Z C 1\nRHS\n R OBJ -3 A 1.5\n R B 1.5 C 1.5\nBOUNDS\n UP B X 1\n UP B Y 1\n UP B Z 1\nENDATA\n";
         let (model, sign) = zlp_io::read_reader_with_sense(input.as_slice()).unwrap();
-        assert_eq!(
-            crate::presolve::presolve(&model).status,
-            PresolveStatus::Reduced
-        );
+        assert_eq!(crate::presolve::presolve(&model).status, PresolveStatus::Reduced);
         for enabled in [false, true] {
             for method in [
                 Method::Auto,
@@ -2852,10 +2680,7 @@ mod tests {
         )
         .unwrap();
         let details = rejected_residuals(&lp, &[2.], &[1.], &[4.], 0., 1e-8);
-        assert_eq!(
-            details,
-            "primal_err=1e0 dual_err=3e0 obj_err=4e0 unsupported_row=0 price=1e0"
-        );
+        assert_eq!(details, "primal_err=1e0 dual_err=3e0 obj_err=4e0 unsupported_row=0 price=1e0");
     }
 
     #[test]
@@ -2908,11 +2733,7 @@ mod tests {
                 let ctl = Control::default();
                 let attempt = if method == Method::Ipm {
                     let (res, report) = solve_ipm(&pre.reduced_model, &opts, &ctl, false);
-                    assert!(
-                        report.fallback_time.is_none(),
-                        "{:?}",
-                        report.fallback_reason
-                    );
+                    assert!(report.fallback_time.is_none(), "{:?}", report.fallback_reason);
                     SolveAttempt::without_ipm((res, Some(report.basic_solution.unwrap().row_dual)))
                 } else {
                     solve_once(&pre.reduced_model, &opts, method, &ctl, "reduced")
@@ -2944,10 +2765,7 @@ mod tests {
         // alone cannot certify the ten units lost in the eliminated block.
         let mps = b"ROWS\n N OBJ\n L TINY\n L A\n L B\n L C\nCOLUMNS\n X OBJ -1e14 TINY 1\n Y OBJ -1e14 TINY 1\n U OBJ -1 A 1\n U C 1\n V OBJ -1 A 1\n V B 1\n W OBJ -1 B 1\n W C 1\nRHS\n R TINY 1e-13 A 1.5\n R B 1.5 C 1.5\nBOUNDS\n UP B U 1\n UP B V 1\n UP B W 1\nENDATA\n";
         let lp = zlp_io::read_reader(mps.as_slice()).unwrap();
-        assert_eq!(
-            crate::presolve::presolve(&lp).status,
-            PresolveStatus::Reduced
-        );
+        assert_eq!(crate::presolve::presolve(&lp).status, PresolveStatus::Reduced);
         for method in [
             Method::Auto,
             Method::Ipm,
@@ -3054,10 +2872,7 @@ mod tests {
                 }
             });
             assert_eq!(res.status, LpStatus::Optimal);
-            assert!(
-                loser_stopped.load(Ordering::Acquire),
-                "loser must be joined before returning"
-            );
+            assert!(loser_stopped.load(Ordering::Acquire), "loser must be joined before returning");
         }
     }
 
@@ -3108,16 +2923,10 @@ mod tests {
             (1000.0, 20.0),
         ] {
             let dl = now + Duration::from_secs_f64(remaining);
-            assert_eq!(
-                presolve_deadline(Some(dl), now),
-                now + Duration::from_secs_f64(expected)
-            );
+            assert_eq!(presolve_deadline(Some(dl), now), now + Duration::from_secs_f64(expected));
             assert!(presolve_deadline(Some(dl), now) <= dl);
         }
-        assert_eq!(
-            presolve_deadline(Some(now - Duration::from_secs(1)), now),
-            now
-        );
+        assert_eq!(presolve_deadline(Some(now - Duration::from_secs(1)), now), now);
         assert_eq!(presolve_deadline(None, now), now + Duration::from_secs(20));
     }
 
@@ -3125,10 +2934,7 @@ mod tests {
     fn parses_fractional_and_immediate_deadlines() {
         let now = Instant::now();
         assert_eq!(parse_deadline(Some("0"), now), Ok(now));
-        assert_eq!(
-            parse_deadline(Some("0.125"), now),
-            Ok(now + Duration::from_millis(125))
-        );
+        assert_eq!(parse_deadline(Some("0.125"), now), Ok(now + Duration::from_millis(125)));
         for value in [
             None,
             Some("-1"),
@@ -3223,36 +3029,21 @@ mod tests {
         // 16T well-scaled single-shot gives IPM 14T (no wasted DualAlt).
         let p16 = plan_parallel_portfolio(&fresh, 16, grant, 20_000, &medium, false);
         assert_eq!(
-            (
-                p16.use_dual,
-                p16.use_primal,
-                p16.use_dual_alt,
-                p16.ipm_threads
-            ),
+            (p16.use_dual, p16.use_primal, p16.use_dual_alt, p16.ipm_threads),
             (true, true, false, 14)
         );
 
         // 16T badly scaled single-shot enables DualAlt (13T for IPM).
         let p16_bad = plan_parallel_portfolio(&fresh, 16, grant, 20_000, &medium, true);
         assert_eq!(
-            (
-                p16_bad.use_dual,
-                p16_bad.use_primal,
-                p16_bad.use_dual_alt,
-                p16_bad.ipm_threads
-            ),
+            (p16_bad.use_dual, p16_bad.use_primal, p16_bad.use_dual_alt, p16_bad.ipm_threads),
             (true, true, true, 13)
         );
 
         // 20T normal single-shot enables DualAlt (17T for IPM); giant >250k rows gives IPM 18T.
         let p20 = plan_parallel_portfolio(&fresh, 20, grant, 20_000, &medium, false);
         assert_eq!(
-            (
-                p20.use_dual,
-                p20.use_primal,
-                p20.use_dual_alt,
-                p20.ipm_threads
-            ),
+            (p20.use_dual, p20.use_primal, p20.use_dual_alt, p20.ipm_threads),
             (true, true, true, 17)
         );
         let p20_giant = plan_parallel_portfolio(&fresh, 20, grant, 400_000, &giant, false);

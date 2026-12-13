@@ -818,11 +818,7 @@ impl LuFactor {
 
         // The initial all-slack basis is the identity. Match the singleton
         // queue's reverse pivot order without allocating columns and row lists.
-        if base_index
-            .iter()
-            .copied()
-            .eq(matrix.num_col..matrix.num_col + m)
-        {
+        if base_index.iter().copied().eq(matrix.num_col..matrix.num_col + m) {
             for (step, row) in (0..m as u32).rev().enumerate() {
                 self.l_pivot_index[step] = row;
                 self.u_pivot_index[step] = row as i32;
@@ -1160,10 +1156,8 @@ impl LuFactor {
                 let mut dense = DensePivot::default();
                 let mut eligible_rows = None;
                 let mut singular_tail = None;
-                let mut active_nnz: usize = (0..m)
-                    .filter(|&c| col_pivoted[c] == 0)
-                    .map(|c| col_deg[c] as usize)
-                    .sum();
+                let mut active_nnz: usize =
+                    (0..m).filter(|&c| col_pivoted[c] == 0).map(|c| col_deg[c] as usize).sum();
                 while step < m {
                     clock.check()?;
                     let remaining = m - step;
@@ -1250,8 +1244,7 @@ impl LuFactor {
                             {
                                 let nb_pos = inverse_nonbase[slack_var] as usize;
                                 if nb_pos < nonbase_index.len() {
-                                    ws.singular_replacements
-                                        .push((nb_pos, nonbase_index[nb_pos]));
+                                    ws.singular_replacements.push((nb_pos, nonbase_index[nb_pos]));
                                     nonbase_index[nb_pos] = old_var;
                                 }
                                 inverse_nonbase[slack_var] = -1;
@@ -1725,10 +1718,7 @@ impl LuFactor {
             SolveMode::Dense => {
                 self.ftran_u_dense_values(rhs);
                 if dse_mode {
-                    rhs.count = rhs.array[..self.num_row]
-                        .iter()
-                        .filter(|&&v| v != 0.0)
-                        .count();
+                    rhs.count = rhs.array[..self.num_row].iter().filter(|&&v| v != 0.0).count();
                     return true;
                 }
                 if self.has_col_perm {
@@ -1934,8 +1924,7 @@ impl LuFactor {
             self.eta_reach.read_head.resize(self.num_row, NONE_U32);
             self.eta_reach.write_head.resize(self.num_row, NONE_U32);
             for (t, &p) in self.pf_pivot_index.iter().enumerate() {
-                self.eta_reach
-                    .append(p, &self.pf_index[self.pf_start[t]..self.pf_start[t + 1]]);
+                self.eta_reach.append(p, &self.pf_index[self.pf_start[t]..self.pf_start[t + 1]]);
             }
         } else {
             self.eta_reach.append(pivot, &self.pf_index[first..end]);
@@ -2247,12 +2236,7 @@ impl LuFactor {
     }
 
     fn ftran_l_sparse(&self, rhs: &mut SparseVec) {
-        sparse_tri_unit(
-            rhs,
-            self.l_nonempty.iter().copied(),
-            &self.l_index,
-            &self.l_value,
-        );
+        sparse_tri_unit(rhs, self.l_nonempty.iter().copied(), &self.l_index, &self.l_value);
     }
 
     fn ftran_l_dense(&self, rhs: &mut SparseVec) {
@@ -2378,10 +2362,7 @@ impl LuFactor {
             value: &self.u_value,
         };
         let limit = self.hyper_reach_limit();
-        if !self
-            .reach
-            .solve::<false>(file, Some(&self.u_pivot_inv), rhs, limit)
-        {
+        if !self.reach.solve::<false>(file, Some(&self.u_pivot_inv), rhs, limit) {
             self.ftran_u_dense(rhs);
         }
     }
@@ -2444,10 +2425,7 @@ impl LuFactor {
             value: &self.ur_value,
         };
         let limit = self.hyper_reach_limit();
-        if !self
-            .reach
-            .solve::<true>(file, Some(&self.u_pivot_inv), rhs, limit)
-        {
+        if !self.reach.solve::<true>(file, Some(&self.u_pivot_inv), rhs, limit) {
             self.btran_u_dense(rhs);
             reindex(rhs);
         }
@@ -2844,9 +2822,7 @@ fn find_u32(entries: &[u32], needle: u32) -> Option<usize> {
             return chunk.iter().position(|&v| v == needle).map(|j| 16 * k + j);
         }
     }
-    tail.iter()
-        .position(|&v| v == needle)
-        .map(|j| 16 * chunks.len() + j)
+    tail.iter().position(|&v| v == needle).map(|j| 16 * chunks.len() + j)
 }
 
 #[inline]
@@ -3349,10 +3325,7 @@ fn factor_dense_schur(
         if use_deferred_swaps {
             // Apply deferred panel row swaps column-by-column (`dlaswp`) to avoid
             // power-of-two cache-set thrashing across columns outside `[p0..p1)`.
-            let has_swap = panel_swaps[..n_swaps]
-                .iter()
-                .enumerate()
-                .any(|(s, &pr)| pr != p0 + s);
+            let has_swap = panel_swaps[..n_swaps].iter().enumerate().any(|(s, &pr)| pr != p0 + s);
             if has_swap {
                 for j in (0..p0).chain(p1..active_cols) {
                     let col = &mut mat[j * rem..(j + 1) * rem];
@@ -3542,10 +3515,7 @@ fn column_max(values: &[f64]) -> f64 {
             maxima[i] = maxima[i].max(block[i].abs());
         }
     }
-    maxima
-        .into_iter()
-        .chain(tail.iter().map(|v| v.abs()))
-        .fold(0.0, f64::max)
+    maxima.into_iter().chain(tail.iter().map(|v| v.abs())).fold(0.0, f64::max)
 }
 
 enum PivotSearch {
@@ -3845,11 +3815,7 @@ mod tests {
         }
         let mut support = actual.index[..actual.count].to_vec();
         support.sort_unstable();
-        assert!(
-            support
-                .into_iter()
-                .eq((0..actual.size).filter(|&r| actual.array[r] != 0.0))
-        );
+        assert!(support.into_iter().eq((0..actual.size).filter(|&r| actual.array[r] != 0.0)));
         assert!(actual.marks.iter().all(|&mark| mark == 0));
     }
 
@@ -3858,8 +3824,7 @@ mod tests {
         let n = 512;
         let matrix = SparseMatrix::from_csc(n, 0, vec![0], vec![], vec![]);
         let mut f = LuFactor::new(n);
-        f.build(&matrix, &mut (0..n).collect::<Vec<_>>(), &mut [], &mut [])
-            .unwrap();
+        f.build(&matrix, &mut (0..n).collect::<Vec<_>>(), &mut [], &mut []).unwrap();
 
         // First two ETAs read row 0. Row 0 is written later, and row 1
         // is written twice. The other 40 ETAs form a disconnected chain.
@@ -3899,12 +3864,7 @@ mod tests {
             }
             assert_same_solution(&rhs, &dense);
             assert_same_solution(&mid, &dense_mid);
-            assert!(
-                rhs.array
-                    .iter()
-                    .zip(&dense.array)
-                    .all(|(x, y)| x.to_bits() == y.to_bits())
-            );
+            assert!(rhs.array.iter().zip(&dense.array).all(|(x, y)| x.to_bits() == y.to_bits()));
         }
     }
 
@@ -3913,8 +3873,7 @@ mod tests {
         let n = 256;
         let matrix = SparseMatrix::from_csc(n, 0, vec![0], vec![], vec![]);
         let mut f = LuFactor::new(n);
-        f.build(&matrix, &mut (0..n).collect::<Vec<_>>(), &mut [], &mut [])
-            .unwrap();
+        f.build(&matrix, &mut (0..n).collect::<Vec<_>>(), &mut [], &mut []).unwrap();
         let mut spike = SparseVec::new(n);
         let mut mid = SparseVec::new(n);
         let mut rho = SparseVec::new(n);
@@ -4004,12 +3963,7 @@ mod tests {
             }
             assert_eq!(f.build(&matrix, &mut basis, &mut [], &mut []).unwrap(), 0);
             assert_eq!(f.l_pivot_index[0], 2);
-            assert!(
-                f.l_pivot_index[1..n - 3]
-                    .iter()
-                    .copied()
-                    .eq((4..n as u32).rev())
-            );
+            assert!(f.l_pivot_index[1..n - 3].iter().copied().eq((4..n as u32).rev()));
             if rebuild == 0 {
                 assert!(f.ws.col_rows[4..].iter().all(|v| v.capacity() == 0));
                 assert!(f.ws.row_cols[4..].iter().all(|v| v.capacity() == 0));
@@ -4042,8 +3996,7 @@ mod tests {
         let n = 512;
         let matrix = SparseMatrix::from_csc(n, 0, vec![0], vec![], vec![]);
         let mut f = LuFactor::new(n);
-        f.build(&matrix, &mut (0..n).collect::<Vec<_>>(), &mut [], &mut [])
-            .unwrap();
+        f.build(&matrix, &mut (0..n).collect::<Vec<_>>(), &mut [], &mut []).unwrap();
         for t in 0..135 {
             let (pivot, row) = match t {
                 1 => (30, 25),
@@ -4083,10 +4036,7 @@ mod tests {
                 }
                 assert_same_solution(&rhs, &dense);
                 assert!(
-                    rhs.array
-                        .iter()
-                        .zip(&dense.array)
-                        .all(|(x, y)| x.to_bits() == y.to_bits())
+                    rhs.array.iter().zip(&dense.array).all(|(x, y)| x.to_bits() == y.to_bits())
                 );
             }
         }
@@ -4097,21 +4047,14 @@ mod tests {
         let n = 65;
         let starts = (0..=n).collect();
         let rows = (0..n).collect();
-        let values = (0..n)
-            .map(|i| if i % 3 == 0 { 2.0 } else { PIVOT_ABS_TOL / 2.0 })
-            .collect();
+        let values = (0..n).map(|i| if i % 3 == 0 { 2.0 } else { PIVOT_ABS_TOL / 2.0 }).collect();
         let matrix = SparseMatrix::from_csc(n, n, starts, rows, values);
         let mut basis: Vec<_> = (0..n).collect();
         let mut nonbasic: Vec<_> = (n..2 * n).collect();
-        let mut inverse: Vec<_> = (0..2 * n)
-            .map(|i| if i < n { -1 } else { (i - n) as i32 })
-            .collect();
+        let mut inverse: Vec<_> =
+            (0..2 * n).map(|i| if i < n { -1 } else { (i - n) as i32 }).collect();
         let mut f = LuFactor::new(n);
-        assert_eq!(
-            f.build(&matrix, &mut basis, &mut nonbasic, &mut inverse)
-                .unwrap(),
-            43
-        );
+        assert_eq!(f.build(&matrix, &mut basis, &mut nonbasic, &mut inverse).unwrap(), 43);
         for r in 0..n {
             if r % 3 == 0 {
                 assert_eq!((basis[r], nonbasic[r]), (r, n + r));
@@ -4128,8 +4071,7 @@ mod tests {
         let n = 128;
         let mut f = LuFactor::new(n);
         let matrix = SparseMatrix::from_csc(n, 0, vec![0], vec![], vec![]);
-        f.build(&matrix, &mut (0..n).collect::<Vec<_>>(), &mut [], &mut [])
-            .unwrap();
+        f.build(&matrix, &mut (0..n).collect::<Vec<_>>(), &mut [], &mut []).unwrap();
         for k in 0..n {
             f.u_pivot_lookup[k] = k as u32;
             f.u_pivot_index[k] = k as i32;
@@ -4228,8 +4170,7 @@ mod tests {
         }
         let matrix = SparseMatrix::from_csc(n, n, starts, rows, values);
         let mut f = LuFactor::new(n);
-        f.build(&matrix, &mut (0..n).collect::<Vec<_>>(), &mut [], &mut [])
-            .unwrap();
+        f.build(&matrix, &mut (0..n).collect::<Vec<_>>(), &mut [], &mut []).unwrap();
         assert!(f.ws.col_rows.is_empty() && f.ws.row_cols.is_empty());
         for transpose in [false, true] {
             let mut rhs = SparseVec::new(n);
@@ -4488,9 +4429,8 @@ mod tests {
         let mut factor = LuFactor::new(n);
         let mut basis: Vec<_> = (0..n).collect();
         let mut nonbasis: Vec<_> = (n..2 * n).collect();
-        let mut inverse: Vec<_> = (0..2 * n)
-            .map(|i| if i < n { -1 } else { (i - n) as i32 })
-            .collect();
+        let mut inverse: Vec<_> =
+            (0..2 * n).map(|i| if i < n { -1 } else { (i - n) as i32 }).collect();
         // Rechecking 50k rejected rows before each of the good pivots used
         // to require billions of probes. Allow ample margin for a loaded host.
         let end = Instant::now() + std::time::Duration::from_secs(10);
@@ -4574,10 +4514,7 @@ mod tests {
             factor.l_value.len(),
             factor.u_value.len()
         );
-        assert_eq!(
-            (factor.l_index.len(), factor.u_index.len()),
-            (228_479, 228_479)
-        );
+        assert_eq!((factor.l_index.len(), factor.u_index.len()), (228_479, 228_479));
         let b: Vec<_> = (0..n).map(|i| (i % 31) as f64 / 16.0 - 1.0).collect();
         // Verify both FTRAN and BTRAN residuals and deterministic repeatability.
         let mut factor2 = LuFactor::new(n);
@@ -4600,11 +4537,8 @@ mod tests {
                 factor2.ftran(&mut rhs2, 1.0);
                 matvec_b(&matrix, &basis, &rhs.array)
             };
-            let residual = product
-                .iter()
-                .zip(&b)
-                .map(|(x, y)| (x - y).abs())
-                .fold(0.0f64, f64::max);
+            let residual =
+                product.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f64, f64::max);
             assert!(product.iter().all(|v| v.is_finite()));
             assert_eq!(rhs.array, rhs2.array);
             assert!(residual < 1e-12);
@@ -4663,12 +4597,7 @@ mod tests {
 
         let mut factor = LuFactor::new(m);
         let sing = factor
-            .build(
-                &matrix,
-                &mut base_index,
-                &mut nonbase_index,
-                &mut inverse_nonbase,
-            )
+            .build(&matrix, &mut base_index, &mut nonbase_index, &mut inverse_nonbase)
             .expect("LU build should succeed");
         assert_eq!(sing, 0);
 
@@ -4719,12 +4648,7 @@ mod tests {
 
         let mut factor = LuFactor::new(m);
         let sing = factor
-            .build(
-                &matrix,
-                &mut base_index,
-                &mut nonbase_index,
-                &mut inverse_nonbase,
-            )
+            .build(&matrix, &mut base_index, &mut nonbase_index, &mut inverse_nonbase)
             .expect("Singular build should repair basis");
         assert_eq!(sing, 1);
 
@@ -4760,16 +4684,10 @@ mod tests {
         let mut factor = LuFactor::new(m);
         let mut base_index: Vec<usize> = (0..m).collect();
         let mut nonbase_index: Vec<usize> = (m..2 * m).collect();
-        let mut inverse_nonbase: Vec<i32> = (0..2 * m)
-            .map(|j| if j < m { -1 } else { (j - m) as i32 })
-            .collect();
+        let mut inverse_nonbase: Vec<i32> =
+            (0..2 * m).map(|j| if j < m { -1 } else { (j - m) as i32 }).collect();
         let singular = factor
-            .build(
-                &matrix,
-                &mut base_index,
-                &mut nonbase_index,
-                &mut inverse_nonbase,
-            )
+            .build(&matrix, &mut base_index, &mut nonbase_index, &mut inverse_nonbase)
             .expect("dense Schur LU must succeed on rank-deficient core");
         assert_eq!(singular, 2);
         assert_eq!(factor.singular_replacements().len(), 2);
@@ -4785,11 +4703,7 @@ mod tests {
                 factor.ftran(&mut rhs, 1.0);
                 matvec_b(&matrix, &base_index, &rhs.array)
             };
-            let err = prod
-                .iter()
-                .zip(&b)
-                .map(|(x, y)| (x - y).abs())
-                .fold(0.0_f64, f64::max);
+            let err = prod.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0_f64, f64::max);
             assert!(err < 1e-11, "transpose={transpose} residual={err:e}");
         }
     }
@@ -4827,16 +4741,10 @@ mod tests {
         let mut factor = LuFactor::new(m);
         let mut base_index: Vec<usize> = (0..m).collect();
         let mut nonbase_index: Vec<usize> = (m..2 * m).collect();
-        let mut inverse_nonbase: Vec<i32> = (0..2 * m)
-            .map(|j| if j < m { -1 } else { (j - m) as i32 })
-            .collect();
+        let mut inverse_nonbase: Vec<i32> =
+            (0..2 * m).map(|j| if j < m { -1 } else { (j - m) as i32 }).collect();
         let singular = factor
-            .build(
-                &matrix,
-                &mut base_index,
-                &mut nonbase_index,
-                &mut inverse_nonbase,
-            )
+            .build(&matrix, &mut base_index, &mut nonbase_index, &mut inverse_nonbase)
             .expect("blocked dense Schur LU must succeed on rank-deficient core");
         assert_eq!(singular, 3);
         assert_eq!(factor.singular_replacements().len(), 3);
@@ -4852,11 +4760,7 @@ mod tests {
                 factor.ftran(&mut rhs, 1.0);
                 matvec_b(&matrix, &base_index, &rhs.array)
             };
-            let err = prod
-                .iter()
-                .zip(&b)
-                .map(|(x, y)| (x - y).abs())
-                .fold(0.0_f64, f64::max);
+            let err = prod.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0_f64, f64::max);
             assert!(err < 1e-11, "transpose={transpose} residual={err:e}");
         }
     }

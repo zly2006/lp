@@ -236,10 +236,7 @@ impl PostsolveData {
             z[c as usize] = residual_sum(
                 reduced_model.col_cost[i],
                 (reduced_model.a_start[i]..reduced_model.a_start[i + 1]).map(|k| {
-                    (
-                        reduced_model.a_value[k],
-                        reduced_row_duals[reduced_model.a_index[k]],
-                    )
+                    (reduced_model.a_value[k], reduced_row_duals[reduced_model.a_index[k]])
                 }),
             );
         }
@@ -394,10 +391,7 @@ impl PostsolveData {
             for &g in classes {
                 multiplicity[g] += 1;
             }
-            z = classes
-                .iter()
-                .map(|&g| z[g] / multiplicity[g] as f64)
-                .collect();
+            z = classes.iter().map(|&g| z[g] / multiplicity[g] as f64).collect();
         }
         // Only project after all substitutions and folding have been undone.
         // A tiny intermediate price can still be amplified by the next pivot.
@@ -423,9 +417,7 @@ pub fn original_solution_metrics(model: &LpModel, x: &[f64]) -> Option<(f64, f64
         if model.col_lb[c].is_nan() || model.col_ub[c].is_nan() {
             return None;
         }
-        residual = residual
-            .max(model.col_lb[c] - x[c])
-            .max(x[c] - model.col_ub[c]);
+        residual = residual.max(model.col_lb[c] - x[c]).max(x[c] - model.col_ub[c]);
         for k in model.a_start[c]..model.a_start[c + 1] {
             activity[model.a_index[k]].add_product(model.a_value[k], x[c]);
         }

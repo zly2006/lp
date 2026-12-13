@@ -196,14 +196,9 @@ impl PassConfig {
     pub fn from_env(prefix: &str) -> Self {
         let only = std::env::var(format!("{prefix}_ONLY")).ok();
         let disable = std::env::var(format!("{prefix}_DISABLE")).ok();
-        let trace = std::env::var(format!("{prefix}_TRACE"))
-            .ok()
-            .is_some_and(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                )
-            });
+        let trace = std::env::var(format!("{prefix}_TRACE")).ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+        });
         Self::from_parts(only.as_deref(), disable.as_deref(), trace)
     }
 
@@ -234,10 +229,7 @@ impl PassConfig {
     pub fn is_enabled(&self, pass_name: &str) -> bool {
         let norm = normalize_name(pass_name);
         !self.disabled_passes.contains(&norm)
-            && self
-                .only_passes
-                .as_ref()
-                .is_none_or(|only| only.contains(&norm))
+            && self.only_passes.as_ref().is_none_or(|only| only.contains(&norm))
     }
 }
 
@@ -452,9 +444,7 @@ impl<'a, Ctx: PresolveContext> PassManager<'a, Ctx> {
                 };
                 let skip = !self.config.is_enabled(name)
                     || self.passes[idx].permanently_disabled
-                    || policy
-                        .max_runs
-                        .is_some_and(|m| self.passes[idx].record.runs >= m)
+                    || policy.max_runs.is_some_and(|m| self.passes[idx].record.runs >= m)
                     || (self.passes[idx].cooldown_remaining > 0 && {
                         self.passes[idx].cooldown_remaining -= 1;
                         true
@@ -557,9 +547,7 @@ impl<'a, Ctx: PresolveContext> PassManager<'a, Ctx> {
                     stop.warmup_small
                 };
                 if round >= warmup
-                    && before_round
-                        .active_nnz
-                        .saturating_sub(after_round.active_nnz)
+                    && before_round.active_nnz.saturating_sub(after_round.active_nnz)
                         < before_round.active_nnz.div_ceil(stop.min_nnz_drop_divisor)
                 {
                     break;
@@ -673,9 +661,7 @@ mod tests {
         pm.add_fn_pass(
             "tiny_gain",
             PassTier::Heavy,
-            PassPolicy::fast()
-                .with_skip_if_unchanged(true)
-                .with_min_reduction_permille(10),
+            PassPolicy::fast().with_skip_if_unchanged(true).with_min_reduction_permille(10),
             |c| {
                 c.log.push("tiny");
                 c.nnz -= 5;

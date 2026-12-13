@@ -74,11 +74,7 @@ fn assert_kkt(model: &LpModel, x: &[f64], y: &[f64], z: &[f64]) -> (f64, f64) {
         }
     }
     assert!(primal < 1e-9, "{}: primal={primal:e}, x={x:?}", model.name);
-    assert!(
-        dual < 1e-9,
-        "{}: dual={dual:e}, x={x:?}, y={y:?}, z={z:?}",
-        model.name
-    );
+    assert!(dual < 1e-9, "{}: dual={dual:e}, x={x:?}, y={y:?}, z={z:?}", model.name);
     (primal, dual)
 }
 
@@ -101,9 +97,7 @@ fn solve_and_check_at(
         assert_eq!(solved.status, IncLpStatus::Optimal, "{}", model.name);
         (
             solver.col_values(),
-            (0..result.reduced_model.num_row)
-                .map(|r| solver.row_dual(r))
-                .collect(),
+            (0..result.reduced_model.num_row).map(|r| solver.row_dual(r)).collect(),
         )
     };
     if let Some(original) = exact_original {
@@ -116,18 +110,8 @@ fn solve_and_check_at(
                 current[*c1 as usize] += alpha * current[*c2 as usize];
             }
         }
-        x = result
-            .postsolve
-            .red_to_orig_col
-            .iter()
-            .map(|&c| current[c as usize])
-            .collect();
-        assert!(
-            original_solution_metrics(&result.reduced_model, &x)
-                .unwrap()
-                .1
-                < 1e-9
-        );
+        x = result.postsolve.red_to_orig_col.iter().map(|&c| current[c as usize]).collect();
+        assert!(original_solution_metrics(&result.reduced_model, &x).unwrap().1 < 1e-9);
     }
     let primal = result.postsolve.recover_primal(&x);
     let (rows, columns) = result.postsolve.recover_dual(&result.reduced_model, &x, &y);
@@ -293,14 +277,8 @@ fn aggregation_counts_late_cancellations_and_rejects_unsafe_bounds_and_overflow(
     assert!(worker.aggregate(0, 0, worker.row_bounds[0].lb, 0));
     assert_eq!(worker.entries.len() - worker.free_entries.len(), before - 6);
 
-    let boxed = build_model(
-        vec![0.0; 3],
-        vec![-1.0; 3],
-        vec![1.0; 3],
-        vec![0.0],
-        vec![0.0],
-        &entries[..3],
-    );
+    let boxed =
+        build_model(vec![0.0; 3], vec![-1.0; 3], vec![1.0; 3], vec![0.0], vec![0.0], &entries[..3]);
     let mut worker = Presolver::from_model(&boxed, None).unwrap();
     assert!(!worker.run_aggregator().1);
     assert_eq!(worker.stats.aggregation_rejected_bounds, 3);
@@ -339,10 +317,7 @@ fn markowitz_threshold_applies_to_doubletons_and_singletons() {
             &[(0, 0, pivot), (0, 1, 1.0)],
         );
         let mut worker = Presolver::from_model(&model, None).unwrap();
-        assert_eq!(
-            worker.aggregate(0, 0, worker.row_bounds[0].lb, 0),
-            pivot >= 0.001
-        );
+        assert_eq!(worker.aggregate(0, 0, worker.row_bounds[0].lb, 0), pivot >= 0.001);
         let mut worker = Presolver::from_model(&model, None).unwrap();
         worker.process_col(0);
         assert_eq!(!worker.col_active[0], pivot >= 0.001);
@@ -358,10 +333,7 @@ fn markowitz_threshold_applies_to_doubletons_and_singletons() {
     );
     let mut worker = Presolver::from_model(&model, None).unwrap();
     assert!(worker.aggregate(0, 0, worker.row_bounds[0].lb, 0));
-    assert_eq!(
-        worker.entries[worker.row_entries[1][0] as usize].val,
-        epsilon
-    );
+    assert_eq!(worker.entries[worker.row_entries[1][0] as usize].val, epsilon);
     let result = worker.run(Instant::now()).unwrap();
     solve_and_check(&result, &model);
 }
@@ -399,10 +371,7 @@ ENDATA
     solve_and_check(&result, &model);
     // MAX presentation changes the signs of objective and all multipliers.
     let x = result.postsolve.recover_primal(&[]);
-    assert_eq!(
-        sense * original_solution_metrics(&model, &x).unwrap().0,
-        10.0
-    );
+    assert_eq!(sense * original_solution_metrics(&model, &x).unwrap().0, 10.0);
 }
 
 #[test]
@@ -493,14 +462,8 @@ fn real_mps_primal_and_dual_postsolve() {
 
 #[test]
 fn tiny_nonzero_singleton_remains_feasible() {
-    let model = build_model(
-        vec![1.0],
-        vec![0.0],
-        vec![INF],
-        vec![1.0],
-        vec![INF],
-        &[(0, 0, 1e-13)],
-    );
+    let model =
+        build_model(vec![1.0], vec![0.0], vec![INF], vec![1.0], vec![INF], &[(0, 0, 1e-13)]);
     let pre = presolve(&model);
     assert_eq!(pre.status, PresolveStatus::EmptyOptimal);
     let x = pre.postsolve.recover_primal(&[]);
@@ -510,14 +473,8 @@ fn tiny_nonzero_singleton_remains_feasible() {
 
 #[test]
 fn narrow_column_is_not_fixed_when_activity_range_is_large() {
-    let model = build_model(
-        vec![0.0],
-        vec![0.0],
-        vec![1e-9],
-        vec![1000.0],
-        vec![1000.0],
-        &[(0, 0, 1e12)],
-    );
+    let model =
+        build_model(vec![0.0], vec![0.0], vec![1e-9], vec![1000.0], vec![1000.0], &[(0, 0, 1e12)]);
     let mut worker = Presolver::from_model(&model, None).unwrap();
     worker.process_col(0);
     assert_eq!(worker.stats.fixed_cols, 0);
@@ -530,25 +487,13 @@ fn narrow_column_is_not_fixed_when_activity_range_is_large() {
 
 #[test]
 fn midpoint_fixing_requires_small_activity_and_objective_errors() {
-    let small = build_model(
-        vec![0.0],
-        vec![0.0],
-        vec![1e-13],
-        vec![-INF],
-        vec![INF],
-        &[(0, 0, 1.0)],
-    );
+    let small =
+        build_model(vec![0.0], vec![0.0], vec![1e-13], vec![-INF], vec![INF], &[(0, 0, 1.0)]);
     let mut worker = Presolver::from_model(&small, None).unwrap();
     worker.process_col(0);
     assert_eq!(worker.stats.fixed_cols, 1);
-    let fixed = build_model(
-        vec![0.0],
-        vec![1e-9],
-        vec![1e-9],
-        vec![-INF],
-        vec![INF],
-        &[(0, 0, 1e12)],
-    );
+    let fixed =
+        build_model(vec![0.0], vec![1e-9], vec![1e-9], vec![-INF], vec![INF], &[(0, 0, 1e12)]);
     let mut worker = Presolver::from_model(&fixed, None).unwrap();
     worker.process_col(0);
     assert_eq!(worker.stats.fixed_cols, 1);
@@ -567,10 +512,7 @@ fn near_parallel_rows_with_wide_domain_are_not_merged() {
     // The decimal witness is on both row sides. With binary64 input
     // coefficients, the second activity falls just short of its lower side.
     let violation = (-4e-12_f64).mul_add(5e11, 2.0);
-    assert_eq!(
-        original_solution_metrics(&model, &[-1.0, 5e11]),
-        Some((0.0, violation))
-    );
+    assert_eq!(original_solution_metrics(&model, &[-1.0, 5e11]), Some((0.0, violation)));
     let mut worker = Presolver::from_model(&model, None).unwrap();
     let (outcome, changed) = worker.run_parallel(ParallelAxis::Row);
     assert!(outcome == LoopOutcome::Continue);
@@ -639,10 +581,7 @@ fn postsolve_gate_rejects_original_space_residual_and_nonfinite_values() {
     ] {
         assert!(verify_postsolve(&good, &x, obj, dual, 1e-7, 1e-7).is_none());
     }
-    assert_eq!(
-        verify_postsolve(&good, &[0.0], 0.0, 0.0, 1e-7, 1e-7),
-        Some((0.0, 0.0))
-    );
+    assert_eq!(verify_postsolve(&good, &[0.0], 0.0, 0.0, 1e-7, 1e-7), Some((0.0, 0.0)));
 }
 
 #[test]
@@ -668,14 +607,8 @@ fn expired_presolve_discards_partial_work() {
 fn bounded_singletons_share_a_linear_scan_budget() {
     let n = 256;
     let entries: Vec<_> = (0..n).map(|c| (0, c, 1.0)).collect();
-    let lp = build_model(
-        vec![1.0; n],
-        vec![0.0; n],
-        vec![1.0; n],
-        vec![128.0],
-        vec![128.0],
-        &entries,
-    );
+    let lp =
+        build_model(vec![1.0; n], vec![0.0; n], vec![1.0; n], vec![128.0], vec![128.0], &entries);
     let mut presolver = Presolver::from_model(&lp, None).unwrap();
     for col in 0..n {
         assert!(presolver.process_col(col) == (LoopOutcome::Continue, false));
@@ -689,17 +622,9 @@ fn bounded_singletons_share_a_linear_scan_budget() {
 #[test]
 fn folds_and_expands_a_large_cycle() {
     const N: usize = 5000;
-    let entries: Vec<_> = (0..N)
-        .flat_map(|j| [(j, j, 1.0), ((j + 1) % N, j, 1.0)])
-        .collect();
-    let lp = build_model(
-        vec![1.0; N],
-        vec![0.0; N],
-        vec![1.0; N],
-        vec![1.0; N],
-        vec![1.0; N],
-        &entries,
-    );
+    let entries: Vec<_> = (0..N).flat_map(|j| [(j, j, 1.0), ((j + 1) % N, j, 1.0)]).collect();
+    let lp =
+        build_model(vec![1.0; N], vec![0.0; N], vec![1.0; N], vec![1.0; N], vec![1.0; N], &entries);
     let result = presolve(&lp);
     assert_eq!(result.status, PresolveStatus::EmptyOptimal);
     assert!(result.postsolve.column_classes.is_some());
@@ -758,19 +683,10 @@ fn postsolve_projects_free_column_division_remainder() {
 fn redundant_singleton_keeps_a_tiny_price_on_the_column() {
     // ex10: -x <= 0 duplicates x >= 0. A crossover point slightly inside
     // the box can carry a tiny price. The redundant row can always use y=0.
-    let lp = build_model(
-        vec![-2e-13],
-        vec![0.],
-        vec![0.25],
-        vec![-INF],
-        vec![0.],
-        &[(0, 0, -1.)],
-    );
+    let lp = build_model(vec![-2e-13], vec![0.], vec![0.25], vec![-INF], vec![0.], &[(0, 0, -1.)]);
     let mut worker = Presolver::from_model(&lp, None).unwrap();
     worker.process_row(0);
-    let pre = worker
-        .finalize(PresolveStatus::Reduced, Instant::now())
-        .unwrap();
+    let pre = worker.finalize(PresolveStatus::Reduced, Instant::now()).unwrap();
     let x = [1e-10];
     let obj = lp.col_cost[0] * x[0];
     let tol = zlp_core::Tolerances {
@@ -779,10 +695,7 @@ fn redundant_singleton_keeps_a_tiny_price_on_the_column() {
         gap_tol: 1e-8,
     };
     zlp_core::verify_primal_dual(&pre.reduced_model, &x, &[], &lp.col_cost, obj, &tol).unwrap();
-    assert_eq!(
-        verify_lift(&lp, &pre, &x, &[], obj),
-        (vec![0.], lp.col_cost)
-    );
+    assert_eq!(verify_lift(&lp, &pre, &x, &[], obj), (vec![0.], lp.col_cost));
 }
 
 #[test]
@@ -798,16 +711,11 @@ fn implied_upper_bound_cannot_own_a_lower_bound_price() {
     let mut worker = Presolver::from_model(&lp, None).unwrap();
     worker.process_row(0);
     assert!(worker.col_bounds.iter().all(|b| b.ub < 2.));
-    let pre = worker
-        .finalize(PresolveStatus::Reduced, Instant::now())
-        .unwrap();
+    let pre = worker.finalize(PresolveStatus::Reduced, Instant::now()).unwrap();
     let x = [0.25, 0.25];
     // Crossover can leave a small supported price on an interior column.
     // Moving it to this upper-only row would give it the forbidden sign.
-    assert_eq!(
-        verify_lift(&lp, &pre, &x, &[0.], 0.25e-13),
-        (vec![0.], lp.col_cost)
-    );
+    assert_eq!(verify_lift(&lp, &pre, &x, &[0.], 0.25e-13), (vec![0.], lp.col_cost));
 }
 
 #[test]
@@ -830,32 +738,15 @@ fn singleton_uses_the_tightening_side_and_a_supported_rounded_price() {
     }
     // A relative active-set test treats both lower bounds as tight here.
     let lb = 1e12;
-    let lp = build_model(
-        vec![1.],
-        vec![lb],
-        vec![INF],
-        vec![lb + 0.5],
-        vec![INF],
-        &[(0, 0, 1.)],
-    );
+    let lp = build_model(vec![1.], vec![lb], vec![INF], vec![lb + 0.5], vec![INF], &[(0, 0, 1.)]);
     let pre = presolve(&lp);
-    assert_eq!(
-        verify_lift(&lp, &pre, &[], &[], lb + 0.5),
-        (vec![1.], vec![0.])
-    );
+    assert_eq!(verify_lift(&lp, &pre, &[], &[], lb + 0.5), (vec![1.], vec![0.]));
 }
 
 #[test]
 fn eliminated_objective_contributions_cancel_before_rounding() {
     let large = 2.0_f64.powi(54);
-    let mut lp = build_model(
-        vec![large, -large],
-        vec![1.; 2],
-        vec![1.; 2],
-        vec![],
-        vec![],
-        &[],
-    );
+    let mut lp = build_model(vec![large, -large], vec![1.; 2], vec![1.; 2], vec![], vec![], &[]);
     lp.obj_offset = 1.;
     let pre = presolve(&lp);
     assert_eq!(pre.reduced_model.obj_offset, 1.);
@@ -886,9 +777,7 @@ fn implied_free_inverse_preserves_cancellation_in_primal_and_dual() {
     );
     let mut worker = Presolver::from_model(&lp, None).unwrap();
     assert!(worker.aggregate(0, 0, 1., 0));
-    let pre = worker
-        .finalize(PresolveStatus::Reduced, Instant::now())
-        .unwrap();
+    let pre = worker.finalize(PresolveStatus::Reduced, Instant::now()).unwrap();
     let values = [large, -large, 0., 0.];
     assert_eq!(pre.postsolve.recover_primal(&values)[0], 1.);
     let (prices, _) = verify_lift(&lp, &pre, &values, &[large, -large], 1.);
@@ -909,9 +798,7 @@ fn scaled_parallel_row_retains_the_division_remainder() {
     );
     let mut worker = Presolver::from_model(&lp, None).unwrap();
     assert!(worker.merge_parallel_rows(0, 1, 3.).1);
-    let pre = worker
-        .finalize(PresolveStatus::Reduced, Instant::now())
-        .unwrap();
+    let pre = worker.finalize(PresolveStatus::Reduced, Instant::now()).unwrap();
     let (y, _) = verify_lift(&lp, &pre, &[1., 0.], &[5.], 5.);
     assert!(y[0] > 0. && y[1] > 0.);
 }
@@ -931,10 +818,7 @@ fn equal_folded_rows_retain_their_distinct_equitable_classes() {
     );
     let fold = folding::fold(&lp, None).unwrap();
     assert_eq!(fold.rows.classes, [0, 1, 1]);
-    let mut pre = Presolver::from_model(&fold.model, None)
-        .unwrap()
-        .run(Instant::now())
-        .unwrap();
+    let mut pre = Presolver::from_model(&fold.model, None).unwrap().run(Instant::now()).unwrap();
     pre.postsolve.column_classes = Some(fold.column_classes);
     pre.postsolve.folded_rows = Some(fold.rows);
     verify_lift(&lp, &pre, &[], &[], 10.);
@@ -962,19 +846,10 @@ fn odd_folded_row_multiplicity_preserves_one_sided_dual_support() {
 
 #[test]
 fn folding_refines_classes_across_multiple_graph_edges() {
-    let entries: Vec<_> = (0..8)
-        .flat_map(|j| [(j, j, 1.0), ((j + 1) % 8, j, 2.0)])
-        .collect();
+    let entries: Vec<_> = (0..8).flat_map(|j| [(j, j, 1.0), ((j + 1) % 8, j, 2.0)]).collect();
     let mut rhs = vec![3.0; 8];
     rhs[0] = 2.0;
-    let lp = build_model(
-        vec![0.0; 8],
-        vec![0.0; 8],
-        vec![1.0; 8],
-        rhs.clone(),
-        rhs,
-        &entries,
-    );
+    let lp = build_model(vec![0.0; 8], vec![0.0; 8], vec![1.0; 8], rhs.clone(), rhs, &entries);
     assert!(folding::fold(&lp, None).is_none());
 }
 
@@ -1026,22 +901,10 @@ fn verify_primal(model: &LpModel, x: &[f64], expected_obj: Option<f64>) {
     for c in 0..model.num_col {
         assert!(x[c].is_finite(), "x[{}] is not finite: {}", c, x[c]);
         if has_lb(model.col_lb[c]) {
-            assert!(
-                x[c] >= model.col_lb[c] - 1e-10,
-                "x[{}]={} < lb={}",
-                c,
-                x[c],
-                model.col_lb[c]
-            );
+            assert!(x[c] >= model.col_lb[c] - 1e-10, "x[{}]={} < lb={}", c, x[c], model.col_lb[c]);
         }
         if has_ub(model.col_ub[c]) {
-            assert!(
-                x[c] <= model.col_ub[c] + 1e-10,
-                "x[{}]={} > ub={}",
-                c,
-                x[c],
-                model.col_ub[c]
-            );
+            assert!(x[c] <= model.col_ub[c] + 1e-10, "x[{}]={} > ub={}", c, x[c], model.col_ub[c]);
         }
     }
     let mut row_act = vec![0.0f64; model.num_row];
@@ -1219,9 +1082,7 @@ fn binding_face_with_four_incident_rows_restores_exact_duals() {
                 let mut lp = Presolver::from_model(&model, None).unwrap();
                 assert!(lp.process_col(0) == (LoopOutcome::Continue, true));
                 assert!(!lp.row_active[0] && !lp.col_active[0]);
-                let result = lp
-                    .finalize(PresolveStatus::Reduced, Instant::now())
-                    .unwrap();
+                let result = lp.finalize(PresolveStatus::Reduced, Instant::now()).unwrap();
                 let reduced_x = [0.0, 1.0, 0.0];
                 let x = result.postsolve.recover_primal(&reduced_x);
                 let (y, z) = result.postsolve.recover_dual(
@@ -1622,14 +1483,10 @@ fn normalized_signatures_find_late_duplicates_on_identical_support() {
         }
         assert!(worker.run_parallel(axis) == (LoopOutcome::Continue, true));
         assert_eq!(worker.stats.parallel_rows + worker.stats.parallel_cols, N);
-        let result = worker
-            .finalize(PresolveStatus::Reduced, Instant::now())
-            .unwrap();
+        let result = worker.finalize(PresolveStatus::Reduced, Instant::now()).unwrap();
         let red = &result.reduced_model;
         let x = vec![0.0; red.num_col];
-        let (y, z) = result
-            .postsolve
-            .recover_dual(red, &x, &vec![0.0; red.num_row]);
+        let (y, z) = result.postsolve.recover_dual(red, &x, &vec![0.0; red.num_row]);
         assert_kkt(&lp, &result.postsolve.recover_primal(&x), &y, &z);
     }
 }
@@ -1657,14 +1514,10 @@ fn unrepresentable_first_box_still_allows_later_parallel_columns_to_merge() {
         assert!(lp.run_parallel(ParallelAxis::Column).1);
         assert_eq!(lp.stats.parallel_cols, 1);
         assert_eq!([lp.col_bounds[0].ub, lp.col_bounds[1].ub], [big, 2.0]);
-        let result = lp
-            .finalize(PresolveStatus::Reduced, Instant::now())
-            .unwrap();
+        let result = lp.finalize(PresolveStatus::Reduced, Instant::now()).unwrap();
         let reduced = if cost < 0.0 { [big, 2.0] } else { [0.0, 0.0] };
         let x = result.postsolve.recover_primal(&reduced);
-        let (y, z) = result
-            .postsolve
-            .recover_dual(&result.reduced_model, &reduced, &[0.0; 2]);
+        let (y, z) = result.postsolve.recover_dual(&result.reduced_model, &reduced, &[0.0; 2]);
         assert_eq!(z, model.col_cost);
         assert_eq!(x[1] - x[2], reduced[1]);
         assert_eq!(assert_kkt(&model, &x, &y, &z), (0.0, 0.0));
@@ -1691,13 +1544,9 @@ fn weaker_nonrepresentable_side_does_not_hide_a_tighter_exact_side() {
         let mut lp = Presolver::from_model(&model, None).unwrap();
         assert!(lp.run_parallel(ParallelAxis::Row).1);
         assert_eq!((lp.row_bounds[0].lb, lp.row_bounds[0].ub), (1.0, 3.0));
-        let result = lp
-            .finalize(PresolveStatus::Reduced, Instant::now())
-            .unwrap();
+        let result = lp.finalize(PresolveStatus::Reduced, Instant::now()).unwrap();
         let x = result.postsolve.recover_primal(&[2.0, 1.0]);
-        let (y, z) = result
-            .postsolve
-            .recover_dual(&result.reduced_model, &x, &[-3.0]);
+        let (y, z) = result.postsolve.recover_dual(&result.reduced_model, &x, &[-3.0]);
         assert_eq!(y, [0.0, -sign]);
         assert_eq!(assert_kkt(&model, &x, &y, &z), (0.0, 0.0));
     }
@@ -1720,13 +1569,9 @@ fn signed_nonparallel_row_dominance_uses_both_box_extrema() {
         assert_eq!(lp.run_parallel(ParallelAxis::Row).1, dominated);
         assert_eq!(lp.stats.redundant_rows, usize::from(dominated));
         if dominated {
-            let result = lp
-                .finalize(PresolveStatus::Reduced, Instant::now())
-                .unwrap();
+            let result = lp.finalize(PresolveStatus::Reduced, Instant::now()).unwrap();
             let x = result.postsolve.recover_primal(&[-0.5, 1.0]);
-            let (y, z) = result
-                .postsolve
-                .recover_dual(&result.reduced_model, &x, &[1.0]);
+            let (y, z) = result.postsolve.recover_dual(&result.reduced_model, &x, &[1.0]);
             assert_eq!(y, [1.0, 0.0]);
             assert_eq!(assert_kkt(&model, &x, &y, &z), (0.0, 0.0));
         }
@@ -1766,9 +1611,7 @@ ENDATA
         solve_and_check(&result, &lp);
         assert_eq!(result.status, PresolveStatus::EmptyOptimal);
         let x = result.postsolve.recover_primal(&[]);
-        let (y, _) = result
-            .postsolve
-            .recover_dual(&result.reduced_model, &[], &[]);
+        let (y, _) = result.postsolve.recover_dual(&result.reduced_model, &[], &[]);
         assert_eq!(sense * original_solution_metrics(&lp, &x).unwrap().0, obj);
         assert_eq!(y[0], 0.0);
         assert_eq!(sense * y[1], expected_y);
@@ -1792,13 +1635,9 @@ fn parallel_row_bound_ownership_survives_sub_tolerance_gaps() {
     );
     let mut worker = Presolver::from_model(&lp, None).unwrap();
     assert!(worker.run_parallel(ParallelAxis::Row).1);
-    let result = worker
-        .finalize(PresolveStatus::Reduced, Instant::now())
-        .unwrap();
+    let result = worker.finalize(PresolveStatus::Reduced, Instant::now()).unwrap();
     let x = [tight, 0.0];
-    let (y, z) = result
-        .postsolve
-        .recover_dual(&result.reduced_model, &x, &[1.0]);
+    let (y, z) = result.postsolve.recover_dual(&result.reduced_model, &x, &[1.0]);
     assert_eq!(y, [0.0, -0.5]);
     assert_kkt(&lp, &x, &y, &z);
     let mut separated = lp;
@@ -1863,14 +1702,10 @@ fn nonsingleton_dual_witness_fixes_both_bounds_with_exact_postsolve() {
     assert!(worker.run_dual_fixing() == (LoopOutcome::Continue, true));
     assert_eq!(worker.col_active, [true, false, false]);
     assert_eq!(worker.stats.dual_fixed_cols, 2);
-    let result = worker
-        .finalize(PresolveStatus::Reduced, Instant::now())
-        .unwrap();
+    let result = worker.finalize(PresolveStatus::Reduced, Instant::now()).unwrap();
     let x = result.postsolve.recover_primal(&[1.0]);
     assert_eq!(x, [1.0, 2.0, 7.0]);
-    let (y, z) = result
-        .postsolve
-        .recover_dual(&result.reduced_model, &[1.0], &[1.0, 0.0]);
+    let (y, z) = result.postsolve.recover_dual(&result.reduced_model, &[1.0], &[1.0, 0.0]);
     assert_eq!(z, [0.0, 4.0, -4.0]);
     assert_kkt(&lp, &x, &y, &z);
     let full = presolve(&lp);
@@ -1891,9 +1726,7 @@ fn strongest_dual_witness_remains_after_dominated_witnesses_are_fixed() {
     let mut worker = Presolver::from_model(&lp, None).unwrap();
     assert!(worker.run_dual_fixing().1);
     assert_eq!(worker.col_active, [false, false, true]);
-    let result = worker
-        .finalize(PresolveStatus::Reduced, Instant::now())
-        .unwrap();
+    let result = worker.finalize(PresolveStatus::Reduced, Instant::now()).unwrap();
     solve_and_check(&result, &lp);
 }
 
@@ -1911,13 +1744,9 @@ fn split_parallel_columns_restore_nonzero_reduced_costs_at_each_endpoint() {
         let mut worker = Presolver::from_model(&lp, None).unwrap();
         assert!(worker.run_parallel(ParallelAxis::Column).1);
         assert_eq!(worker.stats.parallel_cols, 2);
-        let result = worker
-            .finalize(PresolveStatus::Reduced, Instant::now())
-            .unwrap();
+        let result = worker.finalize(PresolveStatus::Reduced, Instant::now()).unwrap();
         let x = result.postsolve.recover_primal(&[endpoint]);
-        let (y, z) = result
-            .postsolve
-            .recover_dual(&result.reduced_model, &[endpoint], &[0.0]);
+        let (y, z) = result.postsolve.recover_dual(&result.reduced_model, &[endpoint], &[0.0]);
         assert_eq!(z, lp.col_cost);
         assert_kkt(&lp, &x, &y, &z);
     }
@@ -1947,9 +1776,7 @@ fn million_parallel_ranged_rows_postsolve() {
     assert_eq!(result.stats.parallel_rows, N - 1);
     assert_eq!(result.stats.parallel_cols, 1);
     let x = result.postsolve.recover_primal(&[]);
-    let (y, z) = result
-        .postsolve
-        .recover_dual(&result.reduced_model, &[], &[]);
+    let (y, z) = result.postsolve.recover_dual(&result.reduced_model, &[], &[]);
     assert_eq!(y[N - 1], 1.0);
     assert_kkt(&lp, &x, &y, &z);
 }
@@ -1990,9 +1817,7 @@ fn affine_inverse_does_not_amplify_a_reduced_bound_excursion() {
     );
     let mut worker = Presolver::from_model(&model, None).unwrap();
     assert!(worker.try_inequality_substitution(0));
-    let pre = worker
-        .finalize(PresolveStatus::Reduced, Instant::now())
-        .unwrap();
+    let pre = worker.finalize(PresolveStatus::Reduced, Instant::now()).unwrap();
     let reduced_x = [-8.6e-10, 0.0];
     let tol = zlp_core::Tolerances {
         primal_tol: 1e-8,
@@ -2016,10 +1841,7 @@ fn missing_row_side_price_is_corrected_only_with_small_column_impact() {
         &[(0, 0, 1.0), (1, 0, 1.0), (2, 1, 1e8), (3, 1, 1.0)],
     );
     let prices = [1e-13, -1e-13, 1e-13, -2.0];
-    assert_eq!(
-        &*supported_row_prices(&model, &prices),
-        &[0.0, 0.0, 1e-13, -2.0]
-    );
+    assert_eq!(&*supported_row_prices(&model, &prices), &[0.0, 0.0, 1e-13, -2.0]);
 }
 
 #[test]
@@ -2034,10 +1856,7 @@ fn fixed_singleton_chain_leaves_roundoff_on_the_active_original_bound() {
         }
     }
     for sign in [1.0, -1.0] {
-        let signed = entries
-            .iter()
-            .map(|&(r, c, a)| (r, c, sign * a))
-            .collect::<Vec<_>>();
+        let signed = entries.iter().map(|&(r, c, a)| (r, c, sign * a)).collect::<Vec<_>>();
         let model = build_model(
             vec![-sign; N],
             vec![0.0_f64.min(sign); N],
@@ -2133,10 +1952,7 @@ fn dense_matrix_presolve_completes_rapidly() {
     assert_eq!(res.status, PresolveStatus::Reduced);
     assert_eq!(res.stats.red_rows, num_row);
     assert_eq!(res.stats.red_cols, num_col);
-    assert!(
-        elapsed < 2.0,
-        "dense 500x5000 presolve took {elapsed:.3}s (expected < 2.0s)"
-    );
+    assert!(elapsed < 2.0, "dense 500x5000 presolve took {elapsed:.3}s (expected < 2.0s)");
 }
 
 #[test]

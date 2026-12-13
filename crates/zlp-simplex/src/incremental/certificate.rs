@@ -62,9 +62,7 @@ impl Bounds<'_> {
 
     fn intersect(self, col: usize, implied: Option<&CertificateBounds>) -> (f64, f64) {
         let (lb, ub) = self.get(col);
-        implied.map_or((lb, ub), |bounds| {
-            (lb.max(bounds.lower[col]), ub.min(bounds.upper[col]))
-        })
+        implied.map_or((lb, ub), |bounds| (lb.max(bounds.lower[col]), ub.min(bounds.upper[col])))
     }
 }
 
@@ -295,16 +293,7 @@ pub(super) fn multiplier_bound(
     multipliers: &[f64],
     denominator: f64,
 ) -> Option<f64> {
-    multiplier_bound_core(
-        matrix,
-        cost,
-        offset,
-        bounds,
-        implied,
-        multipliers,
-        denominator,
-        None,
-    )
+    multiplier_bound_core(matrix, cost, offset, bounds, implied, multipliers, denominator, None)
 }
 
 /// Verified zero-objective witness in the original row and column units.
@@ -495,10 +484,7 @@ fn residual_interval_fast(rows: &[u32], vals: &[f64], pi: &[f64], c: f64) -> (f6
     if abs_dot == 0.0 {
         // Confirm no nonzero product underflowed to zero before returning exact (c, c).
         if rows.iter().all(|&r| pi[r as usize] == 0.0)
-            || rows
-                .iter()
-                .zip(vals.iter())
-                .all(|(&r, &a)| a == 0.0 || pi[r as usize] == 0.0)
+            || rows.iter().zip(vals.iter()).all(|(&r, &a)| a == 0.0 || pi[r as usize] == 0.0)
         {
             return (c, c);
         }
@@ -719,15 +705,7 @@ mod tests {
         };
         // The rounded dot product is 1.0, but the exact residual is negative.
         assert_eq!(
-            multiplier_bound(
-                matrix,
-                &[1.0],
-                0.0,
-                bounds,
-                None,
-                &[1.0, f64::EPSILON / 4.0],
-                1.0
-            ),
+            multiplier_bound(matrix, &[1.0], 0.0, bounds, None, &[1.0, f64::EPSILON / 4.0], 1.0),
             None
         );
     }
@@ -746,10 +724,7 @@ mod tests {
             row_lower: &[6.0],
             row_upper: &[6.0],
         };
-        assert_eq!(
-            multiplier_bound(matrix, &[1.0], 0.0, bounds, None, &[1.0 / 3.0], 1.0),
-            None
-        );
+        assert_eq!(multiplier_bound(matrix, &[1.0], 0.0, bounds, None, &[1.0 / 3.0], 1.0), None);
         let bound = multiplier_bound(matrix, &[1.0], 0.0, bounds, None, &[1.0], 3.0)
             .expect("the residual cancels exactly");
         assert!(bound > 2.0 - 1e-14 && bound <= 2.0);
@@ -801,10 +776,7 @@ mod tests {
     #[test]
     fn residual_interval_fast_encloses_underflow_and_exact_zero_pi() {
         // Exact zero multipliers return exact (c, c).
-        assert_eq!(
-            residual_interval_fast(&[0, 1], &[2.5, -3.0], &[0.0, 0.0], 1.25),
-            (1.25, 1.25)
-        );
+        assert_eq!(residual_interval_fast(&[0, 1], &[2.5, -3.0], &[0.0, 0.0], 1.25), (1.25, 1.25));
         // Nonzero product underflowing to 0.0 must still produce a strictly
         // outward enclosure around c (never collapsing to exact (c, c)).
         let (lo, hi) = residual_interval_fast(&[0], &[1e-200], &[1e-200], 0.0);

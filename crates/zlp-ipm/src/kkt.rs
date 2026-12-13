@@ -186,12 +186,7 @@ fn sym_lower_scale_norm(input: SparseColMatRef<'_, usize, f64>, col_l1: &mut [f6
     col_l1[..n].fill(0.0);
     let mut diag_max = 0.0_f64;
     for j in 0..n {
-        for (&i, &v) in input
-            .symbolic()
-            .row_idx_of_col_raw(j)
-            .iter()
-            .zip(input.val_of_col(j))
-        {
+        for (&i, &v) in input.symbolic().row_idx_of_col_raw(j).iter().zip(input.val_of_col(j)) {
             let av = v.abs();
             if i == j {
                 diag_max = diag_max.max(av);
@@ -216,11 +211,7 @@ fn invert_2x2(d1: f64, d2: f64, e: f64) -> (f64, f64, f64) {
     let scale = d1.abs().max(d2.abs()).max(e.abs());
     let (d1s, d2s, es) = (d1 / scale, d2 / scale, e / scale);
     let inv_det_scale = 1.0 / ((d1s * d2s - es * es) * scale);
-    (
-        d2s * inv_det_scale,
-        d1s * inv_det_scale,
-        -es * inv_det_scale,
-    )
+    (d2s * inv_det_scale, d1s * inv_det_scale, -es * inv_det_scale)
 }
 
 /// Immutable view of supernodal Bunch–Kaufman intra-block pivot metadata.
@@ -374,9 +365,7 @@ fn factor_diag_block_bk(
                 return true;
             }
             let off = col_idx * ld + jb;
-            !d_ref[off..off + m_below]
-                .iter()
-                .any(|v| v.abs() >= singular_thresh)
+            !d_ref[off..off + m_below].iter().any(|v| v.abs() >= singular_thresh)
         };
         let is_singular = max_blk < hard_thresh
             || (max_blk < singular_thresh && col_below_tiny(perm_blk[j] as usize, d));
@@ -557,9 +546,7 @@ fn validate(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<(), KktE
         }
         let rows = &a.row[a.start[j]..a.start[j + 1]];
         if rows.iter().any(|&r| r as usize >= a.rows) || !rows.is_sorted_by(|a, b| a < b) {
-            return Err(failed(
-                "CSC columns must have sorted, unique, in-range rows",
-            ));
+            return Err(failed("CSC columns must have sorted, unique, in-range rows"));
         }
     }
     check_stop(ctl)?;
@@ -581,18 +568,15 @@ fn diagonal_par(h: &[f64], out: &mut [f64], reg: Reg, threads: usize) -> Result<
     if threads > 1 && out.len() >= PAR_VEC_LEN {
         let w = threads.min(rayon::current_num_threads()).max(1);
         let chunk = (out.len() / (w * 4)).clamp(1024, 16_384);
-        let ok = out
-            .par_chunks_mut(chunk)
-            .zip(h.par_chunks(chunk))
-            .all(|(d_ch, h_ch)| {
-                for (d, &v) in d_ch.iter_mut().zip(h_ch) {
-                    *d = v + reg.primal;
-                    if v < 0.0 || !d.is_finite() {
-                        return false;
-                    }
+        let ok = out.par_chunks_mut(chunk).zip(h.par_chunks(chunk)).all(|(d_ch, h_ch)| {
+            for (d, &v) in d_ch.iter_mut().zip(h_ch) {
+                *d = v + reg.primal;
+                if v < 0.0 || !d.is_finite() {
+                    return false;
                 }
-                true
-            });
+            }
+            true
+        });
         if !ok {
             return Err(failed("invalid barrier diagonal or regularization"));
         }
@@ -747,12 +731,7 @@ fn factor_simplicial(
         if (k & 255) == 0 && cancel.is_cancelled() {
             return Err("aborted");
         }
-        for (&i, &v) in input
-            .symbolic()
-            .row_idx_of_col_raw(k)
-            .iter()
-            .zip(input.val_of_col(k))
-        {
+        for (&i, &v) in input.symbolic().row_idx_of_col_raw(k).iter().zip(input.val_of_col(k)) {
             scatter[i] = v;
         }
         let mut pivot = std::mem::take(&mut scatter[k]);
@@ -781,9 +760,7 @@ fn factor_simplicial(
             }
             let clamp = pivot.abs() < hard_thresh
                 || (pivot.abs() < singular_thresh
-                    && !rows[start + 1..end]
-                        .iter()
-                        .any(|&i| scatter[i].abs() >= singular_thresh));
+                    && !rows[start + 1..end].iter().any(|&i| scatter[i].abs() >= singular_thresh));
             if clamp {
                 pivot = expected_pivot_sign(perm[k], primal) * singular_thresh;
                 reg_pivots += 1;
@@ -1480,10 +1457,8 @@ impl SupernodalEtree {
             }
         }
         let children_ptr = prefix_sum(&child_counts);
-        let (mut child_cur, mut children_idx) = (
-            children_ptr[..n_sn].to_vec(),
-            vec![0u32; children_ptr[n_sn]],
-        );
+        let (mut child_cur, mut children_idx) =
+            (children_ptr[..n_sn].to_vec(), vec![0u32; children_ptr[n_sn]]);
         for (b, &p) in parent.iter().enumerate() {
             if p != u32::MAX {
                 let slot = &mut child_cur[p as usize];
@@ -1496,9 +1471,7 @@ impl SupernodalEtree {
             if (d & 1023) == 0 {
                 check_stop(ctl)?;
             }
-            for_each_pat_run(s.supernode(d).pattern(), &col_to_sn, |b, _, _| {
-                desc_counts[b] += 1
-            });
+            for_each_pat_run(s.supernode(d).pattern(), &col_to_sn, |b, _, _| desc_counts[b] += 1);
         }
         let desc_ptr = prefix_sum(&desc_counts);
         let mut desc_cur = desc_ptr[..n_sn].to_vec();
@@ -1564,18 +1537,15 @@ impl SupernodalEtree {
         // clamped to [32_768, 350_000] so medium factors enable parallel sweeps
         // while giant 80M–150M factors do not disable/starve subtree forks.
         let solve_fork_nnz = (s.len_val() / 100).clamp(32_768, 350_000);
-        let has_parallel_solve = roots
-            .iter()
-            .filter(|&&r| subtree_nnz[r as usize] >= solve_fork_nnz)
-            .count()
-            >= 2
-            || (0..n_sn).any(|b| {
-                children_idx[children_ptr[b]..children_ptr[b + 1]]
-                    .iter()
-                    .filter(|&&c| subtree_nnz[c as usize] >= solve_fork_nnz)
-                    .count()
-                    >= 2
-            });
+        let has_parallel_solve =
+            roots.iter().filter(|&&r| subtree_nnz[r as usize] >= solve_fork_nnz).count() >= 2
+                || (0..n_sn).any(|b| {
+                    children_idx[children_ptr[b]..children_ptr[b + 1]]
+                        .iter()
+                        .filter(|&&c| subtree_nnz[c as usize] >= solve_fork_nnz)
+                        .count()
+                        >= 2
+                });
         let panel_par = faer_par(threads.max(1));
         let chol_req = if ldlt {
             StackReq::EMPTY
@@ -1625,9 +1595,7 @@ impl SupernodalEtree {
     }
 
     fn take_scratch(&self, n: usize) -> EtreeScratch {
-        self.scratch_pool
-            .pop()
-            .unwrap_or_else(|| EtreeScratch::new(n, self.chol_req))
+        self.scratch_pool.pop().unwrap_or_else(|| EtreeScratch::new(n, self.chol_req))
     }
 
     fn put_scratch(&self, buf: EtreeScratch) {
@@ -1635,9 +1603,7 @@ impl SupernodalEtree {
     }
 
     fn take_solve_scratch(&self, n: usize) -> SolveScratch {
-        self.solve_pool
-            .pop()
-            .unwrap_or_else(|| SolveScratch::new(n, self.max_front))
+        self.solve_pool.pop().unwrap_or_else(|| SolveScratch::new(n, self.max_front))
     }
 
     fn put_solve_scratch(&self, buf: SolveScratch) {
@@ -1930,16 +1896,15 @@ fn apply_desc_updates_to_stripe<const LDLT: bool>(
                 }
                 if !d_has_2x2 {
                     if !matches!(par, Par::Seq) && need_s >= 65_536 {
-                        ld_scaled[..need_s]
-                            .par_chunks_mut(sub_cols)
-                            .enumerate()
-                            .for_each(|(k, dst)| {
+                        ld_scaled[..need_s].par_chunks_mut(sub_cols).enumerate().for_each(
+                            |(k, dst)| {
                                 let (dk, src_off) = (ld[k * d_nrows + k], k * d_nrows + d_row_base);
                                 for (o, &v) in dst.iter_mut().zip(&ld[src_off..src_off + sub_cols])
                                 {
                                     *o = v * dk;
                                 }
-                            });
+                            },
+                        );
                     } else {
                         for k in 0..d_ncols {
                             let (dk, src_off, dst_off) =
@@ -1990,9 +1955,8 @@ fn apply_desc_updates_to_stripe<const LDLT: bool>(
                             .enumerate()
                             .for_each(|(blk_idx, dst_blk)| scale_blk(blk_idx, dst_blk));
                     } else {
-                        for (blk_idx, dst_blk) in ld_scaled[..need_s]
-                            .chunks_mut(BK_BLOCK_SIZE * sub_cols)
-                            .enumerate()
+                        for (blk_idx, dst_blk) in
+                            ld_scaled[..need_s].chunks_mut(BK_BLOCK_SIZE * sub_cols).enumerate()
                         {
                             scale_blk(blk_idx, dst_blk);
                         }
@@ -2094,9 +2058,8 @@ fn apply_desc_updates_to_stripe<const LDLT: bool>(
                         let dst_off = (mid_pat[lo + c_rel] - col_lo) * s_nrows;
                         let dst_col = &mut stripe_buf[dst_off..dst_off + s_nrows];
                         let src_col = &tmp_mat[c_rel * sub_rows..(c_rel + 1) * sub_rows];
-                        for (&ri, &v) in row_map[c_rel..sub_rows]
-                            .iter()
-                            .zip(&src_col[c_rel..sub_rows])
+                        for (&ri, &v) in
+                            row_map[c_rel..sub_rows].iter().zip(&src_col[c_rel..sub_rows])
                         {
                             // SAFETY: `ri < s_nrows` from symbolic pattern.
                             unsafe { *dst_col.get_unchecked_mut(ri) -= v };
@@ -2161,12 +2124,8 @@ impl<'a> EtreeFactorCtx<'a> {
             }
             for j in s_start..s_end {
                 let col_base = (j - s_start) * s_nrows;
-                for (&i, &v) in self
-                    .input
-                    .symbolic()
-                    .row_idx_of_col_raw(j)
-                    .iter()
-                    .zip(self.input.val_of_col(j))
+                for (&i, &v) in
+                    self.input.symbolic().row_idx_of_col_raw(j).iter().zip(self.input.val_of_col(j))
                 {
                     if i >= j {
                         let ix = if i >= s_end {
@@ -2182,12 +2141,8 @@ impl<'a> EtreeFactorCtx<'a> {
             for j in s_start..s_end {
                 let col_base = (j - s_start) * s_nrows;
                 let mut pat_pos = 0usize;
-                for (&i, &v) in self
-                    .input
-                    .symbolic()
-                    .row_idx_of_col_raw(j)
-                    .iter()
-                    .zip(self.input.val_of_col(j))
+                for (&i, &v) in
+                    self.input.symbolic().row_idx_of_col_raw(j).iter().zip(self.input.val_of_col(j))
                 {
                     if i >= j {
                         let ix = if i >= s_end {
@@ -2214,36 +2169,33 @@ impl<'a> EtreeFactorCtx<'a> {
                 let n_stripes = (avail_threads * 2).min(s_ncols / 16).max(1);
                 let stripe_w = s_ncols.div_ceil(n_stripes);
                 let g2l_ref: &[u32] = &tls.g2l;
-                ls_slice
-                    .par_chunks_mut(stripe_w * s_nrows)
-                    .enumerate()
-                    .try_for_each_init(
-                        || PooledStripeScratch::take(&self.etree.stripe_pool),
-                        |scratch, (idx, buf)| {
-                            let s_buf = scratch.buf.as_mut().unwrap();
-                            let c0 = idx * stripe_w;
-                            apply_desc_updates_to_stripe::<LDLT>(
-                                self.s,
-                                descs,
-                                self.l_vals,
-                                self.bk_pivot_2x2,
-                                self.sn_pivot_flags,
-                                s_start,
-                                s_end,
-                                s_nrows,
-                                c0,
-                                (c0 + stripe_w).min(s_ncols),
-                                buf,
-                                g2l_ref,
-                                &mut s_buf.row_map,
-                                &mut s_buf.tmp_mat,
-                                &mut s_buf.ld_scaled,
-                                Par::Seq,
-                                self.abort,
-                                self.cancel,
-                            )
-                        },
-                    )
+                ls_slice.par_chunks_mut(stripe_w * s_nrows).enumerate().try_for_each_init(
+                    || PooledStripeScratch::take(&self.etree.stripe_pool),
+                    |scratch, (idx, buf)| {
+                        let s_buf = scratch.buf.as_mut().unwrap();
+                        let c0 = idx * stripe_w;
+                        apply_desc_updates_to_stripe::<LDLT>(
+                            self.s,
+                            descs,
+                            self.l_vals,
+                            self.bk_pivot_2x2,
+                            self.sn_pivot_flags,
+                            s_start,
+                            s_end,
+                            s_nrows,
+                            c0,
+                            (c0 + stripe_w).min(s_ncols),
+                            buf,
+                            g2l_ref,
+                            &mut s_buf.row_map,
+                            &mut s_buf.tmp_mat,
+                            &mut s_buf.ld_scaled,
+                            Par::Seq,
+                            self.abort,
+                            self.cancel,
+                        )
+                    },
+                )
             } else {
                 // When a top supernode has only 1..3 huge children or is narrow
                 // and tall, saturate threads inside faer's parallel SYRK/GEMM.
@@ -2287,9 +2239,7 @@ impl<'a> EtreeFactorCtx<'a> {
                 } else {
                     let clamp = diag.abs() < self.hard_thresh
                         || (diag.abs() < self.singular_thresh
-                            && !ls_slice[1..]
-                                .iter()
-                                .any(|v| v.abs() >= self.singular_thresh));
+                            && !ls_slice[1..].iter().any(|v| v.abs() >= self.singular_thresh));
                     if clamp {
                         diag = expected_pivot_sign(self.perm[s_start], self.primal)
                             * self.singular_thresh;
@@ -2674,10 +2624,7 @@ fn factor_supernodal_etree(
         } else if roots.len() == 1 {
             ctx.factor_subtree_root::<LDLT>(roots[0] as usize, threads)
         } else {
-            let total: f64 = roots
-                .iter()
-                .map(|&r| ctx.etree.subtree_flops[r as usize])
-                .sum();
+            let total: f64 = roots.iter().map(|&r| ctx.etree.subtree_flops[r as usize]).sum();
             roots.par_iter().try_for_each(|&r| {
                 let r_idx = r as usize;
                 let share = ((ctx.etree.subtree_flops[r_idx] / total.max(1.0)) * threads as f64)
@@ -2800,9 +2747,7 @@ impl<'a> EtreeSolveCtx<'a> {
         }
         // SAFETY: `first..end` is exclusively owned by supernode `b`.
         unsafe {
-            self.x
-                .slice_mut(first, end)
-                .copy_from_slice(&local[..width]);
+            self.x.slice_mut(first, end).copy_from_slice(&local[..width]);
         }
         if !TRANSPOSE {
             for k in 0..rows.len() {
@@ -2968,11 +2913,7 @@ fn supernodal_sweep_par(
         ctx.sweep_root::<false>(r, s.nrows(), threads);
         ctx.sweep_root::<true>(r, 0, threads);
     } else {
-        let total: usize = etree
-            .roots
-            .iter()
-            .map(|&r| etree.subtree_nnz[r as usize])
-            .sum();
+        let total: usize = etree.roots.iter().map(|&r| etree.subtree_nnz[r as usize]).sum();
         etree.roots.par_iter().for_each(|&r| {
             let r_idx = r as usize;
             let t = (((etree.subtree_nnz[r_idx] as f64 / total.max(1) as f64) * threads as f64)
@@ -3046,9 +2987,7 @@ impl NumericFactor {
             (Supernodal(_), None) => unreachable!("supernodal factors always build etree"),
         };
         let nonfinite = if self.threads > 1 && self.factor.len() >= 262_144 {
-            self.factor
-                .par_chunks(65_536)
-                .any(|c| c.iter().any(|v| !v.is_finite()))
+            self.factor.par_chunks(65_536).any(|c| c.iter().any(|v| !v.is_finite()))
         } else {
             self.factor.iter().any(|v| !v.is_finite())
         };
@@ -3237,9 +3176,7 @@ fn amd_interruptible_fits(n: usize, nz: usize) -> bool {
 fn amd_interruptible_scratch(n: usize, nz: usize) -> StackReq {
     let sym = bytes(nz.saturating_sub(n), 2);
     let iwlen = sum(sum(sym, sym / 5), n.saturating_add(16));
-    StackReq::new::<i32>(n)
-        .array(10)
-        .and(StackReq::new::<i32>(iwlen))
+    StackReq::new::<i32>(n).array(10).and(StackReq::new::<i32>(iwlen))
 }
 
 #[inline]
@@ -3320,9 +3257,7 @@ fn amd_order_interruptible(
     let dense: usize = if ordering.dense < 0.0 {
         n.saturating_sub(2)
     } else {
-        ((ordering.dense * (n as f64).sqrt()).floor() as usize)
-            .max(16)
-            .min(n)
+        ((ordering.dense * (n as f64).sqrt()).floor() as usize).max(16).min(n)
     };
     let aggressive = ordering.aggressive;
     let mut nel: usize = 0;
@@ -3994,9 +3929,8 @@ impl NdGraph {
             // Keep coarse adjacency sorted by neighbor id for strict determinism.
             let end = c_adjncy.len();
             if end - start > 1 {
-                let mut pairs: Vec<(u32, u32)> = (start..end)
-                    .map(|idx| (c_adjncy[idx], c_adjwgt[idx]))
-                    .collect();
+                let mut pairs: Vec<(u32, u32)> =
+                    (start..end).map(|idx| (c_adjncy[idx], c_adjwgt[idx])).collect();
                 pairs.sort_unstable_by_key(|&(nb, _)| nb);
                 for (k, (nb, w)) in pairs.into_iter().enumerate() {
                     c_adjncy[start + k] = nb;
@@ -4885,9 +4819,7 @@ fn mlnd_order_interruptible(
     let dense_thresh = if ordering.dense < 0.0 {
         n
     } else {
-        ((ordering.dense.min(6.0) * (n as f64).sqrt()).floor() as usize)
-            .max(64)
-            .min(n)
+        ((ordering.dense.min(6.0) * (n as f64).sqrt()).floor() as usize).max(64).min(n)
     };
 
     let mut isolated = Vec::new();
@@ -5324,12 +5256,7 @@ impl SparsePlan {
         if base == usize::MAX {
             return base;
         }
-        sum(
-            base,
-            Self::analysis_scratch(n, nz)
-                .unaligned_bytes_required()
-                .max(bytes(nz, 8)),
-        )
+        sum(base, Self::analysis_scratch(n, nz).unaligned_bytes_required().max(bytes(nz, 8)))
     }
 
     fn order(
@@ -5411,16 +5338,7 @@ impl SparsePlan {
         flops_cutoff: Option<f64>,
         ctl: &Control<'_>,
     ) -> Result<Self, KktError> {
-        Self::analyze_inner(
-            pattern,
-            extra,
-            ldlt,
-            ordering,
-            rhs_cols,
-            flops_cutoff,
-            None,
-            ctl,
-        )
+        Self::analyze_inner(pattern, extra, ldlt, ordering, rhs_cols, flops_cutoff, None, ctl)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5489,17 +5407,7 @@ impl SparsePlan {
             let t_cnt = t0.elapsed().as_secs_f64() - t_amd;
             check_stop(ctl)?;
             let factor_flops: f64 = counts.iter().map(|&c| (c as f64).powi(2)).sum();
-            Ok((
-                permutation,
-                upper,
-                dest,
-                etree,
-                counts,
-                fill,
-                factor_flops,
-                t_amd,
-                t_cnt,
-            ))
+            Ok((permutation, upper, dest, etree, counts, fill, factor_flops, t_amd, t_cnt))
         };
 
         let (
@@ -5717,13 +5625,7 @@ impl SparsePlan {
                 .array(3)
                 .and(StackReq::new::<f64>(n))
                 .or(simplicial::factorize_simplicial_symbolic_cholesky_scratch::<usize>(n));
-            (
-                PlannedCholesky::Simplicial { counts },
-                fill,
-                req,
-                upper,
-                factor_bytes,
-            )
+            (PlannedCholesky::Simplicial { counts }, fill, req, upper, factor_bytes)
         };
         if ipm_profile_enabled() {
             let t_sym = t0.elapsed().as_secs_f64() - t_amd - t_cnt;
@@ -5733,10 +5635,8 @@ impl SparsePlan {
             );
         }
         drop(scratch);
-        let required = sum(analysis_bytes, bytes(n, 48)).max(sum(
-            base,
-            sum(factor_bytes, numeric_req.unaligned_bytes_required()),
-        ));
+        let required = sum(analysis_bytes, bytes(n, 48))
+            .max(sum(base, sum(factor_bytes, numeric_req.unaligned_bytes_required())));
         budget(required, ctl)?;
         // Sum of squared symbolic column lengths estimates dense factor FLOPs.
         // HiPO weights sparse indexing by 30. Approximate index visits from fill
@@ -5782,12 +5682,8 @@ impl SparsePlan {
         let symbolic = match self.symbolic {
             PlannedCholesky::Simplicial { counts } => {
                 let mut etree = vec![0; self.input.dim];
-                let tree = qr::col_etree(
-                    self.input.view(),
-                    None,
-                    &mut etree,
-                    MemStack::new(&mut scratch),
-                );
+                let tree =
+                    qr::col_etree(self.input.view(), None, &mut etree, MemStack::new(&mut scratch));
                 check_stop(ctl)?;
                 let s = simplicial::factorize_simplicial_symbolic_cholesky(
                     self.input.view(),
@@ -5798,8 +5694,7 @@ impl SparsePlan {
                 .map_err(|e| failed(format!("simplicial analysis: {e:?}")))?;
                 check_stop(ctl)?;
                 self.input = transpose_upper(self.input, &mut self.dest, ctl)?;
-                self.diagonal_slots
-                    .copy_from_slice(&self.input.ptr[..self.input.dim]);
+                self.diagonal_slots.copy_from_slice(&self.input.ptr[..self.input.dim]);
                 SymbolicCholeskyRaw::Simplicial(s)
             }
             PlannedCholesky::Supernodal(s) => SymbolicCholeskyRaw::Supernodal(s),
@@ -5808,11 +5703,7 @@ impl SparsePlan {
             SymbolicCholeskyRaw::Supernodal(s) => {
                 let et = SupernodalEtree::build(s, self.ldlt, self.threads, ctl)?;
                 let (perm, piv2, flags) = if self.ldlt {
-                    (
-                        vec![0u32; s.nrows()],
-                        vec![0.0; s.nrows()],
-                        vec![0u8; s.n_supernodes()],
-                    )
+                    (vec![0u32; s.nrows()], vec![0.0; s.nrows()], vec![0u8; s.n_supernodes()])
                 } else {
                     (Vec::new(), Vec::new(), Vec::new())
                 };
@@ -5929,10 +5820,7 @@ fn column(f: Form<'_>, j: usize, mut visit: impl FnMut(usize, f64)) {
 /// vectors, including temporaries alive simultaneously during refinement.
 fn common_bytes(f: Form<'_>) -> usize {
     sum(
-        sum(
-            bytes(f.structural.value.len(), 12),
-            bytes(f.structural.start.len(), 8),
-        ),
+        sum(bytes(f.structural.value.len(), 12), bytes(f.structural.start.len(), 8)),
         bytes(sum(f.num_rows(), f.num_vars()), 160),
     )
 }
@@ -5942,9 +5830,7 @@ fn dense_columns(f: Form<'_>, opt: &KktOptions) -> Vec<usize> {
         return Vec::new();
     }
     let a = f.structural;
-    let mut degrees: Vec<_> = (0..a.cols)
-        .map(|j| (a.start[j + 1] - a.start[j], j))
-        .collect();
+    let mut degrees: Vec<_> = (0..a.cols).map(|j| (a.start[j + 1] - a.start[j], j)).collect();
     degrees.sort_unstable();
     let mut fallback = None;
     for j in 1..degrees.len() {
@@ -5953,10 +5839,7 @@ fn dense_columns(f: Form<'_>, opt: &KktOptions) -> Vec<usize> {
             continue;
         }
         if degree > degrees[j - 1].0.saturating_mul(10) {
-            return degrees[fallback.unwrap_or(j)..]
-                .iter()
-                .map(|&(_, col)| col)
-                .collect();
+            return degrees[fallback.unwrap_or(j)..].iter().map(|&(_, col)| col).collect();
         }
         // A few long columns can dominate even without a sharp degree jump.
         // Compare the clique area to the row-length panel and bound its rank.
@@ -5968,9 +5851,7 @@ fn dense_columns(f: Form<'_>, opt: &KktOptions) -> Vec<usize> {
             fallback = Some(j);
         }
     }
-    fallback.map_or_else(Vec::new, |j| {
-        degrees[j..].iter().map(|&(_, col)| col).collect()
-    })
+    fallback.map_or_else(Vec::new, |j| degrees[j..].iter().map(|&(_, col)| col).collect())
 }
 
 /// Each CSR entry points to its structural column and position in the input
@@ -6244,13 +6125,11 @@ impl AssemblyLane {
                 .iter()
                 .map(|&(first, end)| Self::span_for_range(ptr, &row_max, first, end))
                 .fold(0, |total, (span, nz)| sum(total, sum(span, nz)));
-            let lane_extra = sum(
-                bytes(entries.saturating_sub(dim), 8),
-                bytes(ranges.len(), size_of::<Self>()),
-            );
-            let mega_extra = mega_rows.first().map_or(0, |&first_mega| {
-                bytes(bytes(dim - first_mega, ranges.len()), 8)
-            });
+            let lane_extra =
+                sum(bytes(entries.saturating_sub(dim), 8), bytes(ranges.len(), size_of::<Self>()));
+            let mega_extra = mega_rows
+                .first()
+                .map_or(0, |&first_mega| bytes(bytes(dim - first_mega, ranges.len()), 8));
             let peak_with_mega = sum(required, sum(lane_extra, mega_extra));
             if peak_with_mega != usize::MAX && peak_with_mega <= ctl.max_bytes {
                 return (ranges, mega_rows, peak_with_mega);
@@ -6375,10 +6254,7 @@ impl NormalRows {
             })?;
             accumulator[i - first] += diag_acc;
             for p in pattern.ptr[i]..pattern.ptr[i + 1] {
-                write(
-                    p,
-                    std::mem::take(&mut accumulator[pattern.row[p] as usize - first]),
-                );
+                write(p, std::mem::take(&mut accumulator[pattern.row[p] as usize - first]));
             }
         }
         Ok(())
@@ -6431,10 +6307,7 @@ fn normal_pattern(
     let (m, a) = (f.num_rows(), f.structural);
     // Row adjacency of the sparse structural matrix. Never store a scatter map
     // for every coefficient pair: a single dense column could make it quadratic.
-    let base = sum(
-        extra,
-        sum(bytes(m.saturating_add(1), 128), bytes(a.row.len(), 48)),
-    );
+    let base = sum(extra, sum(bytes(m.saturating_add(1), 128), bytes(a.row.len(), 48)));
     let mut peak = base;
     budget(base, ctl)?;
     // Convert both the construction peak and the downstream AMD/factor
@@ -6540,11 +6413,8 @@ fn normal_pattern(
     if par_workers > 1 {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         drop(cursor);
-        let (next_row, total_entries, failed_budget) = (
-            AtomicUsize::new(0),
-            AtomicUsize::new(guaranteed),
-            AtomicBool::new(false),
-        );
+        let (next_row, total_entries, failed_budget) =
+            (AtomicUsize::new(0), AtomicUsize::new(guaranteed), AtomicBool::new(false));
         const ROW_BATCH: usize = 32;
         let parts: Vec<Vec<(usize, Vec<usize>)>> = (0..par_workers)
             .into_par_iter()
@@ -6858,12 +6728,8 @@ impl CsrMatrix {
         check_stop(ctl)?;
         let (mut col_idx, mut value) = (vec![0u32; nnz], vec![0.0_f64; nnz]);
         if ctl.threads > 1 && nnz >= 1_000_000 && m > 0 && m <= 250_000 && a.cols >= 1024 {
-            let tasks = ctl
-                .threads
-                .min(rayon::current_num_threads())
-                .min(8)
-                .min(a.cols / 256)
-                .max(1);
+            let tasks =
+                ctl.threads.min(rayon::current_num_threads()).min(8).min(a.cols / 256).max(1);
             if tasks > 1 {
                 let col_chunk = a.cols.div_ceil(tasks);
                 let counts: Vec<Vec<usize>> = (0..tasks)
@@ -6990,10 +6856,8 @@ impl NormalLayout {
         let (k, m, threads) = (dense.len(), f.num_rows(), ctl.threads.max(1));
         let border_req =
             dense_llt::cholesky_in_place_scratch::<f64>(k, faer_par(threads), Default::default());
-        let dense_nnz: usize = dense
-            .iter()
-            .map(|&j| f.structural.start[j + 1] - f.structural.start[j])
-            .sum();
+        let dense_nnz: usize =
+            dense.iter().map(|&j| f.structural.start[j + 1] - f.structural.start[j]).sum();
         // Budget W and the dense Schur factor before allocating row-sized storage.
         let extra = [
             common_bytes(f),
@@ -7001,10 +6865,7 @@ impl NormalLayout {
             bytes(bytes(k, k), 16),
             bytes(f.structural.cols, 24),
             bytes(dense_nnz, 20),
-            bytes(
-                f.structural.row.len() - dense_nnz,
-                NormalRows::entry_width(f.structural),
-            ),
+            bytes(f.structural.row.len() - dense_nnz, NormalRows::entry_width(f.structural)),
             border_req.unaligned_bytes_required(),
         ]
         .into_iter()
@@ -7098,13 +6959,9 @@ impl NormalPlan {
         // All original diagonals and the largest clique must reach SparsePlan.
         let m = f.num_rows();
         let d = layout.largest_clique;
-        let off_diag = (d as u128 * d.saturating_sub(1) as u128 / 2)
-            .try_into()
-            .unwrap_or(usize::MAX);
-        budget(
-            SparsePlan::minimum_bytes(m, sum(m, off_diag), layout.extra),
-            ctl,
-        )?;
+        let off_diag =
+            (d as u128 * d.saturating_sub(1) as u128 / 2).try_into().unwrap_or(usize::MAX);
+        budget(SparsePlan::minimum_bytes(m, sum(m, off_diag), layout.extra), ctl)?;
         let max_entries = work_cutoff.map(|c| layout.max_entries_for_work(m, c));
         if max_entries.is_some_and(|cap| m > cap) {
             return Err(failed("normal equations exceeded work cutoff"));
@@ -7130,9 +6987,7 @@ impl NormalPlan {
                 })
                 .sum();
             if pre_flops > limit {
-                return Err(failed(
-                    "normal equations pre-AMD lower bound exceeded cutoff",
-                ));
+                return Err(failed("normal equations pre-AMD lower bound exceeded cutoff"));
             }
         }
         let mut sparse = SparsePlan::analyze_bounded(
@@ -7385,17 +7240,16 @@ impl<'a> NormalEquationsKkt<'a> {
                     let (r_start, r_end) = (rows.ptr[i], rows.ptr[i + 1]);
                     let span = pattern.dim - i;
                     let chunk = (r_end - r_start).div_ceil(n_workers);
-                    self.mega_scratch[..n_workers]
-                        .par_iter_mut()
-                        .enumerate()
-                        .try_for_each(|(t, acc)| -> Result<(), KktError> {
+                    self.mega_scratch[..n_workers].par_iter_mut().enumerate().try_for_each(
+                        |(t, acc)| -> Result<(), KktError> {
                             let lo = r_start + t * chunk;
                             let hi = (lo + chunk).min(r_end);
                             if lo < hi {
                                 rows.assemble_row_slice(a, d, i, lo..hi, &mut acc[..span], ctl)?;
                             }
                             Ok(())
-                        })?;
+                        },
+                    )?;
                     for p in pattern.ptr[i]..pattern.ptr[i + 1] {
                         let off = pattern.row[p] as usize - i;
                         let mut acc_val = 0.0;
@@ -7414,15 +7268,10 @@ impl<'a> NormalEquationsKkt<'a> {
             self.diagonal_base[r as usize] += d[a.cols + k];
         }
         let nonfinite = if ctl.threads > 1 && values.len() >= PAR_VEC_LEN {
-            values
-                .par_chunks(16_384)
-                .any(|c| c.iter().any(|v| !v.is_finite()))
+            values.par_chunks(16_384).any(|c| c.iter().any(|v| !v.is_finite()))
                 || self.diagonal_base.iter().any(|v| !v.is_finite())
         } else {
-            values
-                .iter()
-                .chain(&self.diagonal_base)
-                .any(|v| !v.is_finite())
+            values.iter().chain(&self.diagonal_base).any(|v| !v.is_finite())
         };
         if nonfinite {
             return Err(failed("nonfinite normal equations"));
@@ -7533,23 +7382,21 @@ impl NormalSolve<'_> {
                 ptr: dy.as_mut_ptr(),
                 len: dy.len(),
             };
-            csr.row_chunks
-                .par_iter()
-                .try_for_each(|&(r0, r1)| -> Result<(), KktError> {
-                    check_stop(ctl)?;
-                    // SAFETY: `csr.row_chunks` partitions `0..m` into disjoint ranges.
-                    let dy_ch = unsafe { dy_send.slice_mut(r0, r1) };
-                    for (off, out) in dy_ch.iter_mut().enumerate() {
-                        let i = r0 + off;
-                        let mut acc = ry[i];
-                        let (s, e) = (csr.row_ptr[i], csr.row_ptr[i + 1]);
-                        for (&j, &v) in csr.col_idx[s..e].iter().zip(&csr.value[s..e]) {
-                            acc = v.mul_add(d_vec[j as usize] * rx[j as usize], acc);
-                        }
-                        *out = acc;
+            csr.row_chunks.par_iter().try_for_each(|&(r0, r1)| -> Result<(), KktError> {
+                check_stop(ctl)?;
+                // SAFETY: `csr.row_chunks` partitions `0..m` into disjoint ranges.
+                let dy_ch = unsafe { dy_send.slice_mut(r0, r1) };
+                for (off, out) in dy_ch.iter_mut().enumerate() {
+                    let i = r0 + off;
+                    let mut acc = ry[i];
+                    let (s, e) = (csr.row_ptr[i], csr.row_ptr[i + 1]);
+                    for (&j, &v) in csr.col_idx[s..e].iter().zip(&csr.value[s..e]) {
+                        acc = v.mul_add(d_vec[j as usize] * rx[j as usize], acc);
                     }
-                    Ok(())
-                })?;
+                    *out = acc;
+                }
+                Ok(())
+            })?;
         } else {
             dy.copy_from_slice(ry);
             let row_tasks = spmv_row_tasks(m, a.cols, a.row.len(), ctl.threads);
@@ -7575,14 +7422,13 @@ impl NormalSolve<'_> {
                 if self.par_dy.len() < n_chunks {
                     self.par_dy.resize_with(n_chunks, || vec![0.0; m]);
                 }
-                self.par_dy[..n_chunks]
-                    .par_iter_mut()
-                    .enumerate()
-                    .try_for_each(|(task, loc)| -> Result<(), KktError> {
+                self.par_dy[..n_chunks].par_iter_mut().enumerate().try_for_each(
+                    |(task, loc)| -> Result<(), KktError> {
                         loc.fill(0.0);
                         let start = task * chunk_cols;
                         accum_cols(start..(start + chunk_cols).min(a.cols), loc)
-                    })?;
+                    },
+                )?;
                 for loc in &self.par_dy[..n_chunks] {
                     for (dst, &src) in dy.iter_mut().zip(loc) {
                         *dst += src;
@@ -7607,9 +7453,7 @@ impl NormalSolve<'_> {
         let (k, t) = (self.dense.len(), &mut self.border_rhs);
         if ctl.threads > 1 && k >= 16 && m >= 4_096 {
             let y_ref: &[f64] = y;
-            t.par_iter_mut()
-                .zip(&self.dense)
-                .for_each(|(v, col)| *v = col.dot(y_ref));
+            t.par_iter_mut().zip(&self.dense).for_each(|(v, col)| *v = col.dot(y_ref));
         } else {
             for (v, col) in t.iter_mut().zip(&self.dense) {
                 *v = col.dot(y);
@@ -7643,13 +7487,9 @@ impl NormalSolve<'_> {
                 Ok(())
             };
             if ctl.threads > 1 && k >= 16 && m >= 4_096 {
-                y.par_chunks_mut(TILE_ROWS)
-                    .enumerate()
-                    .try_for_each(apply_tile)?;
+                y.par_chunks_mut(TILE_ROWS).enumerate().try_for_each(apply_tile)?;
             } else {
-                y.chunks_mut(TILE_ROWS)
-                    .enumerate()
-                    .try_for_each(apply_tile)?;
+                y.chunks_mut(TILE_ROWS).enumerate().try_for_each(apply_tile)?;
             }
         }
         for (&v, &i) in y.iter().zip(&self.sparse.permutation) {
@@ -7714,8 +7554,7 @@ fn validate_rhs(
         return Err(failed("invalid Newton RHS or output dimensions"));
     }
     let bad = if ctl.threads > 1 && rx.len() >= PAR_VEC_LEN {
-        rx.par_chunks(16_384)
-            .any(|c| c.iter().any(|v| !v.is_finite()))
+        rx.par_chunks(16_384).any(|c| c.iter().any(|v| !v.is_finite()))
             || ry.iter().any(|v| !v.is_finite())
     } else {
         rx.iter().chain(ry).any(|v| !v.is_finite())
@@ -7739,11 +7578,8 @@ impl NewtonSystem for NormalEquationsKkt<'_> {
         let inv_ok = if ctl.threads > 1 && self.diag.len() >= PAR_VEC_LEN {
             let w = ctl.threads.min(rayon::current_num_threads()).max(1);
             let chunk = (self.diag.len() / (w * 4)).clamp(1024, 16_384);
-            self.solve_state
-                .d
-                .par_chunks_mut(chunk)
-                .zip(self.diag.par_chunks(chunk))
-                .all(|(d_ch, v_ch)| {
+            self.solve_state.d.par_chunks_mut(chunk).zip(self.diag.par_chunks(chunk)).all(
+                |(d_ch, v_ch)| {
                     for (d, &v) in d_ch.iter_mut().zip(v_ch) {
                         *d = 1.0 / v;
                         if !d.is_finite() || *d <= 0.0 {
@@ -7751,7 +7587,8 @@ impl NewtonSystem for NormalEquationsKkt<'_> {
                         }
                     }
                     true
-                })
+                },
+            )
         } else {
             let mut ok = true;
             for (d, &v) in self.solve_state.d.iter_mut().zip(&self.diag) {
@@ -7764,9 +7601,7 @@ impl NewtonSystem for NormalEquationsKkt<'_> {
             ok
         };
         if !inv_ok {
-            return Err(failed(
-                "normal equations require a positive finite inverse diagonal",
-            ));
+            return Err(failed("normal equations require a positive finite inverse diagonal"));
         }
         let t_asm = Instant::now();
         self.assemble(ctl)?;
@@ -7774,9 +7609,7 @@ impl NewtonSystem for NormalEquationsKkt<'_> {
         let state = &mut self.solve_state;
         let t_fac = Instant::now();
         let (changed, retried) =
-            state
-                .sparse
-                .regularize(0, |i| self.diagonal_base[i] + reg.dual, ctl)?;
+            state.sparse.regularize(0, |i| self.diagonal_base[i] + reg.dual, ctl)?;
         self.prof.t_factor += t_fac.elapsed().as_secs_f64();
         self.prof.n_factor_retries += usize::from(retried);
         let t_brd = Instant::now();
@@ -7884,13 +7717,7 @@ impl AugSolveState<'_> {
         for (&(j, r, a), &inv) in self.elim_single.iter().zip(&self.single_inv_d) {
             self.dual_rhs[r as usize] += a * rx[j as usize] * inv;
         }
-        for (k, (&r, &inv)) in self
-            .form
-            .logical_row
-            .iter()
-            .zip(&self.logical_inv_d)
-            .enumerate()
-        {
+        for (k, (&r, &inv)) in self.form.logical_row.iter().zip(&self.logical_inv_d).enumerate() {
             self.dual_rhs[r as usize] += rx[n_struct + k] * inv;
         }
         for (v, &idx) in self.sparse.rhs.iter_mut().zip(&self.sparse.permutation) {
@@ -7916,13 +7743,7 @@ impl AugSolveState<'_> {
         for (&(j, r, a), &inv) in self.elim_single.iter().zip(&self.single_inv_d) {
             dx[j as usize] = a.mul_add(dy[r as usize], -rx[j as usize]) * inv;
         }
-        for (k, (&r, &inv)) in self
-            .form
-            .logical_row
-            .iter()
-            .zip(&self.logical_inv_d)
-            .enumerate()
-        {
+        for (k, (&r, &inv)) in self.form.logical_row.iter().zip(&self.logical_inv_d).enumerate() {
             dx[n_struct + k] = (dy[r as usize] - rx[n_struct + k]) * inv;
         }
         check_stop(ctl)?;
@@ -7972,9 +7793,7 @@ impl<'a> AugmentedKkt<'a> {
             }
         }
         let n_kept = kept_cols.len();
-        let dim = n_kept
-            .checked_add(m)
-            .ok_or_else(|| failed("KKT dimension overflow"))?;
+        let dim = n_kept.checked_add(m).ok_or_else(|| failed("KKT dimension overflow"))?;
         let nnz = sum(dim, kept_nnz);
         budget(SparsePlan::minimum_bytes(dim, nnz, common_bytes(f)), ctl)?;
         let (mut ptr, mut row) = (Vec::with_capacity(dim + 1), Vec::with_capacity(nnz));
@@ -8105,30 +7924,17 @@ impl NewtonSystem for AugmentedKkt<'_> {
                 (1e-12_f64).recip()
             }
         }
-        for (&j, inv_out) in self
-            .state
-            .elim_empty
-            .iter()
-            .zip(&mut self.state.empty_inv_d)
-        {
+        for (&j, inv_out) in self.state.elim_empty.iter().zip(&mut self.state.empty_inv_d) {
             *inv_out = safe_inv_d(self.diag[j as usize], &mut elim_changed);
         }
-        for (&(j, r, a), inv_out) in self
-            .state
-            .elim_single
-            .iter()
-            .zip(&mut self.state.single_inv_d)
+        for (&(j, r, a), inv_out) in self.state.elim_single.iter().zip(&mut self.state.single_inv_d)
         {
             let inv = safe_inv_d(self.diag[j as usize], &mut elim_changed);
             *inv_out = inv;
             self.state.dual_diag_base[r as usize] += a * a * inv;
         }
-        for (k, (&r, inv_out)) in self
-            .form
-            .logical_row
-            .iter()
-            .zip(&mut self.state.logical_inv_d)
-            .enumerate()
+        for (k, (&r, inv_out)) in
+            self.form.logical_row.iter().zip(&mut self.state.logical_inv_d).enumerate()
         {
             let inv = safe_inv_d(self.diag[n_struct + k], &mut elim_changed);
             *inv_out = inv;
@@ -8355,13 +8161,11 @@ fn residual(
         let partials = ex[..a.cols]
             .par_chunks_mut(chunk_cols)
             .enumerate()
-            .map(
-                |(ci, ex_ch)| -> Result<(Vec<f64>, Vec<f64>, f64), KktError> {
-                    let (mut ey_loc, mut sy_loc) = (vec![0.0; m], vec![0.0; m]);
-                    let w = eval_chunk(ci * chunk_cols, ex_ch, &mut ey_loc, &mut sy_loc)?;
-                    Ok((ey_loc, sy_loc, w))
-                },
-            )
+            .map(|(ci, ex_ch)| -> Result<(Vec<f64>, Vec<f64>, f64), KktError> {
+                let (mut ey_loc, mut sy_loc) = (vec![0.0; m], vec![0.0; m]);
+                let w = eval_chunk(ci * chunk_cols, ex_ch, &mut ey_loc, &mut sy_loc)?;
+                Ok((ey_loc, sy_loc, w))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let mut w = 0.0_f64;
         for (ey_loc, sy_loc, lw) in &partials {
@@ -8421,9 +8225,7 @@ fn refine(
         row_l1,
         col_l1,
     } = work;
-    let mut error = residual(
-        f, diag, reg, rx, ry, dx, dy, ex, ey, row_scale, row_l1, col_l1, ctl,
-    )?;
+    let mut error = residual(f, diag, reg, rx, ry, dx, dy, ex, ey, row_scale, row_l1, col_l1, ctl)?;
     let mut steps = 0;
     while error > opt.refinement_tol && steps < opt.max_refinement_steps {
         check_stop(ctl)?;
@@ -8434,9 +8236,7 @@ fn refine(
         for (c, &y) in cy.iter_mut().zip(dy.iter()) {
             *c += y;
         }
-        let next = residual(
-            f, diag, reg, rx, ry, cx, cy, ex, ey, row_scale, row_l1, col_l1, ctl,
-        )?;
+        let next = residual(f, diag, reg, rx, ry, cx, cy, ex, ey, row_scale, row_l1, col_l1, ctl)?;
         steps += 1;
         if next >= error {
             break;
@@ -8521,11 +8321,9 @@ enum KktPlan {
 fn log_sparse_plan(tag: &str, p: &SparsePlan, work: f64, dt: f64) {
     let (kind, n_sn, mean_w) = match &p.symbolic {
         PlannedCholesky::Simplicial { .. } => ("Simp", 0, 1.0),
-        PlannedCholesky::Supernodal(s) => (
-            "SupN",
-            s.n_supernodes(),
-            p.input.dim as f64 / s.n_supernodes().max(1) as f64,
-        ),
+        PlannedCholesky::Supernodal(s) => {
+            ("SupN", s.n_supernodes(), p.input.dim as f64 / s.n_supernodes().max(1) as f64)
+        }
     };
     eprintln!(
         "  [KKT plan {tag}] dim={} fill={} flops={:.2e} flops/fill={:.1} {kind}(sn={n_sn},w={mean_w:.1}) thr={} work={:.2e} dt={:.3}s",
@@ -8591,12 +8389,7 @@ fn select_plan(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<KktPl
         let t0 = Instant::now();
         let ne = NormalPlan::analyze(f, &layout, ctl)?;
         if prof {
-            log_sparse_plan(
-                "NE(forced)",
-                &ne.sparse,
-                ne.work(&layout),
-                t0.elapsed().as_secs_f64(),
-            );
+            log_sparse_plan("NE(forced)", &ne.sparse, ne.work(&layout), t0.elapsed().as_secs_f64());
         }
         return Ok(KktPlan::Normal(layout, ne));
     }
@@ -8750,12 +8543,9 @@ fn select_plan(f: Form<'_>, opt: &KktOptions, ctl: &Control<'_>) -> Result<KktPl
     }
     if prof {
         match &normal {
-            Ok(ne) => log_sparse_plan(
-                "NE",
-                &ne.sparse,
-                ne.work(&layout),
-                t_ne.elapsed().as_secs_f64(),
-            ),
+            Ok(ne) => {
+                log_sparse_plan("NE", &ne.sparse, ne.work(&layout), t_ne.elapsed().as_secs_f64())
+            }
             Err(e) => eprintln!(
                 "  [KKT plan NE] pruned/failed ({e:?}) dt={:.3}s",
                 t_ne.elapsed().as_secs_f64()
@@ -8827,9 +8617,9 @@ fn materialize_plan<'a>(
 ) -> Result<Box<dyn NewtonSystem + 'a>, KktError> {
     check_stop(ctl)?;
     match plan {
-        KktPlan::Normal(layout, ne) => Ok(Box::new(NormalEquationsKkt::from_plan(
-            f, opt, ctl, layout, ne,
-        )?)),
+        KktPlan::Normal(layout, ne) => {
+            Ok(Box::new(NormalEquationsKkt::from_plan(f, opt, ctl, layout, ne)?))
+        }
         KktPlan::Augmented(as_plan) => Ok(Box::new(AugmentedKkt::from_plan(f, opt, ctl, as_plan)?)),
     }
 }
@@ -8983,12 +8773,8 @@ mod tests {
         system.refactor(h, reg, ctl).unwrap();
         oracle.refactor(h, reg, ctl).unwrap();
         for seed in 1..=3 {
-            let rx: Vec<_> = (0..f.num_vars())
-                .map(|j| ((j * 17 + seed) as f64).sin())
-                .collect();
-            let ry: Vec<_> = (0..f.num_rows())
-                .map(|i| ((i * 7 + seed) as f64).cos())
-                .collect();
+            let rx: Vec<_> = (0..f.num_vars()).map(|j| ((j * 17 + seed) as f64).sin()).collect();
+            let ry: Vec<_> = (0..f.num_rows()).map(|i| ((i * 7 + seed) as f64).cos()).collect();
             let mut dx = vec![0.0; rx.len()];
             let mut dy = vec![0.0; ry.len()];
             let mut ox = dx.clone();
@@ -9002,11 +8788,7 @@ mod tests {
                 .zip(ox.iter().chain(&oy))
                 .fold(0.0_f64, |a, (x, y)| a.max((x - y).abs()));
             max_error = max_error.max(error);
-            assert!(
-                error / norm.max(f64::MIN_POSITIVE) < 1e-10,
-                "relative error {}",
-                error / norm
-            );
+            assert!(error / norm.max(f64::MIN_POSITIVE) < 1e-10, "relative error {}", error / norm);
             assert!(stats.max_residual <= KktOptions::default().refinement_tol);
             assert!(stats.refinement_steps <= KktOptions::default().max_refinement_steps);
             // Independently verify the signed equations, rather than trusting
@@ -9057,9 +8839,8 @@ mod tests {
             let ne_pattern = factor_rows(&ne.solve_state.sparse).to_vec();
             let aug_pattern = factor_rows(&aug.state.sparse).to_vec();
             for round in 0..3 {
-                let h: Vec<_> = (0..f.num_vars())
-                    .map(|j| 0.2 + (j + round * 3) as f64 / 7.0)
-                    .collect();
+                let h: Vec<_> =
+                    (0..f.num_vars()).map(|j| 0.2 + (j + round * 3) as f64 / 7.0).collect();
                 let reg = if round == 0 {
                     Reg {
                         primal: 0.0,
@@ -9080,11 +8861,7 @@ mod tests {
     fn woodbury_multiple_dense_columns_match_oracle_with_refactors() {
         let m = 64;
         let mut columns: Vec<Vec<_>> = (0..m).map(|i| vec![(i as u32, 1.5)]).collect();
-        columns.push(
-            (0..m)
-                .map(|i| (i as u32, 1.0 + (i as f64).sin() * 0.2))
-                .collect(),
-        );
+        columns.push((0..m).map(|i| (i as u32, 1.0 + (i as f64).sin() * 0.2)).collect());
         columns.push((0..m).map(|i| (i as u32, (i as f64 * 0.3).cos())).collect());
         let p = Problem::new(m, &columns, (0..m as u32).step_by(3).collect());
         let f = p.form();
@@ -9092,11 +8869,7 @@ mod tests {
         let opt = KktOptions::default();
         let mut ne = NormalEquationsKkt::analyze(f, &opt, &ctl).unwrap();
         assert_eq!(ne.solve_state.dense.len(), 2);
-        assert_eq!(
-            ne.pattern.row.len(),
-            m,
-            "border must not create a row clique"
-        );
+        assert_eq!(ne.pattern.row.len(), m, "border must not create a row clique");
         let mut aug = AugmentedKkt::analyze(f, &opt, &ctl).unwrap();
         let mut no_border = NormalEquationsKkt::analyze(
             f,
@@ -9109,9 +8882,7 @@ mod tests {
         .unwrap();
         assert_eq!(no_border.pattern.row.len(), m * (m + 1) / 2);
         for round in 0..3 {
-            let h: Vec<_> = (0..f.num_vars())
-                .map(|j| 0.5 + ((j + round) % 7) as f64)
-                .collect();
+            let h: Vec<_> = (0..f.num_vars()).map(|j| 0.5 + ((j + round) % 7) as f64).collect();
             assert!(ne.refactor(&h, Reg::default(), &ctl).unwrap().used_woodbury);
             compare(&mut ne, f, &h, Reg::default(), &ctl);
             compare(&mut no_border, f, &h, Reg::default(), &ctl);
@@ -9155,20 +8926,8 @@ mod tests {
             dual: 0.01,
         };
         let h = vec![1.0; f.num_vars()];
-        compare(
-            &mut NormalEquationsKkt::analyze(f, &opt, &ctl).unwrap(),
-            f,
-            &h,
-            reg,
-            &ctl,
-        );
-        compare(
-            &mut AugmentedKkt::analyze(f, &opt, &ctl).unwrap(),
-            f,
-            &h,
-            reg,
-            &ctl,
-        );
+        compare(&mut NormalEquationsKkt::analyze(f, &opt, &ctl).unwrap(), f, &h, reg, &ctl);
+        compare(&mut AugmentedKkt::analyze(f, &opt, &ctl).unwrap(), f, &h, reg, &ctl);
     }
 
     #[test]
@@ -9199,17 +8958,11 @@ mod tests {
         assert!(dense_columns(no_jump.form(), &opt).is_empty());
         let mut cols = vec![vec![(0, 1.0)]];
         cols.extend(vec![dense.clone(); 1000]);
-        assert_eq!(
-            dense_columns(Problem::new(50, &cols, vec![]).form(), &opt).len(),
-            1000
-        );
+        assert_eq!(dense_columns(Problem::new(50, &cols, vec![]).form(), &opt).len(), 1000);
         cols.push(dense);
         assert!(dense_columns(Problem::new(50, &cols, vec![]).form(), &opt).is_empty());
-        let boundary = Problem::new(
-            40,
-            &[vec![(0, 1.0)], (0..40).map(|i| (i, 1.0)).collect()],
-            vec![],
-        );
+        let boundary =
+            Problem::new(40, &[vec![(0, 1.0)], (0..40).map(|i| (i, 1.0)).collect()], vec![]);
         assert!(dense_columns(boundary.form(), &opt).is_empty());
     }
 
@@ -9230,10 +8983,7 @@ mod tests {
             AugmentedKkt::analyze(f, &opt, &tiny),
             Err(KktError::MemoryBudget { .. })
         ));
-        assert!(matches!(
-            analyze_kkt(f, &opt, &tiny),
-            Err(KktError::MemoryBudget { .. })
-        ));
+        assert!(matches!(analyze_kkt(f, &opt, &tiny), Err(KktError::MemoryBudget { .. })));
         let ctl = Control::default();
         for formulation in [KktFormulation::NormalEquations, KktFormulation::Augmented] {
             let opt = KktOptions {
@@ -9264,11 +9014,7 @@ mod tests {
 
     #[test]
     fn rejects_woodbury_panel_that_exceeds_budget() {
-        let p = Problem::new(
-            64,
-            &[vec![(0, 1.0)], (0..64).map(|i| (i, 1.0)).collect()],
-            vec![],
-        );
+        let p = Problem::new(64, &[vec![(0, 1.0)], (0..64).map(|i| (i, 1.0)).collect()], vec![]);
         let ctl = Control {
             max_bytes: common_bytes(p.form()) + 8 * 64 - 1,
             ..Control::default()
@@ -9307,8 +9053,7 @@ mod tests {
                     kkt.refactor(&[1.0], Reg::default(), ctl),
                     Err(KktError::Interrupted)
                 ));
-                kkt.refactor(&[1.0], Reg::default(), &Control::default())
-                    .unwrap();
+                kkt.refactor(&[1.0], Reg::default(), &Control::default()).unwrap();
                 assert!(matches!(
                     kkt.solve(&[1.0], &[1.0], &mut [0.0], &mut [0.0], ctl),
                     Err(KktError::Interrupted)
@@ -9328,33 +9073,20 @@ mod tests {
                 ..Default::default()
             };
             let mut kkt = analyze_kkt(f, &opt, &ctl).unwrap();
-            assert!(
-                kkt.solve(&[1.0; 2], &[1.0; 2], &mut [0.0; 2], &mut [0.0; 2], &ctl)
-                    .is_err()
-            );
+            assert!(kkt.solve(&[1.0; 2], &[1.0; 2], &mut [0.0; 2], &mut [0.0; 2], &ctl).is_err());
             for h in [&[f64::NAN, 1.0][..], &[-1.0, 1.0], &[1.0]] {
                 kkt.refactor(&[1.0; 2], Reg::default(), &ctl).unwrap();
                 assert!(kkt.refactor(h, Reg::default(), &ctl).is_err());
                 assert!(
-                    kkt.solve(&[1.0; 2], &[1.0; 2], &mut [0.0; 2], &mut [0.0; 2], &ctl)
-                        .is_err()
+                    kkt.solve(&[1.0; 2], &[1.0; 2], &mut [0.0; 2], &mut [0.0; 2], &ctl).is_err()
                 );
             }
             kkt.refactor(&[1.0; 2], Reg::default(), &ctl).unwrap();
             assert!(
-                kkt.solve(
-                    &[f64::INFINITY; 2],
-                    &[1.0; 2],
-                    &mut [0.0; 2],
-                    &mut [0.0; 2],
-                    &ctl
-                )
-                .is_err()
-            );
-            assert!(
-                kkt.solve(&[], &[1.0; 2], &mut [0.0; 2], &mut [0.0; 2], &ctl)
+                kkt.solve(&[f64::INFINITY; 2], &[1.0; 2], &mut [0.0; 2], &mut [0.0; 2], &ctl)
                     .is_err()
             );
+            assert!(kkt.solve(&[], &[1.0; 2], &mut [0.0; 2], &mut [0.0; 2], &ctl).is_err());
         }
         let invalid = Problem::new(2, &[vec![(1, 1.0), (0, 1.0)]], vec![]);
         assert!(NormalEquationsKkt::analyze(invalid.form(), &KktOptions::default(), &ctl).is_err());
@@ -9471,11 +9203,7 @@ mod tests {
         let p = Problem::new(64, &columns, vec![]);
         let f = p.form();
         let mut auto = analyze_kkt(f, &opt, &ctl).unwrap();
-        assert!(
-            auto.refactor(&[1.0; 3], Reg::default(), &ctl)
-                .unwrap()
-                .used_augmented
-        );
+        assert!(auto.refactor(&[1.0; 3], Reg::default(), &ctl).unwrap().used_augmented);
         compare(
             &mut *auto,
             f,
@@ -9486,18 +9214,9 @@ mod tests {
             },
             &ctl,
         );
-        let p = Problem::new(
-            3,
-            &[vec![(0, 1.0)], vec![(1, -2.0)], vec![(2, 1.0)]],
-            vec![],
-        );
+        let p = Problem::new(3, &[vec![(0, 1.0)], vec![(1, -2.0)], vec![(2, 1.0)]], vec![]);
         let mut auto = analyze_kkt(p.form(), &opt, &ctl).unwrap();
-        assert!(
-            !auto
-                .refactor(&[1.0; 3], Reg::default(), &ctl)
-                .unwrap()
-                .used_augmented
-        );
+        assert!(!auto.refactor(&[1.0; 3], Reg::default(), &ctl).unwrap().used_augmented);
     }
 
     // Local grid edges and a short dense tail with no tenfold degree jump.
@@ -9561,18 +9280,9 @@ mod tests {
                 });
                 assert!((stationarity - rx[j]).abs() <= 1e-8);
             }
-            assert!(
-                row_activity
-                    .iter()
-                    .zip(&ry)
-                    .all(|(a, b)| (a - b).abs() <= 1e-8)
-            );
+            assert!(row_activity.iter().zip(&ry).all(|(a, b)| (a - b).abs() <= 1e-8));
         }
-        eprintln!(
-            "coupled grid: nnz(L)={nnz}, refactor={:?}, solve={:?}",
-            factor / 6,
-            solve / 6
-        );
+        eprintln!("coupled grid: nnz(L)={nnz}, refactor={:?}, solve={:?}", factor / 6, solve / 6);
     }
 
     #[test]
@@ -9709,20 +9419,10 @@ mod tests {
         let (upper, _) = permuted_upper(&pattern, &inv, &Control::default()).unwrap();
         let mut scratch = MemBuffer::new(SparsePlan::analysis_scratch(n, pattern.row.len()));
         let mut etree_buf = vec![0usize; n];
-        let tree = qr::col_etree(
-            upper.view(),
-            None,
-            &mut etree_buf,
-            MemStack::new(&mut scratch),
-        );
+        let tree = qr::col_etree(upper.view(), None, &mut etree_buf, MemStack::new(&mut scratch));
         let (counts, _) =
             bounded_column_counts(&upper, tree.into_inner(), 0, &Control::default()).unwrap();
-        let tree = qr::col_etree(
-            upper.view(),
-            None,
-            &mut etree_buf,
-            MemStack::new(&mut scratch),
-        );
+        let tree = qr::col_etree(upper.view(), None, &mut etree_buf, MemStack::new(&mut scratch));
         let unrelaxed = supernodal::factorize_supernodal_symbolic_cholesky(
             upper.view(),
             tree,
@@ -9794,17 +9494,9 @@ mod tests {
             };
             let augmented = formulation == KktFormulation::Augmented;
             let required = if augmented {
-                AugmentedKkt::analyze(f, &opt, &ctl)
-                    .unwrap()
-                    .state
-                    .sparse
-                    .required
+                AugmentedKkt::analyze(f, &opt, &ctl).unwrap().state.sparse.required
             } else {
-                NormalEquationsKkt::analyze(f, &opt, &ctl)
-                    .unwrap()
-                    .solve_state
-                    .sparse
-                    .required
+                NormalEquationsKkt::analyze(f, &opt, &ctl).unwrap().solve_state.sparse.required
             };
             let summary = probe_kkt_cost(f, &opt, &ctl).unwrap();
             assert_eq!(
@@ -9837,10 +9529,7 @@ mod tests {
                 deadline: Some(Instant::now()),
                 ..ctl
             };
-            assert_eq!(
-                probe_kkt_cost(f, &opt, &stopped),
-                Err(KktError::Interrupted)
-            );
+            assert_eq!(probe_kkt_cost(f, &opt, &stopped), Err(KktError::Interrupted));
         }
     }
 
@@ -9881,11 +9570,8 @@ mod tests {
         let k = WOODBURY_BATCH + 1;
         let mut columns: Vec<_> = (0..m - 1).map(|i| vec![(i, 1.0), (i + 1, -0.5)]).collect();
         columns.push(vec![(0, -0.5), (m - 1, 1.0)]);
-        columns.extend((0..k).map(|j| {
-            (0..m)
-                .map(|i| (i, ((i as usize + j) as f64).cos()))
-                .collect()
-        }));
+        columns
+            .extend((0..k).map(|j| (0..m).map(|i| (i, ((i as usize + j) as f64).cos())).collect()));
         let p = Problem::new(m as usize, &columns, vec![]);
         let opt = KktOptions {
             formulation: KktFormulation::NormalEquations,
@@ -9904,10 +9590,7 @@ mod tests {
             let (result, calls) =
                 allocations::count_size(size, || NormalEquationsKkt::analyze(p.form(), &opt, &ctl));
             let mut ne = result.unwrap();
-            assert!(
-                calls > 0,
-                "allocator missed the numeric allocation of {size} bytes"
-            );
+            assert!(calls > 0, "allocator missed the numeric allocation of {size} bytes");
             assert_eq!(summary.estimated_bytes, ne.solve_state.sparse.required);
             compare(
                 &mut ne,
@@ -9985,14 +9668,9 @@ mod tests {
         let tree = qr::col_etree(upper.view(), None, &mut etree, MemStack::new(&mut scratch));
         let result = bounded_column_counts(&upper, tree.into_inner(), 0, &ctl);
         let elapsed = start.elapsed();
-        assert!(
-            matches!(result, Err(KktError::MemoryBudget { required_bytes, limit_bytes })
-            if required_bytes > limit_bytes && required_bytes <= limit_bytes + n * 16)
-        );
-        assert!(
-            elapsed < Duration::from_millis(200),
-            "symbolic cutoff took {elapsed:?}"
-        );
+        assert!(matches!(result, Err(KktError::MemoryBudget { required_bytes, limit_bytes })
+            if required_bytes > limit_bytes && required_bytes <= limit_bytes + n * 16));
+        assert!(elapsed < Duration::from_millis(200), "symbolic cutoff took {elapsed:?}");
     }
 
     #[test]
@@ -10019,14 +9697,9 @@ mod tests {
         let start = Instant::now();
         let result = probe_kkt_cost(p.form(), &opt, &ctl);
         let elapsed = start.elapsed();
-        assert!(
-            matches!(result, Err(KktError::MemoryBudget {required_bytes, limit_bytes})
-            if required_bytes > limit_bytes && limit_bytes == ctl.max_bytes)
-        );
-        assert!(
-            elapsed < Duration::from_millis(200),
-            "normal cutoff took {elapsed:?}"
-        );
+        assert!(matches!(result, Err(KktError::MemoryBudget {required_bytes, limit_bytes})
+            if required_bytes > limit_bytes && limit_bytes == ctl.max_bytes));
+        assert!(elapsed < Duration::from_millis(200), "normal cutoff took {elapsed:?}");
     }
 
     #[test]
@@ -10084,10 +9757,7 @@ mod tests {
             let as_cost = forced(KktFormulation::Augmented);
             let ne_cost = forced(KktFormulation::NormalEquations);
             assert_eq!(auto, if dense_hubs { as_cost } else { ne_cost });
-            assert_eq!(
-                as_cost.estimated_flops < ne_cost.estimated_flops,
-                dense_hubs
-            );
+            assert_eq!(as_cost.estimated_flops < ne_cost.estimated_flops, dense_hubs);
             let mut system = analyze_kkt(p.form(), &opt, &ctl).unwrap();
             let h = vec![1.0; n as usize];
             let reg = Reg {
@@ -10162,16 +9832,8 @@ mod tests {
             }
             ne.refactor(&vec![h; f.num_vars()], reg, &ctl).unwrap();
             ne.solve(&rx, &ry, &mut dx, &mut dy, &ctl).unwrap();
-            assert!(
-                dx.iter()
-                    .zip(&expected_x)
-                    .all(|(x, v)| (x - v).abs() < 1e-10)
-            );
-            assert!(
-                dy.iter()
-                    .zip(&expected_y)
-                    .all(|(y, v)| (y - v).abs() < 1e-10)
-            );
+            assert!(dx.iter().zip(&expected_x).all(|(x, v)| (x - v).abs() < 1e-10));
+            assert!(dy.iter().zip(&expected_y).all(|(y, v)| (y - v).abs() < 1e-10));
         }
     }
 
@@ -10259,10 +9921,7 @@ mod tests {
             max_bytes: common_bytes(f) + 8 * 4096 * 160 - 1,
             ..Control::default()
         };
-        assert!(matches!(
-            NormalLayout::new(f, &opt, &ctl),
-            Err(KktError::MemoryBudget { .. })
-        ));
+        assert!(matches!(NormalLayout::new(f, &opt, &ctl), Err(KktError::MemoryBudget { .. })));
         let mut auto = analyze_kkt(f, &opt, &ctl).unwrap();
         let stats = auto
             .refactor(
@@ -10279,10 +9938,7 @@ mod tests {
 
     #[test]
     fn parallel_assembly_is_bitwise_deterministic_and_reuses_its_workspace() {
-        let workers = rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .build()
-            .unwrap();
+        let workers = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         workers.install(|| {
             let m = PARALLEL_ASSEMBLY_ROWS;
             let last = m as u32 - 1;
@@ -10345,10 +10001,7 @@ mod tests {
                     &parallel.solve_state.sparse.values,
                     &serial.solve_state.sparse.values
                 ));
-                assert!(bitwise_equal(
-                    &parallel.diagonal_base,
-                    &serial.diagonal_base
-                ));
+                assert!(bitwise_equal(&parallel.diagonal_base, &serial.diagonal_base));
             }
 
             // Only three rows couple to variables. Collapsing the isolated
@@ -10384,9 +10037,7 @@ mod tests {
             parallel.refactor(&h, reg, &par).unwrap();
             parallel.solve(&rx, &ry, &mut dx, &mut dy, &par).unwrap();
             oracle.refactor(&h, reg, &seq).unwrap();
-            oracle
-                .solve(&rx, &[0.25, -0.125, 0.25], &mut ox, &mut oy, &seq)
-                .unwrap();
+            oracle.solve(&rx, &[0.25, -0.125, 0.25], &mut ox, &mut oy, &seq).unwrap();
             assert!(dx.iter().zip(ox).all(|(x, y)| (x - y).abs() < 1e-10));
             for (i, &y) in dy.iter().enumerate() {
                 let expected = if i == 0 {
@@ -10425,13 +10076,7 @@ mod tests {
             Reg::default(),
             &ctl,
         );
-        compare(
-            &mut AugmentedKkt::analyze(f, &opt, &ctl).unwrap(),
-            f,
-            &h,
-            Reg::default(),
-            &ctl,
-        );
+        compare(&mut AugmentedKkt::analyze(f, &opt, &ctl).unwrap(), f, &h, Reg::default(), &ctl);
     }
 
     fn check_reuse(system: &mut dyn NewtonSystem, f: Form<'_>, reg: Reg, ctl: &Control<'_>) {
@@ -10478,14 +10123,7 @@ mod tests {
         };
         let mut ne = NormalEquationsKkt::analyze(f, &opt, &ctl).unwrap();
         assert_eq!(ne.solve_state.dense.len(), 5);
-        assert!(
-            ne.solve_state
-                .sparse
-                .permutation
-                .iter()
-                .enumerate()
-                .any(|(i, &j)| i != j)
-        );
+        assert!(ne.solve_state.sparse.permutation.iter().enumerate().any(|(i, &j)| i != j));
         check_reuse(&mut ne, f, reg, &ctl);
         let mut aug = AugmentedKkt::analyze(f, &opt, &ctl).unwrap();
         check_reuse(&mut aug, f, reg, &ctl);
@@ -10516,17 +10154,10 @@ mod tests {
             ne.solve_state.sparse.numeric.symbolic,
             SymbolicCholeskyRaw::Supernodal(_)
         ));
-        assert!(matches!(
-            aug.state.sparse.numeric.symbolic,
-            SymbolicCholeskyRaw::Supernodal(_)
-        ));
+        assert!(matches!(aug.state.sparse.numeric.symbolic, SymbolicCholeskyRaw::Supernodal(_)));
         let mut h = vec![1.0; f.num_vars()];
         let storage = |s: &SparseFactor| {
-            (
-                s.values.as_ptr(),
-                s.numeric.factor.as_ptr(),
-                s.numeric.scratch.as_ptr(),
-            )
+            (s.values.as_ptr(), s.numeric.factor.as_ptr(), s.numeric.scratch.as_ptr())
         };
         let buffers = (storage(&ne.solve_state.sparse), storage(&aug.state.sparse));
         ne.refactor(&h, reg, &ctl).unwrap();
@@ -10550,14 +10181,8 @@ mod tests {
             let (result, kernel_calls) =
                 allocations::count(|| aug.state.sparse.factorize(aug.state.kept_cols.len()));
             result.unwrap();
-            assert_eq!(
-                aug_calls, kernel_calls,
-                "augmented assembly added allocations"
-            );
-            assert_eq!(
-                (storage(&ne.solve_state.sparse), storage(&aug.state.sparse)),
-                buffers
-            );
+            assert_eq!(aug_calls, kernel_calls, "augmented assembly added allocations");
+            assert_eq!((storage(&ne.solve_state.sparse), storage(&aug.state.sparse)), buffers);
             compare(&mut ne, f, &h, reg, &ctl);
             compare(&mut aug, f, &h, reg, &ctl);
         }
@@ -10581,9 +10206,7 @@ mod tests {
         });
         assert_eq!(result.unwrap().pivot_perturbations, 3);
         assert_eq!(calls, 0);
-        let stats = ne
-            .solve(&[1.0], &[v, v, 0.0], &mut [0.0], &mut [0.0; 3], &ctl)
-            .unwrap();
+        let stats = ne.solve(&[1.0], &[v, v, 0.0], &mut [0.0], &mut [0.0; 3], &ctl).unwrap();
         assert!(stats.max_residual <= 1e-12);
     }
 
@@ -10651,10 +10274,7 @@ mod tests {
         let base = SparsePlan::base_bytes(plan.pattern.dim, plan.pattern.row.len(), layout.extra);
         let old_numeric_peak = sum(
             base,
-            sum(
-                bytes(plan.sparse.len, 16),
-                plan.sparse.numeric_req.unaligned_bytes_required(),
-            ),
+            sum(bytes(plan.sparse.len, 16), plan.sparse.numeric_req.unaligned_bytes_required()),
         );
         assert!(
             probe.estimated_bytes + bytes(plan.sparse.len, 6) <= old_numeric_peak,
@@ -10722,21 +10342,12 @@ mod tests {
             .collect();
         let p = Problem::new(n, &columns, vec![]);
         let f = p.form();
-        let h: Vec<f64> = (0..f.num_vars())
-            .map(|j| 0.5 + ((j % 13) as f64) * 0.25)
-            .collect();
-        let rx: Vec<f64> = (0..f.num_vars())
-            .map(|j| ((j * 7) % 19) as f64 - 9.0)
-            .collect();
-        let ry: Vec<f64> = (0..f.num_rows())
-            .map(|i| ((i * 5) % 17) as f64 - 8.0)
-            .collect();
+        let h: Vec<f64> = (0..f.num_vars()).map(|j| 0.5 + ((j % 13) as f64) * 0.25).collect();
+        let rx: Vec<f64> = (0..f.num_vars()).map(|j| ((j * 7) % 19) as f64 - 9.0).collect();
+        let ry: Vec<f64> = (0..f.num_rows()).map(|i| ((i * 5) % 17) as f64 - 8.0).collect();
         let reg = Reg::default();
 
-        let workers = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap();
+        let workers = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
 
         for formulation in [KktFormulation::NormalEquations, KktFormulation::Augmented] {
             let opt = KktOptions {
@@ -10757,13 +10368,8 @@ mod tests {
             seq_kkt.refactor(&h, reg, &seq_ctl).unwrap();
             let mut dx_seq = vec![0.0; f.num_vars()];
             let mut dy_seq = vec![0.0; f.num_rows()];
-            let seq_stats = seq_kkt
-                .solve(&rx, &ry, &mut dx_seq, &mut dy_seq, &seq_ctl)
-                .unwrap();
-            assert!(
-                seq_stats.max_residual <= 1e-10,
-                "{formulation:?} seq residual"
-            );
+            let seq_stats = seq_kkt.solve(&rx, &ry, &mut dx_seq, &mut dy_seq, &seq_ctl).unwrap();
+            assert!(seq_stats.max_residual <= 1e-10, "{formulation:?} seq residual");
 
             let (dx_par, dy_par, par_stats) = workers.install(|| {
                 let mut par_kkt = analyze_kkt(f, &opt, &par_ctl).unwrap();
@@ -10773,10 +10379,7 @@ mod tests {
                 let stats = par_kkt.solve(&rx, &ry, &mut dx, &mut dy, &par_ctl).unwrap();
                 (dx, dy, stats)
             });
-            assert!(
-                par_stats.max_residual <= 1e-10,
-                "{formulation:?} par residual"
-            );
+            assert!(par_stats.max_residual <= 1e-10, "{formulation:?} par residual");
             for (a, b) in dx_seq.iter().zip(&dx_par) {
                 assert!(
                     (a - b).abs() <= 1e-10 * (1.0 + a.abs()),
@@ -10831,14 +10434,8 @@ mod tests {
             let t4 = probe.estimated_throughput_flops_per_sec(4);
             let t12 = probe.estimated_throughput_flops_per_sec(12);
             assert!(t1 > 15e9 && t1 < 40e9, "unexpected 1T rate {t1}");
-            assert!(
-                t4 > t1 * 1.8 && t4 < t1 * 4.0,
-                "unexpected 4T rate {t4} vs {t1}"
-            );
-            assert!(
-                t12 > t4 * 1.5 && t12 < t1 * 12.0,
-                "unexpected 12T rate {t12} vs {t4}"
-            );
+            assert!(t4 > t1 * 1.8 && t4 < t1 * 4.0, "unexpected 4T rate {t4} vs {t1}");
+            assert!(t12 > t4 * 1.5 && t12 < t1 * 12.0, "unexpected 12T rate {t12} vs {t4}");
             assert!(
                 40.0 * probe.estimated_factor_seconds_for_threads(1) <= 750.0,
                 "40 iters at 1T should fit 1500s TL (allowance 750s)"
@@ -10849,10 +10446,7 @@ mod tests {
 
     #[test]
     fn parallel_4t_matches_1t_on_symbolic_numeric_assembly_woodbury_and_spmv() {
-        let workers = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap();
+        let workers = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
 
         // 1. Symbolic normal_pattern (with dense rows for early exit), nnz-triggered
         //    parallel AssemblyLane (m = 600 < 8_000, nnz = 120_000 >= 100_000),
@@ -10916,28 +10510,17 @@ mod tests {
             "expected nnz-triggered parallel assembly lanes for m={m}, nnz={}",
             f.structural.row.len()
         );
-        assert_eq!(
-            probe_par.estimated_bytes,
-            ne_par.solve_state.sparse.required
-        );
+        assert_eq!(probe_par.estimated_bytes, ne_par.solve_state.sparse.required);
 
-        let h: Vec<f64> = (0..f.num_vars())
-            .map(|j| 0.5 + (j % 13) as f64 * 0.25)
-            .collect();
-        let rx: Vec<f64> = (0..f.num_vars())
-            .map(|j| ((j * 7) % 19) as f64 - 9.0)
-            .collect();
-        let ry: Vec<f64> = (0..f.num_rows())
-            .map(|i| ((i * 5) % 17) as f64 - 8.0)
-            .collect();
+        let h: Vec<f64> = (0..f.num_vars()).map(|j| 0.5 + (j % 13) as f64 * 0.25).collect();
+        let rx: Vec<f64> = (0..f.num_vars()).map(|j| ((j * 7) % 19) as f64 - 9.0).collect();
+        let ry: Vec<f64> = (0..f.num_rows()).map(|i| ((i * 5) % 17) as f64 - 8.0).collect();
         let reg = Reg::default();
 
         ne_seq.refactor(&h, reg, &seq_ctl).unwrap();
         let mut dx_seq = vec![0.0; f.num_vars()];
         let mut dy_seq = vec![0.0; f.num_rows()];
-        ne_seq
-            .solve(&rx, &ry, &mut dx_seq, &mut dy_seq, &seq_ctl)
-            .unwrap();
+        ne_seq.solve(&rx, &ry, &mut dx_seq, &mut dy_seq, &seq_ctl).unwrap();
 
         let (dx_par, dy_par) = workers.install(|| {
             ne_par.refactor(&h, reg, &par_ctl).unwrap();
@@ -10946,12 +10529,7 @@ mod tests {
             ne_par.solve(&rx, &ry, &mut dx, &mut dy, &par_ctl).unwrap();
             (dx, dy)
         });
-        for (a, b) in ne_seq
-            .solve_state
-            .sparse
-            .values
-            .iter()
-            .zip(&ne_par.solve_state.sparse.values)
+        for (a, b) in ne_seq.solve_state.sparse.values.iter().zip(&ne_par.solve_state.sparse.values)
         {
             assert!(
                 (a - b).abs() <= 1e-12 * (1.0 + a.abs()),
@@ -10959,16 +10537,10 @@ mod tests {
             );
         }
         for (a, b) in dx_seq.iter().zip(&dx_par) {
-            assert!(
-                (a - b).abs() <= 1e-10 * (1.0 + a.abs()),
-                "4T NE dx mismatch: seq={a} par={b}"
-            );
+            assert!((a - b).abs() <= 1e-10 * (1.0 + a.abs()), "4T NE dx mismatch: seq={a} par={b}");
         }
         for (a, b) in dy_seq.iter().zip(&dy_par) {
-            assert!(
-                (a - b).abs() <= 1e-10 * (1.0 + a.abs()),
-                "4T NE dy mismatch: seq={a} par={b}"
-            );
+            assert!((a - b).abs() <= 1e-10 * (1.0 + a.abs()), "4T NE dy mismatch: seq={a} par={b}");
         }
 
         // 2. Parallel Woodbury border (k >= 16).
@@ -11002,23 +10574,15 @@ mod tests {
         assert!(w_seq.solve_state.dense.len() >= 16);
         assert_eq!(w_seq.solve_state.dense.len(), w_par.solve_state.dense.len());
 
-        let wh: Vec<f64> = (0..wf.num_vars())
-            .map(|j| 1.0 + (j % 7) as f64 * 0.3)
-            .collect();
-        let wrx: Vec<f64> = (0..wf.num_vars())
-            .map(|j| ((j * 3) % 11) as f64 - 5.0)
-            .collect();
-        let wry: Vec<f64> = (0..wf.num_rows())
-            .map(|i| ((i * 7) % 13) as f64 - 6.0)
-            .collect();
+        let wh: Vec<f64> = (0..wf.num_vars()).map(|j| 1.0 + (j % 7) as f64 * 0.3).collect();
+        let wrx: Vec<f64> = (0..wf.num_vars()).map(|j| ((j * 3) % 11) as f64 - 5.0).collect();
+        let wry: Vec<f64> = (0..wf.num_rows()).map(|i| ((i * 7) % 13) as f64 - 6.0).collect();
 
         let stats_seq = w_seq.refactor(&wh, reg, &seq_ctl).unwrap();
         assert!(stats_seq.used_woodbury);
         let mut wdx_seq = vec![0.0; wf.num_vars()];
         let mut wdy_seq = vec![0.0; wf.num_rows()];
-        w_seq
-            .solve(&wrx, &wry, &mut wdx_seq, &mut wdy_seq, &seq_ctl)
-            .unwrap();
+        w_seq.solve(&wrx, &wry, &mut wdx_seq, &mut wdy_seq, &seq_ctl).unwrap();
 
         let (wdx_par, wdy_par) = workers.install(|| {
             let stats_par = w_par.refactor(&wh, reg, &par_ctl).unwrap();
@@ -11066,10 +10630,7 @@ mod tests {
             primal: 1e-4,
             dual: 1e-4,
         };
-        let workers = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap();
+        let workers = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
         let ctl = Control {
             threads: 4,
             ..Control::default()
@@ -11182,10 +10743,7 @@ mod tests {
         }
         let p = Problem::new(m, &columns, vec![0, 1, (m - 1) as u32]);
         let f = p.form();
-        let workers = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap();
+        let workers = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
         let seq_ctl = Control {
             threads: 1,
             ..Default::default()
@@ -11220,23 +10778,15 @@ mod tests {
         );
         assert!(ne_par.solve_state.csr.is_none());
 
-        let h: Vec<f64> = (0..f.num_vars())
-            .map(|j| 0.5 + (j % 11) as f64 * 0.25)
-            .collect();
-        let rx: Vec<f64> = (0..f.num_vars())
-            .map(|j| ((j * 7) % 19) as f64 * 0.1 - 0.9)
-            .collect();
-        let ry: Vec<f64> = (0..f.num_rows())
-            .map(|i| ((i * 5) % 17) as f64 * 0.1 - 0.8)
-            .collect();
+        let h: Vec<f64> = (0..f.num_vars()).map(|j| 0.5 + (j % 11) as f64 * 0.25).collect();
+        let rx: Vec<f64> = (0..f.num_vars()).map(|j| ((j * 7) % 19) as f64 * 0.1 - 0.9).collect();
+        let ry: Vec<f64> = (0..f.num_rows()).map(|i| ((i * 5) % 17) as f64 * 0.1 - 0.8).collect();
         let reg = Reg::default();
 
         ne_seq.refactor(&h, reg, &seq_ctl).unwrap();
         let mut dx_seq = vec![0.0; f.num_vars()];
         let mut dy_seq = vec![0.0; f.num_rows()];
-        ne_seq
-            .solve(&rx, &ry, &mut dx_seq, &mut dy_seq, &seq_ctl)
-            .unwrap();
+        ne_seq.solve(&rx, &ry, &mut dx_seq, &mut dy_seq, &seq_ctl).unwrap();
 
         let (dx_par, dy_par) = workers.install(|| {
             ne_par.refactor(&h, reg, &par_ctl).unwrap();
@@ -11245,12 +10795,7 @@ mod tests {
             ne_par.solve(&rx, &ry, &mut dx, &mut dy, &par_ctl).unwrap();
             (dx, dy)
         });
-        for (a, b) in ne_seq
-            .solve_state
-            .sparse
-            .values
-            .iter()
-            .zip(&ne_par.solve_state.sparse.values)
+        for (a, b) in ne_seq.solve_state.sparse.values.iter().zip(&ne_par.solve_state.sparse.values)
         {
             assert!(
                 (a - b).abs() <= 1e-12 * (1.0 + a.abs()),
@@ -11287,10 +10832,7 @@ mod tests {
             pattern.row.extend(i..(i + band).min(n));
             pattern.ptr.push(pattern.row.len());
         }
-        let workers = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap();
+        let workers = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
         let seq_ctl = Control {
             threads: 1,
             ..Default::default()
@@ -11368,19 +10910,14 @@ mod tests {
             .collect();
         let p = Problem::new(m, &columns, (0..m as u32).collect());
         let f = p.form();
-        let workers = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap();
+        let workers = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
         let ctl = Control {
             threads: 4,
             max_bytes: 8usize << 30,
             ..Default::default()
         };
         let t0 = Instant::now();
-        let probed = workers
-            .install(|| probe_kkt_plan(f, &KktOptions::default(), &ctl))
-            .unwrap();
+        let probed = workers.install(|| probe_kkt_plan(f, &KktOptions::default(), &ctl)).unwrap();
         assert!(probed.summary.selected_augmented);
         assert!(
             t0.elapsed() < Duration::from_secs(2),
@@ -11432,12 +10969,7 @@ mod tests {
         let (upper_ours, _) = permuted_upper(&pattern, &inv, &ctl).unwrap();
         let mut etree = vec![0usize; n];
         let mut cnt_buf = MemBuffer::new(qr::col_etree_scratch::<usize>(n, n));
-        let tree = qr::col_etree(
-            upper_ours.view(),
-            None,
-            &mut etree,
-            MemStack::new(&mut cnt_buf),
-        );
+        let tree = qr::col_etree(upper_ours.view(), None, &mut etree, MemStack::new(&mut cnt_buf));
         let (_, fill_ours) =
             bounded_column_counts(&upper_ours, tree.into_inner(), 0, &ctl).unwrap();
 
@@ -11453,12 +10985,8 @@ mod tests {
         )
         .unwrap();
         let (upper_faer, _) = permuted_upper(&pattern, &faer_inv, &ctl).unwrap();
-        let tree_faer = qr::col_etree(
-            upper_faer.view(),
-            None,
-            &mut etree,
-            MemStack::new(&mut cnt_buf),
-        );
+        let tree_faer =
+            qr::col_etree(upper_faer.view(), None, &mut etree, MemStack::new(&mut cnt_buf));
         let (_, fill_faer) =
             bounded_column_counts(&upper_faer, tree_faer.into_inner(), 0, &ctl).unwrap();
         assert!(
@@ -11514,10 +11042,7 @@ mod tests {
             "expected Interrupted, got ok={}",
             res.is_ok()
         );
-        assert!(
-            dt < Duration::from_millis(250),
-            "mid-AMD cancel took {dt:?} on 170k-node graph"
-        );
+        assert!(dt < Duration::from_millis(250), "mid-AMD cancel took {dt:?} on 170k-node graph");
     }
 
     #[test]
@@ -11650,9 +11175,7 @@ mod tests {
         };
         let fstats = kkt.refactor(&h, reg, &ctl).unwrap();
         assert_eq!(fstats.pivot_perturbations, 0);
-        let rx: Vec<f64> = (0..n_total)
-            .map(|j| ((j % 11) as f64 - 5.0) * 0.25)
-            .collect();
+        let rx: Vec<f64> = (0..n_total).map(|j| ((j % 11) as f64 - 5.0) * 0.25).collect();
         let ry: Vec<f64> = (0..m).map(|i| ((i % 9) as f64 - 4.0) * 0.5).collect();
         let mut dx = vec![0.0; n_total];
         let mut dy = vec![0.0; m];
@@ -11713,11 +11236,8 @@ mod tests {
         let raw_r1 = (ry[1] - reg.dual * dy[1] - 1.5 * dx[1] - 0.5 * dx[2]).abs();
         assert!(raw_r1 > 0.0);
         // Zero out dx[2]'s contribution to row 1 by testing a decoupled zero row:
-        let p_decoupled = Problem::new(
-            4,
-            &[vec![(0, 2.0)], vec![(1, 1.5)], vec![], vec![(3, 1.0)]],
-            vec![],
-        );
+        let p_decoupled =
+            Problem::new(4, &[vec![(0, 2.0)], vec![(1, 1.5)], vec![], vec![(3, 1.0)]], vec![]);
         let fd = p_decoupled.form();
         let mut work_d = Refinement::new(fd);
         let dy0_d = (2.0 + 2.0 * 1.0) / (4.0 + reg.dual);
@@ -11891,10 +11411,7 @@ mod tests {
         }
 
         for &threads in &[4usize, 8, 14, 16] {
-            let workers = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
+            let workers = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
             let par_ctl = Control {
                 threads,
                 ..Default::default()
@@ -11997,10 +11514,7 @@ mod tests {
             ry[i] += reg.dual * dy[i];
         }
         for &threads in &[1usize, 4, 8, 14, 16] {
-            let workers = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
+            let workers = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
             let ctl = Control {
                 threads,
                 ..Default::default()
@@ -12151,10 +11665,7 @@ mod tests {
         };
         let (perm1, inv1) = mlnd_order_interruptible(&pat, amd::Control::default(), &ctl1).unwrap();
         let (perm4, inv4) = mlnd_order_interruptible(&pat, amd::Control::default(), &ctl4).unwrap();
-        assert_eq!(
-            perm1, perm4,
-            "MLND permutation must be deterministic across threads"
-        );
+        assert_eq!(perm1, perm4, "MLND permutation must be deterministic across threads");
         assert_eq!(inv1, inv4);
         assert_eq!(perm1.len(), n);
         // Bijection check + isolated first, dense last.
@@ -12226,9 +11737,7 @@ mod tests {
                     rhs_multi[c * n + i] = v;
                     expected[c * n + i] = v;
                 }
-                factor
-                    .numeric
-                    .solve(&mut expected[c * n..(c + 1) * n], n, 1);
+                factor.numeric.solve(&mut expected[c * n..(c + 1) * n], n, 1);
             }
             factor.numeric.solve(&mut rhs_multi, n, cols);
             assert_eq!(
@@ -12328,10 +11837,7 @@ mod tests {
 
         let mut x_ref: Option<Vec<f64>> = None;
         for &threads in &[1usize, 4, 8, 16] {
-            let workers = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
+            let workers = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
             let ctl = Control {
                 threads,
                 ..Default::default()
@@ -12415,23 +11921,16 @@ mod tests {
         let prob = Problem::new(m, &columns, vec![]);
         let f = prob.form();
         // Near-zero barrier diagonal on the first 32 variables + exact-zero dual reg.
-        let h: Vec<f64> = (0..ncols)
-            .map(|j| if j < 32 { 1e-8 } else { 1.5 })
-            .collect();
+        let h: Vec<f64> = (0..ncols).map(|j| if j < 32 { 1e-8 } else { 1.5 }).collect();
         let reg = Reg {
             primal: 0.0,
             dual: 0.0,
         };
-        let rx: Vec<f64> = (0..ncols)
-            .map(|j| ((j * 7 + 1) % 19) as f64 - 9.0)
-            .collect();
+        let rx: Vec<f64> = (0..ncols).map(|j| ((j * 7 + 1) % 19) as f64 - 9.0).collect();
         let ry: Vec<f64> = (0..m).map(|i| ((i * 5 + 2) % 17) as f64 - 8.0).collect();
 
         for &threads in &[1usize, 4, 8, 16] {
-            let workers = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
+            let workers = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
             let ctl = Control {
                 threads,
                 ..Default::default()
@@ -12526,12 +12025,9 @@ mod tests {
                 dual: 0.0,
             };
             // Build a consistent RHS from a known `(x_true, y_true)` so a true solution exists.
-            let x_true: Vec<f64> = (0..ncols)
-                .map(|j| ((j * 3 + 1) % 11) as f64 * 0.2 - 1.0)
-                .collect();
-            let y_true: Vec<f64> = (0..m)
-                .map(|i| ((i * 5 + 2) % 9) as f64 * 0.25 - 1.0)
-                .collect();
+            let x_true: Vec<f64> =
+                (0..ncols).map(|j| ((j * 3 + 1) % 11) as f64 * 0.2 - 1.0).collect();
+            let y_true: Vec<f64> = (0..m).map(|i| ((i * 5 + 2) % 9) as f64 * 0.25 - 1.0).collect();
             let mut rx = vec![0.0; ncols];
             let mut ry = vec![0.0; m];
             for (j, col) in columns.iter().enumerate() {
@@ -12549,10 +12045,7 @@ mod tests {
             };
             let mut aug = AugmentedKkt::analyze(f, &opt, &ctl).unwrap();
             assert_eq!(
-                matches!(
-                    aug.state.sparse.numeric.symbolic,
-                    SymbolicCholeskyRaw::Supernodal(_)
-                ),
+                matches!(aug.state.sparse.numeric.symbolic, SymbolicCholeskyRaw::Supernodal(_)),
                 expect_supernodal
             );
             let fstats = aug.refactor(&h, reg, &ctl).unwrap();
@@ -12665,19 +12158,11 @@ mod tests {
             let (upper, _) = permuted_upper(&pat, &inv, &ctl1).unwrap();
             let mut scratch = MemBuffer::new(SparsePlan::analysis_scratch(n, nz));
             let mut etree_buf = vec![0usize; n];
-            let tree = qr::col_etree(
-                upper.view(),
-                None,
-                &mut etree_buf,
-                MemStack::new(&mut scratch),
-            );
+            let tree =
+                qr::col_etree(upper.view(), None, &mut etree_buf, MemStack::new(&mut scratch));
             let (counts, _) = bounded_column_counts(&upper, tree.into_inner(), 0, &ctl1).unwrap();
-            let tree = qr::col_etree(
-                upper.view(),
-                None,
-                &mut etree_buf,
-                MemStack::new(&mut scratch),
-            );
+            let tree =
+                qr::col_etree(upper.view(), None, &mut etree_buf, MemStack::new(&mut scratch));
             let unrelaxed = supernodal::factorize_supernodal_symbolic_cholesky(
                 upper.view(),
                 tree,
@@ -12709,10 +12194,7 @@ mod tests {
             }
 
             for &threads in &[4usize, 16] {
-                let workers = rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads)
-                    .build()
-                    .unwrap();
+                let workers = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
                 let ctl_p = Control {
                     threads,
                     ..Default::default()

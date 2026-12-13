@@ -89,9 +89,7 @@ impl CpuInfo {
     }
 
     fn detect_uncached() -> Self {
-        let logical_cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
+        let logical_cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
         #[cfg(target_arch = "x86_64")]
         {
             let (vendor, brand) = detect_x86_cpuid_strings();
@@ -258,10 +256,7 @@ impl HardwareProfile {
         let kappa_chol_peak = (REF_KAPPA_CHOL_PEAK * chol_scale).max(kappa_chol * 2.0);
         let kappa_mem = REF_KAPPA_MEM * mem_scale;
         let kappa_mem_rand = (REF_KAPPA_MEM_RAND * rand_scale).min(kappa_mem);
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         Self {
             schema_version: 2,
             arch: cpu.arch.clone(),
@@ -298,18 +293,12 @@ impl HardwareProfile {
 
     pub fn resolve(explicit_path: Option<&str>) -> Result<(Self, String), String> {
         if let Some(path) = explicit_path {
-            return Ok((
-                Self::load_from_file(Path::new(path))?,
-                format!("file:{path}"),
-            ));
+            return Ok((Self::load_from_file(Path::new(path))?, format!("file:{path}")));
         }
         if let Ok(env_path) = std::env::var("ZLP_HW_PROFILE") {
             let trimmed = env_path.trim();
             if !trimmed.is_empty() {
-                return Ok((
-                    Self::load_from_file(Path::new(trimmed))?,
-                    format!("env:{trimmed}"),
-                ));
+                return Ok((Self::load_from_file(Path::new(trimmed))?, format!("env:{trimmed}")));
             }
         }
         if let Some(def) = Self::default_path().filter(|p| p.is_file())
@@ -390,9 +379,7 @@ impl HardwareProfile {
             ("simplex_beta2", self.simplex_beta2),
         ] {
             if !val.is_finite() || val <= 0.0 {
-                return Err(format!(
-                    "Non-positive or non-finite value for '{name}': {val}"
-                ));
+                return Err(format!("Non-positive or non-finite value for '{name}': {val}"));
             }
         }
         Ok(())
@@ -495,11 +482,7 @@ fn adaptive_gamma_matrix_dim(chol_gflops_1t: f64) -> usize {
 fn time_llt_1t(n: usize, min_secs: f64, min_iters: u64) -> (f64, f64) {
     let base = make_spd_mat(n);
     let params = Default::default();
-    let mut mem = MemBuffer::new(dense_llt::cholesky_in_place_scratch::<f64>(
-        n,
-        Par::Seq,
-        params,
-    ));
+    let mut mem = MemBuffer::new(dense_llt::cholesky_in_place_scratch::<f64>(n, Par::Seq, params));
     let mut work = base.clone();
     let _ = dense_llt::cholesky_in_place(
         work.as_mut(),
@@ -582,11 +565,8 @@ fn bench_cholesky_and_lblt() -> (f64, f64, f64, f64) {
         }
     });
     let params = Default::default();
-    let mut mem = MemBuffer::new(dense_lblt::cholesky_in_place_scratch::<usize, f64>(
-        n,
-        Par::Seq,
-        params,
-    ));
+    let mut mem =
+        MemBuffer::new(dense_lblt::cholesky_in_place_scratch::<usize, f64>(n, Par::Seq, params));
     let mut work = base_indef.clone();
     let mut subdiag = Diag::<f64>::zeros(n);
     let (mut pf, mut pi) = (vec![0usize; n], vec![0usize; n]);
@@ -715,11 +695,8 @@ fn bench_memory_bandwidth() -> f64 {
 fn bench_sparse_spmv() -> f64 {
     let (rows, cols, deg) = (20_000usize, 40_000usize, 10usize);
     let nnz = cols * deg;
-    let (mut col_start, mut row_idx, mut vals) = (
-        Vec::with_capacity(cols + 1),
-        Vec::with_capacity(nnz),
-        Vec::with_capacity(nnz),
-    );
+    let (mut col_start, mut row_idx, mut vals) =
+        (Vec::with_capacity(cols + 1), Vec::with_capacity(nnz), Vec::with_capacity(nnz));
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     col_start.push(0);
     for _ in 0..cols {

@@ -241,10 +241,8 @@ impl DualRhs {
     ) {
         let eps = self.primal_tol;
         let n = self.num_row;
-        for ((dst, &v), &col) in self.work_infeas[..n]
-            .iter_mut()
-            .zip(&basic_primal[..n])
-            .zip(&base_index[..n])
+        for ((dst, &v), &col) in
+            self.work_infeas[..n].iter_mut().zip(&basic_primal[..n]).zip(&base_index[..n])
         {
             *dst = row_infeas(v, work_bounds[col], eps);
         }
@@ -590,13 +588,7 @@ impl DualRhs {
         let weights = self.work_weight.as_slice();
 
         let mut best = (0.0, None);
-        scan_merits::<true>(
-            &infeas[start..n],
-            &weights[start..n],
-            start,
-            eps2,
-            &mut best,
-        );
+        scan_merits::<true>(&infeas[start..n], &weights[start..n], start, eps2, &mut best);
         scan_merits::<true>(&infeas[..start], &weights[..start], 0, eps2, &mut best);
         self.best_index = best.1;
         self.best_index
@@ -764,9 +756,7 @@ mod tests {
             aq.set_unit(0);
             framework.update(&mut rhs, &[1, 3], &aq, 0, exact);
             assert_eq!(
-                (0..4)
-                    .map(|i| framework.in_ref_set.contains(i))
-                    .collect::<Vec<_>>(),
+                (0..4).map(|i| framework.in_ref_set.contains(i)).collect::<Vec<_>>(),
                 [false, true, false, true]
             );
             assert_eq!(framework.pivots, 0);

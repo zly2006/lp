@@ -178,10 +178,8 @@ fn parse_cli_args_with_parser(mut parser: lexopt::Parser) -> Result<CliCommand, 
             }
             Long("hw-profile") => {
                 saw_solve_opt.get_or_insert("--hw-profile");
-                hw_profile_path = Some(next_value_string(
-                    &mut parser,
-                    "--hw-profile requires a file path",
-                )?);
+                hw_profile_path =
+                    Some(next_value_string(&mut parser, "--hw-profile requires a file path")?);
             }
             Long("threads") => {
                 saw_solve_opt.get_or_insert("--threads");
@@ -247,10 +245,8 @@ fn parse_cli_args_with_parser(mut parser: lexopt::Parser) -> Result<CliCommand, 
             }
             Long("flamegraph") => {
                 saw_solve_opt.get_or_insert("--flamegraph");
-                flamegraph_path = Some(next_value_string(
-                    &mut parser,
-                    "--flamegraph requires an output path",
-                )?);
+                flamegraph_path =
+                    Some(next_value_string(&mut parser, "--flamegraph requires an output path")?);
             }
             Long("flamegraph-hz") => {
                 saw_solve_opt.get_or_insert("--flamegraph-hz");
@@ -276,14 +272,10 @@ fn parse_cli_args_with_parser(mut parser: lexopt::Parser) -> Result<CliCommand, 
 
     if calibrate {
         if let Some(flag) = saw_solve_opt {
-            return Err(format!(
-                "Option '{flag}' cannot be combined with --calibrate"
-            ));
+            return Err(format!("Option '{flag}' cannot be combined with --calibrate"));
         }
         if let Some(path) = mps_path {
-            return Err(format!(
-                "Unexpected positional argument '{path}' with --calibrate"
-            ));
+            return Err(format!("Unexpected positional argument '{path}' with --calibrate"));
         }
         return Ok(CliCommand::Calibrate(CalibrateArgs {
             save_path: calibrate_save,
@@ -292,7 +284,7 @@ fn parse_cli_args_with_parser(mut parser: lexopt::Parser) -> Result<CliCommand, 
 
     if calibrate_save.is_some() {
         return Err(
-            "Calibration save options (--save / --save-hw-profile) require --calibrate".to_owned(),
+            "Calibration save options (--save / --save-hw-profile) require --calibrate".to_owned()
         );
     }
 
@@ -476,19 +468,10 @@ mod tests {
 
     #[test]
     fn help_and_version_flags() {
-        assert!(matches!(
-            parse_cli_args_from(["--help"]),
-            Ok(CliCommand::Help)
-        ));
+        assert!(matches!(parse_cli_args_from(["--help"]), Ok(CliCommand::Help)));
         assert!(matches!(parse_cli_args_from(["-h"]), Ok(CliCommand::Help)));
-        assert!(matches!(
-            parse_cli_args_from(["--version"]),
-            Ok(CliCommand::Version)
-        ));
-        assert!(matches!(
-            parse_cli_args_from(["-V"]),
-            Ok(CliCommand::Version)
-        ));
+        assert!(matches!(parse_cli_args_from(["--version"]), Ok(CliCommand::Version)));
+        assert!(matches!(parse_cli_args_from(["-V"]), Ok(CliCommand::Version)));
     }
 
     #[test]
@@ -586,10 +569,7 @@ mod tests {
                 parse_cli_args_from(["a.mps", "--method", name]).expect("valid method"),
             );
             assert_eq!(parsed.opts.method, expected_method, "method={name}");
-            assert_eq!(
-                parsed.opts.simplex.method, expected_simplex,
-                "simplex method for {name}"
-            );
+            assert_eq!(parsed.opts.simplex.method, expected_simplex, "simplex method for {name}");
         }
     }
 

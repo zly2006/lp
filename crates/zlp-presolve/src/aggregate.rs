@@ -249,11 +249,8 @@ impl Presolver {
             self.stats.aggregation_rejected_pivot += 1;
             return false;
         }
-        let terms: Vec<_> = self
-            .row_terms(r)
-            .into_iter()
-            .filter(|&(k, _)| k as usize != c)
-            .collect();
+        let terms: Vec<_> =
+            self.row_terms(r).into_iter().filter(|&(k, _)| k as usize != c).collect();
         let column: Vec<_> = self.col_entries[c]
             .iter()
             .filter_map(|&e| {
@@ -284,9 +281,7 @@ impl Presolver {
         let mut remaining_cancellations: usize = column
             .iter()
             .map(|&(row, _)| {
-                terms
-                    .len()
-                    .min(self.row_entries[row as usize].len().saturating_sub(1))
+                terms.len().min(self.row_entries[row as usize].len().saturating_sub(1))
             })
             .sum();
         let singleton_doubleton_ineq = inequality && column.is_empty() && terms.len() == 1;
@@ -363,9 +358,8 @@ impl Presolver {
                     self.col_entry_scratch[self.entries[e as usize].col as usize] = u32::MAX;
                 }
             }
-            remaining_cancellations -= terms
-                .len()
-                .min(self.row_entries[row_idx].len().saturating_sub(1));
+            remaining_cancellations -=
+                terms.len().min(self.row_entries[row_idx].len().saturating_sub(1));
             if delta_nnz > max_fill.saturating_add(remaining_cancellations as isize) {
                 self.stats.aggregation_rejected_fill += 1;
                 return false;
@@ -512,10 +506,8 @@ impl Presolver {
                     continue;
                 }
                 if row_maxima[r] == 0.0 {
-                    row_maxima[r] = row
-                        .iter()
-                        .map(|&e| self.entries[e as usize].val.abs())
-                        .fold(0.0, f64::max);
+                    row_maxima[r] =
+                        row.iter().map(|&e| self.entries[e as usize].val.abs()).fold(0.0, f64::max);
                 }
                 let row_max = row_maxima[r];
                 let end = row.len().min(next_entry + (BATCH_SIZE - candidates.len()));
@@ -592,9 +584,7 @@ impl Presolver {
                 }
                 budget -= col_len;
                 let work = self.col_entries[c].iter().fold(
-                    self.row_entries[r]
-                        .len()
-                        .saturating_mul(self.col_entries[c].len()),
+                    self.row_entries[r].len().saturating_mul(self.col_entries[c].len()),
                     |work, &e| {
                         work.saturating_add(
                             self.row_entries[self.entries[e as usize].row as usize].len(),

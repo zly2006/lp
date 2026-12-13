@@ -152,10 +152,7 @@ impl Scaling {
         costs: Option<&[f64]>,
     ) -> Self {
         let mut scaling = Self::identity(num_row, num_col);
-        if a_value
-            .iter()
-            .all(|v| *v == 0.0 || WELL_SCALED.contains(&v.abs()))
-        {
+        if a_value.iter().all(|v| *v == 0.0 || WELL_SCALED.contains(&v.abs())) {
             return scaling;
         }
         let costs = costs.filter(|v| v.iter().any(|c| *c != 0.0 && c.abs() < 0.1));
@@ -310,10 +307,9 @@ impl Scaling {
         for &r in rows {
             row_factors.include(self.row_scale[r]);
         }
-        let shift = 1.0_f64.clamp(col_factors.min, col_factors.max).clamp(
-            (1.0 / MAX_FACTOR) / row_factors.min,
-            MAX_FACTOR / row_factors.max,
-        );
+        let shift = 1.0_f64
+            .clamp(col_factors.min, col_factors.max)
+            .clamp((1.0 / MAX_FACTOR) / row_factors.min, MAX_FACTOR / row_factors.max);
         if shift != 1.0 {
             for &c in columns {
                 self.col_scale[c] /= shift;
@@ -488,10 +484,7 @@ mod tests {
             apply(&s, &mut lp);
             let after = condition(&lp.a_value, n > 2);
             assert!(lp.a_value[4..].iter().all(|&v| v == 1.0));
-            assert!(
-                before > 1e24 && after < 2.0,
-                "n={n}, condition {before:e} -> {after:e}"
-            );
+            assert!(before > 1e24 && after < 2.0, "n={n}, condition {before:e} -> {after:e}");
         }
     }
 
@@ -523,35 +516,17 @@ mod tests {
                 let cs = s.col_scale[c];
                 for k in lp.a_start[c]..lp.a_start[c + 1] {
                     let rc = s.row_scale[lp.a_index[k]] * cs;
-                    assert_eq!(
-                        (lp.a_value[k] / rc).to_bits(),
-                        original.a_value[k].to_bits()
-                    );
+                    assert_eq!((lp.a_value[k] / rc).to_bits(), original.a_value[k].to_bits());
                 }
-                assert_eq!(
-                    (lp.col_cost[c] / cs).to_bits(),
-                    original.col_cost[c].to_bits()
-                );
+                assert_eq!((lp.col_cost[c] / cs).to_bits(), original.col_cost[c].to_bits());
                 let x = original.col_cost[c];
                 assert_eq!(((x / cs) * cs).to_bits(), x.to_bits());
                 assert_eq!(lp.col_cost[c] * (x / cs), original.col_cost[c] * x);
             }
-            assert_eq!(
-                (lp.col_lb[0] * s.col_scale[0]).to_bits(),
-                (-mantissa).to_bits()
-            );
-            assert_eq!(
-                (lp.col_ub[1] * s.col_scale[1]).to_bits(),
-                mantissa.to_bits()
-            );
-            assert_eq!(
-                (lp.row_lb[0] / s.row_scale[0]).to_bits(),
-                (-mantissa).to_bits()
-            );
-            assert_eq!(
-                (lp.row_ub[1] / s.row_scale[1]).to_bits(),
-                mantissa.to_bits()
-            );
+            assert_eq!((lp.col_lb[0] * s.col_scale[0]).to_bits(), (-mantissa).to_bits());
+            assert_eq!((lp.col_ub[1] * s.col_scale[1]).to_bits(), mantissa.to_bits());
+            assert_eq!((lp.row_lb[0] / s.row_scale[0]).to_bits(), (-mantissa).to_bits());
+            assert_eq!((lp.row_ub[1] / s.row_scale[1]).to_bits(), mantissa.to_bits());
             assert_eq!(
                 (lp.col_lb[1], lp.col_ub[0], lp.row_lb[1], lp.row_ub[0]),
                 (-INF, INF, -INF, INF)
@@ -611,12 +586,7 @@ mod tests {
         );
         assert!(!Scaling::for_model(&lp).scaled);
 
-        let mut lp = model(
-            2,
-            vec![0, 1, 2],
-            vec![0, 1],
-            vec![1.0 / MAX_PRODUCT, MAX_PRODUCT],
-        );
+        let mut lp = model(2, vec![0, 1, 2], vec![0, 1], vec![1.0 / MAX_PRODUCT, MAX_PRODUCT]);
         assert!(Scaling::for_model(&lp).scaled);
         lp.col_cost[0] = f64::MAX;
         assert!(!Scaling::for_model(&lp).scaled);

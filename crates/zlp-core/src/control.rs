@@ -110,10 +110,8 @@ fn detect_host_ram_bytes() -> Option<usize> {
     }
     #[cfg(target_os = "macos")]
     {
-        let output = std::process::Command::new("sysctl")
-            .args(["-n", "hw.memsize"])
-            .output()
-            .ok()?;
+        let output =
+            std::process::Command::new("sysctl").args(["-n", "hw.memsize"]).output().ok()?;
         if !output.status.success() {
             return None;
         }

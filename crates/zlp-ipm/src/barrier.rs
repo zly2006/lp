@@ -132,12 +132,8 @@ struct Bounds {
 impl Bounds {
     fn new(f: Form<'_>) -> Self {
         Self {
-            lower: (0..f.num_vars())
-                .filter(|&j| f.lower[j].is_finite())
-                .collect(),
-            upper: (0..f.num_vars())
-                .filter(|&j| f.upper[j].is_finite())
-                .collect(),
+            lower: (0..f.num_vars()).filter(|&j| f.lower[j].is_finite()).collect(),
+            upper: (0..f.num_vars()).filter(|&j| f.upper[j].is_finite()).collect(),
         }
     }
 
@@ -226,20 +222,17 @@ fn multiply_par_buf(
             if par_buf.len() < n_chunks {
                 par_buf.resize_with(n_chunks, || vec![0.0; m]);
             }
-            par_buf[..n_chunks]
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(task, local)| {
-                    local.fill(0.0);
-                    let start = task * chunk_cols;
-                    let end = (start + chunk_cols).min(a.cols);
-                    for j in start..end {
-                        let xj = x[j];
-                        for k in a.start[j]..a.start[j + 1] {
-                            local[a.row[k] as usize] += a.value[k] * xj;
-                        }
+            par_buf[..n_chunks].par_iter_mut().enumerate().for_each(|(task, local)| {
+                local.fill(0.0);
+                let start = task * chunk_cols;
+                let end = (start + chunk_cols).min(a.cols);
+                for j in start..end {
+                    let xj = x[j];
+                    for k in a.start[j]..a.start[j + 1] {
+                        local[a.row[k] as usize] += a.value[k] * xj;
                     }
-                });
+                }
+            });
             for local in &par_buf[..n_chunks] {
                 add(result, local, 1.0);
             }
@@ -265,20 +258,17 @@ fn transpose_par(f: Form<'_>, y: &[f64], result: &mut [f64], threads: usize) {
     let a = f.structural;
     if threads > 1 && a.row.len() >= PARALLEL_SPMV_NNZ && a.cols >= 256 {
         let chunk_cols = (a.cols / (threads.min(rayon::current_num_threads()) * 4)).clamp(64, 4096);
-        result[..a.cols]
-            .par_chunks_mut(chunk_cols)
-            .enumerate()
-            .for_each(|(ci, out)| {
-                let base = ci * chunk_cols;
-                for (off, val) in out.iter_mut().enumerate() {
-                    let j = base + off;
-                    let mut sum = 0.0;
-                    for k in a.start[j]..a.start[j + 1] {
-                        sum += a.value[k] * y[a.row[k] as usize];
-                    }
-                    *val = sum;
+        result[..a.cols].par_chunks_mut(chunk_cols).enumerate().for_each(|(ci, out)| {
+            let base = ci * chunk_cols;
+            for (off, val) in out.iter_mut().enumerate() {
+                let j = base + off;
+                let mut sum = 0.0;
+                for k in a.start[j]..a.start[j + 1] {
+                    sum += a.value[k] * y[a.row[k] as usize];
                 }
-            });
+                *val = sum;
+            }
+        });
     } else {
         for (j, val) in result.iter_mut().take(a.cols).enumerate() {
             let mut sum = 0.0;
@@ -335,20 +325,17 @@ fn column_product_scales(f: Form<'_>, y: &[f64], result: &mut [f64], threads: us
     let a = f.structural;
     if threads > 1 && a.row.len() >= PARALLEL_SPMV_NNZ && a.cols >= 256 {
         let chunk_cols = (a.cols / (threads.min(rayon::current_num_threads()) * 4)).clamp(64, 4096);
-        result[..a.cols]
-            .par_chunks_mut(chunk_cols)
-            .enumerate()
-            .for_each(|(ci, out)| {
-                let base = ci * chunk_cols;
-                for (off, val) in out.iter_mut().enumerate() {
-                    let j = base + off;
-                    let mut sum = 0.0;
-                    for k in a.start[j]..a.start[j + 1] {
-                        sum += (a.value[k] * y[a.row[k] as usize]).abs();
-                    }
-                    *val = sum;
+        result[..a.cols].par_chunks_mut(chunk_cols).enumerate().for_each(|(ci, out)| {
+            let base = ci * chunk_cols;
+            for (off, val) in out.iter_mut().enumerate() {
+                let j = base + off;
+                let mut sum = 0.0;
+                for k in a.start[j]..a.start[j + 1] {
+                    sum += (a.value[k] * y[a.row[k] as usize]).abs();
                 }
-            });
+                *val = sum;
+            }
+        });
     } else {
         for (j, val) in result.iter_mut().take(a.cols).enumerate() {
             let mut sum = 0.0;
@@ -366,14 +353,11 @@ fn column_product_scales(f: Form<'_>, y: &[f64], result: &mut [f64], threads: us
 fn componentwise_zero(residual: &[f64], scales: &[f64], tol: f64, threads: usize) -> bool {
     if let Some(w) = par_workers(residual.len(), threads) {
         let chunk = vec_chunk(residual.len(), w);
-        residual
-            .par_chunks(chunk)
-            .zip(scales.par_chunks(chunk))
-            .all(|(r_ch, s_ch)| {
-                r_ch.iter()
-                    .zip(s_ch)
-                    .all(|(r, s)| r.is_finite() && s.is_finite() && r.abs() <= tol * s)
-            })
+        residual.par_chunks(chunk).zip(scales.par_chunks(chunk)).all(|(r_ch, s_ch)| {
+            r_ch.iter()
+                .zip(s_ch)
+                .all(|(r, s)| r.is_finite() && s.is_finite() && r.abs() <= tol * s)
+        })
     } else {
         residual
             .iter()
@@ -517,10 +501,7 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 fn dot_par(a: &[f64], b: &[f64], threads: usize) -> f64 {
     if let Some(w) = par_workers(a.len(), threads) {
         let chunk = vec_chunk(a.len(), w);
-        a.par_chunks(chunk)
-            .zip(b.par_chunks(chunk))
-            .map(|(ac, bc)| dot(ac, bc))
-            .sum()
+        a.par_chunks(chunk).zip(b.par_chunks(chunk)).map(|(ac, bc)| dot(ac, bc)).sum()
     } else {
         dot(a, b)
     }
@@ -623,20 +604,14 @@ fn regularization(
     // immediately decaying by 10x and triggering a wasted refactor+retry loop.
     let decay = if prev_retried { 1.0 } else { 0.1 };
     let shift = |base: f64, res: f64, last: f64| {
-        (base * rel_mu.max(res).min(1.0))
-            .max(1e-14)
-            .max(decay * last)
+        (base * rel_mu.max(res).min(1.0)).max(1e-14).max(decay * last)
     };
     let base = Reg::default();
     Reg {
         primal: shift(base.primal, r.dual, previous.primal),
         // Nearly dependent rows can need large multipliers. Limit the row
         // perturbation reg.dual * dy relative to the scale of the RHS.
-        dual: shift(
-            base.dual / (1.0 + norm(y) / r.b_scale),
-            r.primal,
-            previous.dual,
-        ),
+        dual: shift(base.dual / (1.0 + norm(y) / r.b_scale), r.primal, previous.dual),
     }
 }
 
@@ -646,10 +621,7 @@ fn retry_regularization(
     attempt: usize,
     used_augmented: bool,
 ) -> bool {
-    if !matches!(
-        error,
-        KktError::FactorFailed(_) | KktError::InaccurateSolve { .. }
-    ) {
+    if !matches!(error, KktError::FactorFailed(_) | KktError::InaccurateSolve { .. }) {
         return false;
     }
     // Two conservative retries usually suffice. From the late-barrier floor
@@ -796,14 +768,13 @@ fn starting_point(
             }
             if let Some(w) = par_workers(reduced.len(), threads) {
                 let chunk = vec_chunk(reduced.len(), w);
-                reduced
-                    .par_chunks_mut(chunk)
-                    .zip(c_eff.par_chunks(chunk))
-                    .for_each(|(r_ch, c_ch)| {
+                reduced.par_chunks_mut(chunk).zip(c_eff.par_chunks(chunk)).for_each(
+                    |(r_ch, c_ch)| {
                         for (v, &c) in r_ch.iter_mut().zip(c_ch) {
                             *v = 0.95 * *v + 0.05 * c;
                         }
-                    });
+                    },
+                );
             } else {
                 for (v, c) in reduced.iter_mut().zip(c_eff) {
                     *v = 0.95 * *v + 0.05 * c;
@@ -933,19 +904,17 @@ fn starting_point(
     let shift_dual_init = |z: &mut [f64], idx: &[usize]| {
         if let Some(w) = par_workers(z.len(), threads) {
             let chunk = vec_chunk(z.len(), w);
-            z.par_chunks_mut(chunk)
-                .zip(idx.par_chunks(chunk))
-                .for_each(|(zc, ic)| {
-                    for (zv, &j) in zc.iter_mut().zip(ic) {
-                        let raw = *zv;
-                        let d = dual_shift * dual_scale_for(j);
-                        *zv = if raw < 0.0 {
-                            (raw + d).max(1.0 + (-raw) * 0.5)
-                        } else {
-                            (raw + d).max(d)
-                        };
-                    }
-                });
+            z.par_chunks_mut(chunk).zip(idx.par_chunks(chunk)).for_each(|(zc, ic)| {
+                for (zv, &j) in zc.iter_mut().zip(ic) {
+                    let raw = *zv;
+                    let d = dual_shift * dual_scale_for(j);
+                    *zv = if raw < 0.0 {
+                        (raw + d).max(1.0 + (-raw) * 0.5)
+                    } else {
+                        (raw + d).max(d)
+                    };
+                }
+            });
         } else {
             for (zv, &j) in z.iter_mut().zip(idx) {
                 let raw = *zv;
@@ -990,13 +959,11 @@ fn starting_point(
     let add_dual_bal = |z: &mut [f64], idx: &[usize]| {
         if let Some(w) = par_workers(z.len(), threads) {
             let chunk = vec_chunk(z.len(), w);
-            z.par_chunks_mut(chunk)
-                .zip(idx.par_chunks(chunk))
-                .for_each(|(zc, ic)| {
-                    for (zv, &j) in zc.iter_mut().zip(ic) {
-                        *zv += bal_z * dual_scale_for(j);
-                    }
-                });
+            z.par_chunks_mut(chunk).zip(idx.par_chunks(chunk)).for_each(|(zc, ic)| {
+                for (zv, &j) in zc.iter_mut().zip(ic) {
+                    *zv += bal_z * dual_scale_for(j);
+                }
+            });
         } else {
             for (zv, &j) in z.iter_mut().zip(idx) {
                 *zv += bal_z * dual_scale_for(j);
@@ -1130,9 +1097,7 @@ impl Residuals {
                     let scale = 1.0 + bj.abs();
                     let r = bj - p.x[j] + sign * s[k];
                     r_out[k] = r;
-                    loc_p = loc_p
-                        .max(r.abs() / scale)
-                        .max((sign * (bj - p.x[j])).max(0.0) / scale);
+                    loc_p = loc_p.max(r.abs() / scale).max((sign * (bj - p.x[j])).max(0.0) / scale);
                     loc_d += sign * bj * z[k];
                 }
                 (loc_p, loc_d)
@@ -1316,10 +1281,8 @@ impl NewtonRhs {
         let elapsed = start.elapsed();
         if let Some(w) = par_workers(bounds.lower.len(), threads) {
             let chunk = vec_chunk(bounds.lower.len(), w);
-            d.sl.par_chunks_mut(chunk)
-                .zip(d.zl.par_chunks_mut(chunk))
-                .enumerate()
-                .for_each(|(ci, (sl_ch, zl_ch))| {
+            d.sl.par_chunks_mut(chunk).zip(d.zl.par_chunks_mut(chunk)).enumerate().for_each(
+                |(ci, (sl_ch, zl_ch))| {
                     let base = ci * chunk;
                     for (off, (ds, dz)) in sl_ch.iter_mut().zip(zl_ch.iter_mut()).enumerate() {
                         let k = base + off;
@@ -1327,7 +1290,8 @@ impl NewtonRhs {
                         *ds = s_step;
                         *dz = (-p.zl[k]).mul_add(s_step, self.cl[k]) / p.sl[k];
                     }
-                });
+                },
+            );
         } else {
             for (k, &j) in bounds.lower.iter().enumerate() {
                 d.sl[k] = d.x[j] - self.rl[k];
@@ -1336,10 +1300,8 @@ impl NewtonRhs {
         }
         if let Some(w) = par_workers(bounds.upper.len(), threads) {
             let chunk = vec_chunk(bounds.upper.len(), w);
-            d.su.par_chunks_mut(chunk)
-                .zip(d.zu.par_chunks_mut(chunk))
-                .enumerate()
-                .for_each(|(ci, (su_ch, zu_ch))| {
+            d.su.par_chunks_mut(chunk).zip(d.zu.par_chunks_mut(chunk)).enumerate().for_each(
+                |(ci, (su_ch, zu_ch))| {
                     let base = ci * chunk;
                     for (off, (ds, dz)) in su_ch.iter_mut().zip(zu_ch.iter_mut()).enumerate() {
                         let k = base + off;
@@ -1347,7 +1309,8 @@ impl NewtonRhs {
                         *ds = s_step;
                         *dz = (-p.zu[k]).mul_add(s_step, self.cu[k]) / p.su[k];
                     }
-                });
+                },
+            );
         } else {
             for (k, &j) in bounds.upper.iter().enumerate() {
                 d.su[k] = self.ru[k] - d.x[j];
@@ -1409,9 +1372,7 @@ impl BackwardError {
         if denom > tau_factor * (norms.max * direction_norm + rhs.abs()) {
             self.local = self.local.max(defect.abs() / denom);
         } else {
-            self.small = self
-                .small
-                .max(defect.abs() / (product + norms.sum * direction_norm));
+            self.small = self.small.max(defect.abs() / (product + norms.sum * direction_norm));
         }
     }
 }
@@ -1531,14 +1492,7 @@ fn eval_bound_residual<const UPPER: bool>(
             let r = rhs_r[k] - if UPPER { dx[j] + ds[k] } else { dx[j] - ds[k] };
             let c = (-ps[k]).mul_add(dz[k], (-pz[k]).mul_add(ds[k], rhs_c[k]));
             (*rv, *cv) = (r, c);
-            loc.update(
-                r,
-                rhs_r[k],
-                dx[j].abs() + ds[k].abs(),
-                bound_norms,
-                dir_norm,
-                tau,
-            );
+            loc.update(r, rhs_r[k], dx[j].abs() + ds[k].abs(), bound_norms, dir_norm, tau);
             loc.update(
                 c,
                 rhs_c[k],
@@ -1587,14 +1541,7 @@ fn eval_row_residual(
             *val = (-reg).mul_add(delta[i], *val);
             let mut n = norms[i];
             n.include(reg);
-            loc.update(
-                *val,
-                rhs[i],
-                abs_prod[i] + (reg * delta[i]).abs(),
-                n,
-                dir_norm,
-                tau,
-            );
+            loc.update(*val, rhs[i], abs_prod[i] + (reg * delta[i]).abs(), n, dir_norm, tau);
         }
         loc
     };
@@ -1948,8 +1895,7 @@ impl Refinement {
                 break;
             }
             previous = omega;
-            self.defect
-                .solve(bounds, p, &mut self.rx, &mut self.candidate, kkt, ctl)?;
+            self.defect.solve(bounds, p, &mut self.rx, &mut self.candidate, kkt, ctl)?;
             add_interior_par(&mut self.candidate, d, 1.0, 1.0, ctl.threads);
         }
         // Trigger barrier regularization retry when 6-block backward error
@@ -2096,9 +2042,7 @@ impl Blocker {
         if self.value == 0.0 {
             return 1.0;
         }
-        let partner = other_alpha
-            .mul_add(self.partner_delta, self.partner)
-            .max(0.0);
+        let partner = other_alpha.mul_add(self.partner_delta, self.partner).max(0.0);
         // Leave a small share of the predicted mean product at the blocker.
         // Limit the backoff to 5%, even if both sides hit the same bound.
         let backoff = if target == 0.0 {
@@ -2114,14 +2058,8 @@ impl Blocker {
 
 fn blockers_par(p: &Interior, d: &Interior, threads: usize) -> (Blocker, Blocker) {
     (
-        Blocker::find_par(
-            [(&p.sl, &d.sl, &p.zl, &d.zl), (&p.su, &d.su, &p.zu, &d.zu)],
-            threads,
-        ),
-        Blocker::find_par(
-            [(&p.zl, &d.zl, &p.sl, &d.sl), (&p.zu, &d.zu, &p.su, &d.su)],
-            threads,
-        ),
+        Blocker::find_par([(&p.sl, &d.sl, &p.zl, &d.zl), (&p.su, &d.su, &p.zu, &d.zu)], threads),
+        Blocker::find_par([(&p.zl, &d.zl, &p.sl, &d.sl), (&p.zu, &d.zu, &p.su, &d.su)], threads),
     )
 }
 
@@ -2313,28 +2251,8 @@ fn correctors(
         // taking moderate steps.
         let lookahead = |a: f64| (a + (0.25 * a + 0.08).clamp(0.08, 0.25)).min(1.0);
         let (tp, td) = (lookahead(ap), lookahead(ad));
-        centrality_rhs_par(
-            &p.sl,
-            &p.zl,
-            &d.sl,
-            &d.zl,
-            tp,
-            td,
-            target,
-            &mut rhs.cl,
-            threads,
-        );
-        centrality_rhs_par(
-            &p.su,
-            &p.zu,
-            &d.su,
-            &d.zu,
-            tp,
-            td,
-            target,
-            &mut rhs.cu,
-            threads,
-        );
+        centrality_rhs_par(&p.sl, &p.zl, &d.sl, &d.zl, tp, td, target, &mut rhs.cl, threads);
+        centrality_rhs_par(&p.su, &p.zu, &d.su, &d.zu, tp, td, target, &mut rhs.cu, threads);
         // Optional Gondzio centrality correctors only perturb complementarity
         // (`rb = rc = rl = ru = 0`) and are line-searched on step-size gain.
         // On standard-tolerance LPs (`tol_min >= 1e-8`) with normal
@@ -2348,14 +2266,7 @@ fn correctors(
             && equations.reg.dual < 1e-7
             && !(res_scale < 1e-6 && equations.reg.primal >= 1e-8);
         if fast_mcc {
-            match rhs.solve(
-                equations.bounds,
-                p,
-                &mut refinement.rx,
-                correction,
-                kkt,
-                ctl,
-            ) {
+            match rhs.solve(equations.bounds, p, &mut refinement.rx, correction, kkt, ctl) {
                 Err(KktError::InaccurateSolve { .. }) => break,
                 result => {
                     result?;
@@ -2384,9 +2295,8 @@ fn correctors(
             } else {
                 1e-3
             };
-            let corr_inacc_tol = inaccurate_tol
-                .max((res_scale * 0.1).clamp(1e-4, 1e-3))
-                .min(tol_cap);
+            let corr_inacc_tol =
+                inaccurate_tol.max((res_scale * 0.1).clamp(1e-4, 1e-3)).min(tol_cap);
             let corr_ref_tol = ref_tol
                 .max(if tol_min < 1e-8 {
                     (res_scale * 0.01).clamp(1e-7, 1e-5)
@@ -2437,10 +2347,7 @@ fn correctors(
                         scan_slice(vc, dvc, dcc, &mut a);
                         a
                     })
-                    .reduce(
-                        || [1.0_f64; 6],
-                        |a, b| std::array::from_fn(|i| a[i].min(b[i])),
-                    );
+                    .reduce(|| [1.0_f64; 6], |a, b| std::array::from_fn(|i| a[i].min(b[i])));
                 for i in 0..6 {
                     alphas[i] = alphas[i].min(loc[i]);
                 }
@@ -2493,15 +2400,14 @@ fn update(p: &mut Interior, d: &Interior, trial: &mut Interior, threads: usize) 
     let stage = |out: &mut [f64], v: &[f64], d: &[f64], alpha: f64, strict: bool| {
         if let Some(w) = par_workers(out.len(), threads) {
             let chunk = vec_chunk(out.len(), w);
-            out.par_chunks_mut(chunk)
-                .zip(v.par_chunks(chunk))
-                .zip(d.par_chunks(chunk))
-                .all(|((oc, vc), dc)| {
+            out.par_chunks_mut(chunk).zip(v.par_chunks(chunk)).zip(d.par_chunks(chunk)).all(
+                |((oc, vc), dc)| {
                     oc.iter_mut().zip(vc).zip(dc).all(|((out, v), d)| {
                         *out = alpha.mul_add(*d, *v);
                         out.is_finite() && (!strict || *out > 0.0)
                     })
-                })
+                },
+            )
         } else {
             out.iter_mut().zip(v).zip(d).all(|((out, v), d)| {
                 *out = alpha.mul_add(*d, *v);
@@ -2545,13 +2451,11 @@ fn normalize_vec_par(candidate: &[f64], out: &mut [f64], threads: usize) -> Opti
     }
     if let Some(w) = par_workers(out.len(), threads) {
         let chunk = vec_chunk(out.len(), w);
-        out.par_chunks_mut(chunk)
-            .zip(candidate.par_chunks(chunk))
-            .for_each(|(oc, cc)| {
-                for (o, &v) in oc.iter_mut().zip(cc) {
-                    *o = v / scale;
-                }
-            });
+        out.par_chunks_mut(chunk).zip(candidate.par_chunks(chunk)).for_each(|(oc, cc)| {
+            for (o, &v) in oc.iter_mut().zip(cc) {
+                *o = v / scale;
+            }
+        });
     } else {
         for (o, &v) in out.iter_mut().zip(candidate) {
             *o = v / scale;
@@ -2693,25 +2597,19 @@ fn primal_feasible_par(
         let chunk = vec_chunk(rb.len(), w);
         rb.par_chunks(chunk)
             .zip(f.b.par_chunks(chunk))
-            .all(|(rc, bc)| {
-                rc.iter()
-                    .zip(bc)
-                    .all(|(r, b)| r.abs() <= tol * (1.0 + b.abs()))
-            })
+            .all(|(rc, bc)| rc.iter().zip(bc).all(|(r, b)| r.abs() <= tol * (1.0 + b.abs())))
     } else {
-        rb.iter()
-            .zip(f.b)
-            .all(|(r, b)| r.abs() <= tol * (1.0 + b.abs()))
+        rb.iter().zip(f.b).all(|(r, b)| r.abs() <= tol * (1.0 + b.abs()))
     };
     if !rb_ok {
         return false;
     }
     let lo_ok = if let Some(w) = par_workers(bounds.lower.len(), threads) {
         let chunk = vec_chunk(bounds.lower.len(), w);
-        bounds.lower.par_chunks(chunk).all(|ic| {
-            ic.iter()
-                .all(|&j| x[j] >= f.lower[j] - tol * (1.0 + f.lower[j].abs()))
-        })
+        bounds
+            .lower
+            .par_chunks(chunk)
+            .all(|ic| ic.iter().all(|&j| x[j] >= f.lower[j] - tol * (1.0 + f.lower[j].abs())))
     } else {
         bounds
             .lower
@@ -2723,10 +2621,10 @@ fn primal_feasible_par(
     }
     if let Some(w) = par_workers(bounds.upper.len(), threads) {
         let chunk = vec_chunk(bounds.upper.len(), w);
-        bounds.upper.par_chunks(chunk).all(|ic| {
-            ic.iter()
-                .all(|&j| x[j] <= f.upper[j] + tol * (1.0 + f.upper[j].abs()))
-        })
+        bounds
+            .upper
+            .par_chunks(chunk)
+            .all(|ic| ic.iter().all(|&j| x[j] <= f.upper[j] + tol * (1.0 + f.upper[j].abs())))
     } else {
         bounds
             .upper
@@ -3143,16 +3041,7 @@ pub fn run_barrier(
     let mut work = StepWork::new(f, &bounds, &p, ctl);
     let (prof, t_all, t_sp) = (barrier_profile_enabled(), Instant::now(), Instant::now());
     if let Err(err) = starting_point(f, &bounds, &mut p, &mut work, &mut r.rb, &h, kkt, ctl) {
-        return finish(
-            f,
-            &bounds,
-            best,
-            error_status(err, ctl),
-            0,
-            &mut r,
-            h,
-            ctl.threads,
-        );
+        return finish(f, &bounds, best, error_status(err, ctl), 0, &mut r, h, ctl.threads);
     }
     let dt_start = t_sp.elapsed().as_secs_f64();
     let (mut dt_eval, mut dt_cert, mut dt_step, mut dt_upd) = (0.0, 0.0, 0.0, 0.0);
@@ -3184,11 +3073,7 @@ pub fn run_barrier(
     let ref_tol = if opts.run_crossover {
         opts.kkt.refinement_tol
     } else {
-        let t = opts
-            .tol
-            .primal_tol
-            .min(opts.tol.dual_tol)
-            .min(opts.tol.gap_tol);
+        let t = opts.tol.primal_tol.min(opts.tol.dual_tol).min(opts.tol.gap_tol);
         opts.kkt.refinement_tol.max((t * 1e-4).min(1e-9))
     };
     let inaccurate_tol = if opts.run_crossover {
@@ -3257,14 +3142,7 @@ pub fn run_barrier(
         let mut feasible =
             primal_feasible_par(f, &bounds, &p.x, &r.rb, opts.tol.primal_tol, ctl.threads);
         if feasible
-            && dual_certificate(
-                f,
-                &bounds,
-                &p.x,
-                cert_tol,
-                &mut work.certificates(),
-                ctl.threads,
-            )
+            && dual_certificate(f, &bounds, &p.x, cert_tol, &mut work.certificates(), ctl.threads)
         {
             break BarrierStatus::DualInfeasible;
         }
@@ -3404,16 +3282,7 @@ pub fn run_barrier(
             r.gap,
         );
     }
-    finish(
-        f,
-        &bounds,
-        accepted,
-        status,
-        iteration,
-        &mut r,
-        h,
-        ctl.threads,
-    )
+    finish(f, &bounds, accepted, status, iteration, &mut r, h, ctl.threads)
 }
 
 #[cfg(test)]
@@ -3617,11 +3486,7 @@ mod tests {
                 row[2 * m + j] = (((i + 3) * (j + 7)) % 17) as f64 / 64.0;
             }
             // Choose a feasible interior point before assigning nonuniform costs.
-            let rhs = row
-                .iter()
-                .enumerate()
-                .map(|(j, a)| a * (0.1 + (j % 11) as f64 / 16.0))
-                .sum();
+            let rhs = row.iter().enumerate().map(|(j, a)| a * (0.1 + (j % 11) as f64 / 16.0)).sum();
             b.push((rhs, rhs));
         }
         for (j, c) in cost.iter_mut().enumerate() {
@@ -3719,14 +3584,8 @@ mod tests {
         );
         p.compare();
         // A fixed optimum with no strictly feasible primal point.
-        Problem::new(
-            &[&[1.0, 1.0]],
-            &[1.0, 2.0],
-            &[0.0, 0.0],
-            &[INF, INF],
-            &[(0.0, 0.0)],
-        )
-        .compare();
+        Problem::new(&[&[1.0, 1.0]], &[1.0, 2.0], &[0.0, 0.0], &[INF, INF], &[(0.0, 0.0)])
+            .compare();
     }
 
     #[test]
@@ -3777,11 +3636,7 @@ mod tests {
                 &[(1.0, 1.0)],
             );
             let result = model.solve();
-            assert_eq!(
-                result.status,
-                BarrierStatus::OptimalInterior,
-                "{cost}: {result:?}"
-            );
+            assert_eq!(result.status, BarrierStatus::OptimalInterior, "{cost}: {result:?}");
             assert!(result.iterations <= max_iter, "{cost}: {result:?}");
             assert!((result.primal_obj - 1.0).abs() < 1e-9);
         }
@@ -3819,13 +3674,8 @@ mod tests {
 
     #[test]
     fn dual_infeasible_unbounded_ray_matches_simplex() {
-        let p = Problem::new(
-            &[&[1.0, -1.0]],
-            &[-1.0, 0.0],
-            &[0.0, 0.0],
-            &[INF, INF],
-            &[(0.0, 0.0)],
-        );
+        let p =
+            Problem::new(&[&[1.0, -1.0]], &[-1.0, 0.0], &[0.0, 0.0], &[INF, INF], &[(0.0, 0.0)]);
         let result = p.solve();
         assert_eq!(
             simplex::solve_lp(&p.model, &DualSimplexOptions::default()).status,
@@ -3837,50 +3687,21 @@ mod tests {
 
     #[test]
     fn all_free_optimal_unbounded_and_inconsistent_equalities() {
-        Problem::new(
-            &[&[1.0, 1.0]],
-            &[2.0, 2.0],
-            &[-INF, -INF],
-            &[INF, INF],
-            &[(3.0, 3.0)],
-        )
-        .compare();
-        let p = Problem::new(
-            &[&[1.0, -1.0]],
-            &[-1.0, 0.0],
-            &[-INF, -INF],
-            &[INF, INF],
-            &[(1.0, 1.0)],
-        );
+        Problem::new(&[&[1.0, 1.0]], &[2.0, 2.0], &[-INF, -INF], &[INF, INF], &[(3.0, 3.0)])
+            .compare();
+        let p =
+            Problem::new(&[&[1.0, -1.0]], &[-1.0, 0.0], &[-INF, -INF], &[INF, INF], &[(1.0, 1.0)]);
         assert_eq!(p.solve().status, BarrierStatus::DualInfeasible);
-        let p = Problem::new(
-            &[&[1.0], &[1.0]],
-            &[0.0],
-            &[-INF],
-            &[INF],
-            &[(1.0, 1.0), (2.0, 2.0)],
-        );
+        let p = Problem::new(&[&[1.0], &[1.0]], &[0.0], &[-INF], &[INF], &[(1.0, 1.0), (2.0, 2.0)]);
         assert_eq!(p.solve().status, BarrierStatus::PrimalInfeasible);
     }
 
     #[test]
     fn upper_only_zero_cost_and_empty_models() {
-        Problem::new(
-            &[&[1.0, 1.0]],
-            &[-1.0, 0.0],
-            &[-INF, -INF],
-            &[2.0, INF],
-            &[(1.0, 1.0)],
-        )
-        .compare();
-        Problem::new(
-            &[&[1.0, 1.0]],
-            &[0.0, 0.0],
-            &[0.0, 0.0],
-            &[INF, INF],
-            &[(2.0, 2.0)],
-        )
-        .compare();
+        Problem::new(&[&[1.0, 1.0]], &[-1.0, 0.0], &[-INF, -INF], &[2.0, INF], &[(1.0, 1.0)])
+            .compare();
+        Problem::new(&[&[1.0, 1.0]], &[0.0, 0.0], &[0.0, 0.0], &[INF, INF], &[(2.0, 2.0)])
+            .compare();
         assert_eq!(
             Problem::new(&[], &[], &[], &[], &[]).solve().status,
             BarrierStatus::OptimalInterior
@@ -3998,13 +3819,8 @@ mod tests {
 
         // The first column is free and basic. Inject a reproducible solve
         // error there while the second column converges to its lower bound.
-        let model = Problem::new(
-            &[&[1.0, 0.0]],
-            &[0.0, 1.0],
-            &[-INF, 0.0],
-            &[INF, INF],
-            &[(1.0, 1.0)],
-        );
+        let model =
+            Problem::new(&[&[1.0, 0.0]], &[0.0, 1.0], &[-INF, 0.0], &[INF, INF], &[(1.0, 1.0)]);
         let ctl = Control::default();
         let prepared = PreparedForm::prepare(&model.model, false, &ctl).unwrap();
         let f = prepared.form();
@@ -4021,21 +3837,13 @@ mod tests {
         let early = solve(&opts);
         assert_eq!(early.status, BarrierStatus::Stalled, "{early:?}");
         assert!(early.primal_residual > opts.tol.primal_tol && early.mu < 1e-8);
-        let basic = run_crossover(
-            &model.model,
-            &prepared.crossover_seed(&early),
-            &opts.tol,
-            &ctl,
-        )
-        .unwrap();
+        let basic =
+            run_crossover(&model.model, &prepared.crossover_seed(&early), &opts.tol, &ctl).unwrap();
         assert_eq!(basic.col_value, [1.0, 0.0]);
         assert_eq!(basic.objective, 0.0);
         opts.run_crossover = false;
         let late = solve(&opts);
-        assert!(
-            early.iterations + 10 < late.iterations,
-            "{early:?} {late:?}"
-        );
+        assert!(early.iterations + 10 < late.iterations, "{early:?} {late:?}");
     }
 
     #[test]
@@ -4064,13 +3872,8 @@ mod tests {
 
     #[test]
     fn small_products_can_hide_a_large_row_residual_after_dropping() {
-        let model = Problem::new(
-            &[&[3.0, 3.0]],
-            &[1e-6; 2],
-            &[0.0; 2],
-            &[INF; 2],
-            &[(1.5e-6, 1.5e-6)],
-        );
+        let model =
+            Problem::new(&[&[3.0, 3.0]], &[1e-6; 2], &[0.0; 2], &[INF; 2], &[(1.5e-6, 1.5e-6)]);
         let p = Interior {
             x: vec![2.5e-7; 2],
             y: vec![0.0],
@@ -4184,10 +3987,7 @@ mod tests {
         assert_eq!(result.status, BarrierStatus::OptimalInterior);
         assert_eq!(kkt.factors, result.iterations + 1);
         assert!(kkt.solves >= 2 + 2 * result.iterations);
-        assert!(
-            kkt.factor_solves.iter().any(|&solves| solves > 2),
-            "MCC path was not exercised"
-        );
+        assert!(kkt.factor_solves.iter().any(|&solves| solves > 2), "MCC path was not exercised");
     }
 
     #[test]
@@ -4265,12 +4065,8 @@ mod tests {
             max_iter: 1,
             ..opts.clone()
         };
-        let short = run_barrier(
-            f,
-            &mut DenseOracleNewton::from_form(f),
-            &short_opts,
-            &Control::default(),
-        );
+        let short =
+            run_barrier(f, &mut DenseOracleNewton::from_form(f), &short_opts, &Control::default());
         let mut kkt = TrackingNewton::new(f);
         // Two initialization solves, predictor/corrector/MCC in the first
         // iteration, then inject a failure at the next factor's first solve.
@@ -4316,18 +4112,8 @@ mod tests {
             &ctl,
         )
         .unwrap();
-        let cl: Vec<_> = initial
-            .sl
-            .iter()
-            .zip(&initial.zl)
-            .map(|(s, z)| 0.3 - s * z)
-            .collect();
-        let cu: Vec<_> = initial
-            .su
-            .iter()
-            .zip(&initial.zu)
-            .map(|(s, z)| 0.3 - s * z)
-            .collect();
+        let cl: Vec<_> = initial.sl.iter().zip(&initial.zl).map(|(s, z)| 0.3 - s * z).collect();
+        let cu: Vec<_> = initial.su.iter().zip(&initial.zu).map(|(s, z)| 0.3 - s * z).collect();
         let mut d = initial.clone();
         let mut rhs = NewtonRhs::new(f, &bounds);
         rhs.cl.copy_from_slice(&cl);
@@ -4405,8 +4191,7 @@ mod tests {
 
         let mut d = p.clone();
         let mut rx = [0.0; 2];
-        rhs.solve(&bounds, &p, &mut rx, &mut d, &mut kkt, &ctl)
-            .unwrap();
+        rhs.solve(&bounds, &p, &mut rx, &mut d, &mut kkt, &ctl).unwrap();
         assert_eq!(rx, [-1e16, 1e16]);
         assert_eq!(d.x, [1.0, -1.0]);
         assert_eq!((d.zl[0], d.zu[0]), (0.0, 0.0));
@@ -4486,21 +4271,12 @@ mod tests {
         let p = result.iterate;
         assert_eq!(p.sl.len(), 2);
         assert_eq!(p.su.len(), 2);
-        assert!(
-            p.sl.iter()
-                .chain(&p.su)
-                .all(|&s| s >= scaled && s.is_finite())
-        );
+        assert!(p.sl.iter().chain(&p.su).all(|&s| s >= scaled && s.is_finite()));
         // Boxed initialization clips the wrong-sign reduced cost before the
         // common positivity shifts. The resulting spread is exactly |c_j|.
         assert!((p.zu[0] - p.zl[0] - 8.0).abs() < 1e-12);
         assert!((p.zl[1] - p.zu[1] - 8.0).abs() < 1e-12);
-        assert!(
-            result
-                .barrier_diag
-                .iter()
-                .all(|&h| h > 0.0 && h.is_finite())
-        );
+        assert!(result.barrier_diag.iter().all(|&h| h > 0.0 && h.is_finite()));
     }
 
     #[test]
@@ -4512,13 +4288,8 @@ mod tests {
         let f = p.form();
         assert!(!check_certificate(f, &[1.0], 1e-9, false));
         // A large free component cannot conceal motion in a boxed variable.
-        let p = Problem::new(
-            &[&[1.0, -1e-12]],
-            &[-1.0, 0.0],
-            &[0.0, -INF],
-            &[1.0, INF],
-            &[(0.0, 0.0)],
-        );
+        let p =
+            Problem::new(&[&[1.0, -1e-12]], &[-1.0, 0.0], &[0.0, -INF], &[1.0, INF], &[(0.0, 0.0)]);
         let f = p.form();
         assert!(!check_certificate(f, &[1e-12, 1.0], 1e-9, false));
     }
@@ -4605,10 +4376,7 @@ mod tests {
         let mut aty_seq = vec![0.0; n];
         let mut aty_par = vec![0.0; n];
 
-        let workers = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap();
+        let workers = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
         multiply_par(f, &x, &mut ax_seq, 1);
         transpose_par(f, &y, &mut aty_seq, 1);
         workers.install(|| {
@@ -4616,10 +4384,7 @@ mod tests {
             transpose_par(f, &y, &mut aty_par, 4);
         });
         for (a, b) in ax_seq.iter().zip(&ax_par) {
-            assert!(
-                (a - b).abs() <= 1e-11 * (1.0 + a.abs()),
-                "Ax mismatch: {a} vs {b}"
-            );
+            assert!((a - b).abs() <= 1e-11 * (1.0 + a.abs()), "Ax mismatch: {a} vs {b}");
         }
         for (a, b) in aty_seq.iter().zip(&aty_par) {
             assert_eq!(a.to_bits(), b.to_bits(), "A^T y not bitwise equal");
@@ -4732,15 +4497,11 @@ mod tests {
         }
         let logical = Vec::new();
         let n = cols;
-        let lower: Vec<f64> = (0..n)
-            .map(|j| if j % 11 == 0 { f64::NEG_INFINITY } else { 0.0 })
-            .collect();
-        let upper: Vec<f64> = (0..n)
-            .map(|j| if j % 7 == 0 { f64::INFINITY } else { 2.0 })
-            .collect();
-        let c: Vec<f64> = (0..n)
-            .map(|j| ((j * 13 % 29) as f64 - 14.0) * 0.1)
-            .collect();
+        let lower: Vec<f64> =
+            (0..n).map(|j| if j % 11 == 0 { f64::NEG_INFINITY } else { 0.0 }).collect();
+        let upper: Vec<f64> =
+            (0..n).map(|j| if j % 7 == 0 { f64::INFINITY } else { 2.0 }).collect();
+        let c: Vec<f64> = (0..n).map(|j| ((j * 13 % 29) as f64 - 14.0) * 0.1).collect();
         let mut b = vec![0.0; m];
         for j in 0..cols {
             for k in start[j]..start[j + 1] {
@@ -4775,23 +4536,12 @@ mod tests {
         let d = Interior {
             x: (0..n).map(|j| ((j % 9) as f64 - 4.0) * 0.05).collect(),
             y: (0..m).map(|i| ((i % 5) as f64 - 2.0) * 0.1).collect(),
-            sl: (0..bounds.lower.len())
-                .map(|k| if k % 3 == 0 { -0.3 } else { 0.1 })
-                .collect(),
-            zl: (0..bounds.lower.len())
-                .map(|k| if k % 5 == 0 { -0.4 } else { 0.2 })
-                .collect(),
-            su: (0..bounds.upper.len())
-                .map(|k| if k % 4 == 0 { -0.5 } else { 0.15 })
-                .collect(),
-            zu: (0..bounds.upper.len())
-                .map(|k| if k % 6 == 0 { -0.25 } else { 0.05 })
-                .collect(),
+            sl: (0..bounds.lower.len()).map(|k| if k % 3 == 0 { -0.3 } else { 0.1 }).collect(),
+            zl: (0..bounds.lower.len()).map(|k| if k % 5 == 0 { -0.4 } else { 0.2 }).collect(),
+            su: (0..bounds.upper.len()).map(|k| if k % 4 == 0 { -0.5 } else { 0.15 }).collect(),
+            zu: (0..bounds.upper.len()).map(|k| if k % 6 == 0 { -0.25 } else { 0.05 }).collect(),
         };
-        let workers = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap();
+        let workers = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
 
         let (mut h_seq, mut h_par) = (vec![0.0; n], vec![0.0; n]);
         bounds.diagonal_par(&p, &mut h_seq, 1);
@@ -4897,10 +4647,7 @@ mod tests {
             assert_eq!(norm(&a).to_bits(), scalar_norm.to_bits());
 
             let scalar_min_zero = a.iter().copied().fold(0.0_f64, f64::min);
-            assert_eq!(
-                SIMD_ARCH.dispatch(SimdMinZero(&a)).to_bits(),
-                scalar_min_zero.to_bits()
-            );
+            assert_eq!(SIMD_ARCH.dispatch(SimdMinZero(&a)).to_bits(), scalar_min_zero.to_bits());
 
             let scalar_abs_dot: f64 = a.iter().zip(&b).map(|(x, y)| (x * y).abs()).sum();
             let simd_abs_dot = SIMD_ARCH.dispatch(SimdAbsDot(&a, &b));
@@ -5012,23 +4759,9 @@ mod tests {
             zu: vec![1.0; 4],
         };
         let mut work_b = StepWork::new(f_box, &bounds_b, &pb, &ctl);
-        starting_point(
-            f_box,
-            &bounds_b,
-            &mut pb,
-            &mut work_b,
-            &mut rb,
-            &id,
-            &mut *kkt_b,
-            &ctl,
-        )
-        .unwrap();
-        let z_min = pb
-            .zl
-            .iter()
-            .chain(&pb.zu)
-            .copied()
-            .fold(f64::INFINITY, f64::min);
+        starting_point(f_box, &bounds_b, &mut pb, &mut work_b, &mut rb, &id, &mut *kkt_b, &ctl)
+            .unwrap();
+        let z_min = pb.zl.iter().chain(&pb.zu).copied().fold(f64::INFINITY, f64::min);
         assert!(
             z_min >= 1e-3,
             "sqrt dual scaling must keep z_min >= 1e-3 on 5e5 box, got {z_min:e}"
@@ -5048,9 +4781,8 @@ mod tests {
     fn theta_small_diagonal_damping_preserves_large_and_damps_tiny_and_converges() {
         // Test exact scalar and wide parallel `Bounds::diagonal_par` bit-identity.
         let n = PAR_VEC_LEN + 8;
-        let lower: Vec<f64> = (0..n)
-            .map(|j| if j == 0 { f64::NEG_INFINITY } else { 0.0 })
-            .collect();
+        let lower: Vec<f64> =
+            (0..n).map(|j| if j == 0 { f64::NEG_INFINITY } else { 0.0 }).collect();
         let upper = vec![f64::INFINITY; n];
         let start = vec![0usize; n + 1];
         let b: [f64; 0] = [];
@@ -5089,10 +4821,7 @@ mod tests {
         };
         let (mut h_seq, mut h_par) = (vec![0.0; n], vec![0.0; n]);
         bounds.diagonal(&p, &mut h_seq);
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
         pool.install(|| bounds.diagonal_par(&p, &mut h_par, 4));
         assert_eq!(h_seq, h_par, "1T and 4T damped diagonals must be bit-exact");
         // Variable 0 is free (`lower = -inf, upper = +inf`), so `h[0]` must stay `0.0`.
@@ -5167,18 +4896,9 @@ mod tests {
             used_augmented: false,
         };
         // Explicit `limit == 0` disables correctors; small explicit limits are honored.
-        assert_eq!(
-            deterministic_corrector_budget(mk(500_000, 1e12), 1_000, 0),
-            0
-        );
-        assert_eq!(
-            deterministic_corrector_budget(mk(500_000, 1e12), 1_000, 1),
-            1
-        );
-        assert_eq!(
-            deterministic_corrector_budget(mk(500_000, 1e12), 1_000, 3),
-            3
-        );
+        assert_eq!(deterministic_corrector_budget(mk(500_000, 1e12), 1_000, 0), 0);
+        assert_eq!(deterministic_corrector_budget(mk(500_000, 1e12), 1_000, 1), 1);
+        assert_eq!(deterministic_corrector_budget(mk(500_000, 1e12), 1_000, 3), 3);
         // Zero nnz or dim falls back cleanly to caller limit.
         assert_eq!(deterministic_corrector_budget(mk(0, 0.0), 1_000, 4), 4);
         assert_eq!(deterministic_corrector_budget(mk(10_000, 1e8), 0, 4), 4);
@@ -5256,10 +4976,7 @@ mod tests {
         let mut work = StepWork::new(f_feas, &bounds, &p, &ctl);
         let mut rb = vec![0.0; 2];
         let id = vec![1.0; 3];
-        starting_point(
-            f_feas, &bounds, &mut p, &mut work, &mut rb, &id, &mut *kkt, &ctl,
-        )
-        .unwrap();
+        starting_point(f_feas, &bounds, &mut p, &mut work, &mut rb, &id, &mut *kkt, &ctl).unwrap();
         assert!(usable(&p));
         // Exact `c = 0` keeps well-centered strictly positive dual slacks without an extra solve.
         assert!(p.zl.iter().chain(&p.zu).all(|&z| z >= 1.0));
@@ -5287,17 +5004,8 @@ mod tests {
             zu: vec![1.0; 3],
         };
         let mut work_t = StepWork::new(f_tiny, &bounds, &pt, &ctl);
-        starting_point(
-            f_tiny,
-            &bounds,
-            &mut pt,
-            &mut work_t,
-            &mut rb,
-            &id,
-            &mut *kkt_t,
-            &ctl,
-        )
-        .unwrap();
+        starting_point(f_tiny, &bounds, &mut pt, &mut work_t, &mut rb, &id, &mut *kkt_t, &ctl)
+            .unwrap();
         assert!(usable(&pt));
         assert!(
             norm(&pt.y) > 1e-6,
@@ -5340,17 +5048,8 @@ mod tests {
             zu: vec![1.0; 3],
         };
         let mut work_h = StepWork::new(f_hom, &bounds, &ph, &ctl);
-        starting_point(
-            f_hom,
-            &bounds,
-            &mut ph,
-            &mut work_h,
-            &mut rb,
-            &id,
-            &mut *kkt_h,
-            &ctl,
-        )
-        .unwrap();
+        starting_point(f_hom, &bounds, &mut ph, &mut work_h, &mut rb, &id, &mut *kkt_h, &ctl)
+            .unwrap();
         assert!(usable(&ph));
         assert!(
             norm(&ph.x) > 1e-6,

@@ -216,10 +216,7 @@ fn parse_sense_bytes(word: &[u8]) -> Result<f64, String> {
     } else if word.eq_ignore_ascii_case(b"MIN") || word.eq_ignore_ascii_case(b"MINIMIZE") {
         Ok(1.0)
     } else {
-        Err(format!(
-            "Invalid OBJSENSE '{}'",
-            String::from_utf8_lossy(word)
-        ))
+        Err(format!("Invalid OBJSENSE '{}'", String::from_utf8_lossy(word)))
     }
 }
 
@@ -761,16 +758,10 @@ mod tests {
             let error = read_reader(input.as_bytes()).unwrap_err();
             assert!(error.contains(kind));
         }
-        let free = BOX_MODEL
-            .replace(" N OBJ", " N OBJ\n N FREE")
-            .replace("RHS1 OBJ", "RHS1 FREE");
+        let free = BOX_MODEL.replace(" N OBJ", " N OBJ\n N FREE").replace("RHS1 OBJ", "RHS1 FREE");
         read_reader(free.as_bytes()).unwrap();
         let input = BOX_MODEL.replace("RHS1 OBJ", "RHS1 UNKNOWN");
-        assert!(
-            read_reader(input.as_bytes())
-                .unwrap_err()
-                .contains("UNKNOWN")
-        );
+        assert!(read_reader(input.as_bytes()).unwrap_err().contains("UNKNOWN"));
     }
 
     #[test]
@@ -827,11 +818,8 @@ mod tests {
         let compressed = dir.join("input.mps.gz");
         assert!(read_file(&compressed).is_err());
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        std::io::Write::write_all(
-            &mut encoder,
-            format!("OBJSENSE MAX\n{BOX_MODEL}").as_bytes(),
-        )
-        .unwrap();
+        std::io::Write::write_all(&mut encoder, format!("OBJSENSE MAX\n{BOX_MODEL}").as_bytes())
+            .unwrap();
         let gz_bytes = encoder.finish().unwrap();
         std::fs::write(&compressed, &gz_bytes).unwrap();
         let (model, sign) = read_file_with_sense(&compressed).unwrap();
@@ -977,10 +965,7 @@ mod tests {
         for bad in [
             "", ".", "-.", "+", "-", "1e", "1e+", "1e-", "1.2.3", "abc", "1e2x", "1D", "bad",
         ] {
-            assert!(
-                parse_mps_f64_bytes(bad.as_bytes()).is_err(),
-                "expected Err on '{bad}'"
-            );
+            assert!(parse_mps_f64_bytes(bad.as_bytes()).is_err(), "expected Err on '{bad}'");
         }
     }
 

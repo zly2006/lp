@@ -391,16 +391,9 @@ impl IncrementalDualSimplex {
         let mut certificate_entries: Vec<Vec<(usize, f64)>> = Vec::with_capacity(num_col);
         for c in 0..num_col {
             let (start, end) = (orig.a_start[c], orig.a_start[c + 1]);
-            col_entries.push(
-                (start..end)
-                    .map(|k| (orig.a_index[k], a_value[k]))
-                    .collect(),
-            );
-            certificate_entries.push(
-                (start..end)
-                    .map(|k| (orig.a_index[k], orig.a_value[k]))
-                    .collect(),
-            );
+            col_entries.push((start..end).map(|k| (orig.a_index[k], a_value[k])).collect());
+            certificate_entries
+                .push((start..end).map(|k| (orig.a_index[k], orig.a_value[k])).collect());
         }
 
         let mut matrix = SparseMatrix::from_csc(
@@ -474,12 +467,7 @@ impl IncrementalDualSimplex {
         let mut refactor_count = 0usize;
         let factor_valid = if num_row > 0 && num_col > 0 {
             refactor_count += 1;
-            match factor.build(
-                &matrix,
-                &mut base_index,
-                &mut nonbase_index,
-                &mut inverse_nonbase,
-            ) {
+            match factor.build(&matrix, &mut base_index, &mut nonbase_index, &mut inverse_nonbase) {
                 Ok(singular_count) => {
                     if singular_count > 0 {
                         matrix.rebuild_partition(&inverse_nonbase);
@@ -525,9 +513,7 @@ impl IncrementalDualSimplex {
             .chain(orig.row_lb.iter().zip(&orig.row_ub))
             .filter(|(lo, hi)| lo > hi)
             .count();
-        let unboxed_columns = (0..num_col)
-            .filter(|&col| !orig_bounds[col].is_boxed())
-            .count();
+        let unboxed_columns = (0..num_col).filter(|&col| !orig_bounds[col].is_boxed()).count();
 
         Self {
             num_row,
@@ -667,12 +653,7 @@ impl IncrementalDualSimplex {
     /// Never invalidates `dual_valid` since duals depend only on `(B, c)` and not on bounds.
     #[inline]
     fn update_col_bound_state(&mut self, col: usize, lb: f64, ub: f64) {
-        assert!(
-            col < self.num_col,
-            "col {} out of bounds {}",
-            col,
-            self.num_col
-        );
+        assert!(col < self.num_col, "col {} out of bounds {}", col, self.num_col);
         self.invalid_intervals -=
             usize::from(self.unscaled_col_lb[col] > self.unscaled_col_ub[col]);
         self.invalid_intervals += usize::from(lb > ub);
@@ -683,11 +664,7 @@ impl IncrementalDualSimplex {
         let slb = if lb <= -INF * 0.5 { -INF } else { lb / cs };
         let sub = if ub >= INF * 0.5 { INF } else { ub / cs };
 
-        if self
-            .implied_bounds
-            .as_ref()
-            .is_some_and(|bounds| !bounds.covers(col, lb, ub))
-        {
+        if self.implied_bounds.as_ref().is_some_and(|bounds| !bounds.covers(col, lb, ub)) {
             self.implied_bounds = None;
         }
         let new_bounds = VarBounds::new(slb, sub);
@@ -947,11 +924,7 @@ impl IncrementalDualSimplex {
         {
             return Ok(false);
         }
-        let Some(row) = self
-            .base_index
-            .iter()
-            .zip(&snap.base_index)
-            .position(|(a, b)| a != b)
+        let Some(row) = self.base_index.iter().zip(&snap.base_index).position(|(a, b)| a != b)
         else {
             return Ok(false);
         };
@@ -960,10 +933,7 @@ impl IncrementalDualSimplex {
         if self.base_index[row + 1..] != snap.base_index[row + 1..] {
             return Ok(false);
         }
-        let Some(nb) = self
-            .inverse_nonbase
-            .get(entering)
-            .and_then(|&i| usize::try_from(i).ok())
+        let Some(nb) = self.inverse_nonbase.get(entering).and_then(|&i| usize::try_from(i).ok())
         else {
             return Ok(false);
         };
@@ -1235,11 +1205,7 @@ impl IncrementalDualSimplex {
             self.factor.edits = None;
         }
 
-        for entries in self
-            .col_entries
-            .iter_mut()
-            .chain(&mut self.certificate_entries)
-        {
+        for entries in self.col_entries.iter_mut().chain(&mut self.certificate_entries) {
             entries.retain_mut(|(row, _)| {
                 let keep = !removed[*row];
                 *row = row_map[*row];
@@ -1428,8 +1394,7 @@ impl IncrementalDualSimplex {
     /// the command line route's ReinversionWork::record_solve accounting.
     #[inline]
     fn record_solve_work(&mut self, input: usize, output: usize) {
-        self.reinversion
-            .record_solve(&self.factor.lu, input, output);
+        self.reinversion.record_solve(&self.factor.lu, input, output);
     }
 
     fn solve_basic_values(&mut self) {
@@ -1535,11 +1500,8 @@ impl IncrementalDualSimplex {
                 // existing candidate list when only a few basic values moved.
                 self.flip_rhs.clear();
                 let limit = self.num_row.div_ceil(8);
-                for (row, (old, &new)) in self
-                    .basic_primal
-                    .iter_mut()
-                    .zip(&self.aq_vec.array)
-                    .enumerate()
+                for (row, (old, &new)) in
+                    self.basic_primal.iter_mut().zip(&self.aq_vec.array).enumerate()
                 {
                     if *old != new {
                         if self.flip_rhs.count == limit {
@@ -1649,8 +1611,7 @@ impl IncrementalDualSimplex {
 
     /// HiGHS-style DSE drift guard shared with `simplex.rs`.
     fn drift_correct(&mut self, row: usize, norm2: f64, iteration: usize) -> bool {
-        self.drift
-            .correct(&mut self.dual_rhs, row, norm2, iteration)
+        self.drift.correct(&mut self.dual_rhs, row, norm2, iteration)
     }
 
     /// Check a rotating nonpivot row whose weight was updated recursively.
@@ -1704,11 +1665,8 @@ impl IncrementalDualSimplex {
         // The tableau reachability test is a screen. A strictly positive lower
         // bound on the identically zero objective proves the domain empty.
         let direction = f64::from(self.dual_row.move_dir);
-        for ((dst, &rho), &scale) in self
-            .farkas_pi
-            .iter_mut()
-            .zip(&self.rho_vec.array)
-            .zip(&self.scaling.row_scale)
+        for ((dst, &rho), &scale) in
+            self.farkas_pi.iter_mut().zip(&self.rho_vec.array).zip(&self.scaling.row_scale)
         {
             *dst = direction * rho * scale;
         }
@@ -1760,12 +1718,9 @@ impl IncrementalDualSimplex {
         for &row in &self.aq_vec.index[..self.aq_vec.count] {
             add_column(self.base_index[row], -direction * self.aq_vec.array[row]);
         }
-        residual
-            .iter()
-            .zip(magnitude.iter())
-            .all(|(&value, &scale)| {
-                value.is_finite() && scale.is_finite() && value.abs() <= 1e-12 * scale
-            })
+        residual.iter().zip(magnitude.iter()).all(|(&value, &scale)| {
+            value.is_finite() && scale.is_finite() && value.abs() <= 1e-12 * scale
+        })
     }
 
     fn collect_inverse_row(&mut self, row: usize) {
@@ -1833,10 +1788,8 @@ impl IncrementalDualSimplex {
                         continue;
                     }
                     self.dse_btran.set_unit(r);
-                    self.factor
-                        .btran(&mut self.dse_btran, self.history_density_btran);
-                    self.reinversion
-                        .record_solve(&self.factor.lu, 1, self.dse_btran.count);
+                    self.factor.btran(&mut self.dse_btran, self.history_density_btran);
+                    self.reinversion.record_solve(&self.factor.lu, 1, self.dse_btran.count);
                     let ratio = self.aq_vec.array[r] * inverse_pivot;
                     let cross = sparse_dot(&self.dse_btran, &self.rho_vec);
                     self.dual_rhs.work_weight[r] = (self.dual_rhs.work_weight[r]
@@ -1847,9 +1800,8 @@ impl IncrementalDualSimplex {
             } else {
                 copy_sparse(&self.rho_vec, &mut self.dse_vec);
                 let input = self.dse_vec.count;
-                let unpermuted_dense = self
-                    .factor
-                    .ftran_dse(&mut self.dse_vec, self.history_density_dse);
+                let unpermuted_dense =
+                    self.factor.ftran_dse(&mut self.dse_vec, self.history_density_dse);
                 self.record_solve_work(input, self.dse_vec.count);
                 self.history_density_dse =
                     0.95 * self.history_density_dse + 0.05 * self.dse_vec.density();
@@ -1944,10 +1896,7 @@ impl IncrementalDualSimplex {
                 && self.updates_since_refactor >= 50
                 && self.reinversion.solve_ticks_due())
             || physical.is_none_or(|slot| {
-                self.factor
-                    .lu
-                    .update_precomputed(&self.aq_mid, &self.btran_u_ep, slot)
-                    .is_err()
+                self.factor.lu.update_precomputed(&self.aq_mid, &self.btran_u_ep, slot).is_err()
             });
         if !rebuild
             && let Some(edit) = &mut self.factor.edits
@@ -1960,10 +1909,8 @@ impl IncrementalDualSimplex {
             if col < self.num_col {
                 let core = edit.slots.len();
                 // Appended cut entries follow the original model entries.
-                for &(r, value) in self.col_entries[col]
-                    .iter()
-                    .rev()
-                    .take_while(|&&(r, _)| r >= core)
+                for &(r, value) in
+                    self.col_entries[col].iter().rev().take_while(|&&(r, _)| r >= core)
                 {
                     edit.border[r - core].push((row, value));
                 }
@@ -2117,11 +2064,8 @@ impl IncrementalDualSimplex {
         // Zero-allocation common path: write unscaled multipliers into self.cert_pi.
         if self.scaling.scaled {
             self.cert_pi.resize(self.num_row, 0.0);
-            for ((dst, &y), &scale) in self
-                .cert_pi
-                .iter_mut()
-                .zip(&self.pi_vec.array)
-                .zip(&self.scaling.row_scale)
+            for ((dst, &y), &scale) in
+                self.cert_pi.iter_mut().zip(&self.pi_vec.array).zip(&self.scaling.row_scale)
             {
                 *dst = y * scale;
             }
@@ -2135,10 +2079,8 @@ impl IncrementalDualSimplex {
         }
         // Lazily build implied bounds only when direct certification fails.
         if self.implied_bounds.is_none() {
-            self.implied_bounds = Some(CertificateBounds::new(
-                self.cert_matrix(),
-                self.original_bounds(),
-            ));
+            self.implied_bounds =
+                Some(CertificateBounds::new(self.cert_matrix(), self.original_bounds()));
             let bound = self.verify_multipliers(&self.cert_pi, 1.0);
             if bound.is_finite() {
                 return bound;
@@ -2820,8 +2762,7 @@ impl IncrementalDualSimplex {
                 }
                 self.flip_rhs.count = cnt;
                 let input = self.flip_rhs.count;
-                self.factor
-                    .ftran(&mut self.flip_rhs, self.history_density_ftran);
+                self.factor.ftran(&mut self.flip_rhs, self.history_density_ftran);
                 self.record_solve_work(input, self.flip_rhs.count);
                 for k in 0..self.flip_rhs.count {
                     let r = self.flip_rhs.index[k];
@@ -2861,8 +2802,7 @@ impl IncrementalDualSimplex {
             // |theta| * initial violation bounds the dual objective gain:
             // each preceding BFRT flip reduces the remaining violation.
             let stationary = theta.abs() * self.dual_row.work_delta.max(1.0) <= self.dual_tol;
-            self.stall
-                .record(iterations, row_out, stationary, warm_solve);
+            self.stall.record(iterations, row_out, stationary, warm_solve);
             match self.update_factor(row_out, deadline) {
                 Ok(true) => {
                     self.refresh_after_pivot_refactor();
@@ -2874,8 +2814,7 @@ impl IncrementalDualSimplex {
             // schedule, exactly like the command line route's DseDrift sample.
             if let Some(row) = self.sample_drift_row(iterations, row_out) {
                 self.pi_vec.set_unit(row);
-                self.factor
-                    .btran(&mut self.pi_vec, self.history_density_btran);
+                self.factor.btran(&mut self.pi_vec, self.history_density_btran);
                 self.record_solve_work(1, self.pi_vec.count);
                 let exact = self.pi_vec.norm2();
                 if !exact.is_finite() || exact == 0.0 {
@@ -3086,8 +3025,7 @@ impl IncrementalDualSimplex {
         }
 
         self.rho_vec.set_unit(basic_row);
-        self.factor
-            .btran(&mut self.rho_vec, self.history_density_btran);
+        self.factor.btran(&mut self.rho_vec, self.history_density_btran);
         // Pricing discards small scaled entries. A cut needs the full row:
         // even a tiny coefficient can contribute arbitrarily far from the LP point.
         let s_b = self.var_scale(self.base_index[basic_row]);
@@ -3162,10 +3100,7 @@ impl IncrementalDualSimplex {
     /// (for structural `< num_col`: `[col_lb, col_ub]`; for logical `num_col + r`: `[-row_ub[r], -row_lb[r]]`).
     pub fn var_bounds(&self, orig_var: usize) -> (f64, f64) {
         if orig_var < self.num_col {
-            (
-                self.unscaled_col_lb[orig_var],
-                self.unscaled_col_ub[orig_var],
-            )
+            (self.unscaled_col_lb[orig_var], self.unscaled_col_ub[orig_var])
         } else {
             let r = orig_var - self.num_col;
             let rlb = self.unscaled_row_lb[r];
@@ -3300,22 +3235,14 @@ mod tests {
         let mut lp = IncrementalDualSimplex::new(&model, false);
         let root = lp.solve(100, None);
         let basis = lp.save_basis();
-        let col = basis
-            .base_index
-            .iter()
-            .copied()
-            .find(|&c| c < model.num_col)
-            .unwrap();
+        let col = basis.base_index.iter().copied().find(|&c| c < model.num_col).unwrap();
         let start = Instant::now();
         for _ in 0..12000 {
             lp.set_col_bounds(col, 0.0, 0.0);
             black_box(lp.solve_probe_with_deadline(100, Some(root.objective + 0.25), None));
             lp.set_col_bounds(col, 0.0, 1.0);
             lp.load_basis(&basis).unwrap();
-            assert_eq!(
-                lp.solve(100, None).objective.to_bits(),
-                root.objective.to_bits()
-            );
+            assert_eq!(lp.solve(100, None).objective.to_bits(), root.objective.to_bits());
         }
         eprintln!(
             "knapsack child probe and parent solve: {:.1} ns",
@@ -3711,11 +3638,8 @@ mod tests {
             // Put the loose slack in another basis slot to exercise distinct
             // row and slot projections, then make a real FT update.
             let mut permuted = lp.save_basis();
-            let slack_slot = permuted
-                .base_index
-                .iter()
-                .position(|&c| c == lp.num_col + loose)
-                .unwrap();
+            let slack_slot =
+                permuted.base_index.iter().position(|&c| c == lp.num_col + loose).unwrap();
             permuted.base_index.swap(slack_slot, 0);
             lp.load_basis(&permuted).unwrap();
             lp.set_all_col_bounds(&model.col_lb, &[1.5, 8.0, INF]);
@@ -3723,9 +3647,7 @@ mod tests {
             assert!(lp.updates_since_refactor > 0);
             let refactors = lp.refactor_count();
             let tiny = 2.0_f64.powi(-56);
-            let kept = lp
-                .add_row_cut(&[0, 1, 2], &[2.0, 1.0, -tiny], -INF, 12.0)
-                .unwrap();
+            let kept = lp.add_row_cut(&[0, 1, 2], &[2.0, 1.0, -tiny], -INF, 12.0).unwrap();
             let tail = lp.add_row_cut(&[1], &[1.0], -INF, 6.0).unwrap();
             for invalid in [&[loose, active][..], &[0], &[loose, loose], &[tail + 1]] {
                 assert!(lp.remove_inactive_cut_rows(invalid).is_err());
@@ -3772,14 +3694,8 @@ mod tests {
     #[test]
     fn warm_probe_rejects_a_cutoff_from_an_upward_rounded_objective() {
         let value = (1.0 + 3.0 * 2.0f64.powi(-28)) * 2.0f64.powi(30);
-        let mut model = make_model(
-            vec![value],
-            vec![value],
-            vec![value],
-            vec![-1.0],
-            vec![1.0],
-            &[],
-        );
+        let mut model =
+            make_model(vec![value], vec![value], vec![value], vec![-1.0], vec![1.0], &[]);
         model.obj_offset = -(value * value);
         let exact = value.mul_add(value, model.obj_offset);
         let cutoff = exact * 0.5;
@@ -3978,9 +3894,7 @@ mod tests {
             assert!(row.contains(&(1, -tiny)) && row.contains(&(2, tiny)));
 
             let smaller = 2.0_f64.powi(-60);
-            let added = solver
-                .add_row_cut(&[0, 1], &[1.0, -smaller], 0.0, 0.0)
-                .unwrap();
+            let added = solver.add_row_cut(&[0, 1], &[1.0, -smaller], 0.0, 0.0).unwrap();
             assert!(solver.get_tableau_row(added).contains(&(1, -smaller)));
         }
     }
@@ -4086,14 +4000,8 @@ mod tests {
     fn test_certified_dual_bound_small_cost_huge_range() {
         // Counterexample: min -5e-8 x s.t. x <= 1e9, 0 <= x <= 1e9.
         // True optimum is x = 1e9, obj = -50.0. Dual bound must NEVER falsely certify 0.0!
-        let model = make_model(
-            vec![-5e-8],
-            vec![0.0],
-            vec![1e9],
-            vec![-INF],
-            vec![1e9],
-            &[(0, 0, 1.0)],
-        );
+        let model =
+            make_model(vec![-5e-8], vec![0.0], vec![1e9], vec![-INF], vec![1e9], &[(0, 0, 1.0)]);
         let mut inc = IncrementalDualSimplex::new(&model, false);
         // Start from x fixed at [0, 0], solve, then widen to [0, 1e9] so x begins nonbasic at LB=0.
         inc.set_col_bounds(0, 0.0, 0.0);
@@ -4105,11 +4013,7 @@ mod tests {
         // Passing cutoff = -10.0 must NOT falsely prune with Cutoff (true opt is -50.0)!
         let r1 = inc.solve(1000, Some(-10.0));
         assert_eq!(r1.status, IncLpStatus::Optimal);
-        assert!(
-            r1.objective <= -50.0 + 1e-6,
-            "expected obj <= -50.0, got {}",
-            r1.objective
-        );
+        assert!(r1.objective <= -50.0 + 1e-6, "expected obj <= -50.0, got {}", r1.objective);
         assert!(
             r1.dual_bound <= -50.0 + 1e-6,
             "expected dual_bound <= -50.0, got {}",
@@ -4138,14 +4042,8 @@ mod tests {
 
     #[test]
     fn solves_phase_one_with_original_cost_and_small_pivot() {
-        let model = make_model(
-            vec![-1.0],
-            vec![0.0],
-            vec![INF],
-            vec![1.0],
-            vec![1.0],
-            &[(0, 0, 1e-9)],
-        );
+        let model =
+            make_model(vec![-1.0], vec![0.0], vec![INF], vec![1.0], vec![1.0], &[(0, 0, 1e-9)]);
         let mut inc = IncrementalDualSimplex::new(&model, false);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let result = inc.solve_with_deadline(1000, None, Some(deadline));
@@ -4160,14 +4058,8 @@ mod tests {
 
     #[test]
     fn small_one_sided_dual_violation_cannot_trigger_cutoff() {
-        let model = make_model(
-            vec![-5e-8],
-            vec![0.0],
-            vec![INF],
-            vec![-INF],
-            vec![1e9],
-            &[(0, 0, 1.0)],
-        );
+        let model =
+            make_model(vec![-5e-8], vec![0.0], vec![INF], vec![-INF], vec![1e9], &[(0, 0, 1.0)]);
         let mut inc = IncrementalDualSimplex::new(&model, false);
         let result = inc.solve(100, Some(-10.0));
 
@@ -4217,14 +4109,8 @@ mod tests {
 
     #[test]
     fn a_rejected_pivot_does_not_prove_infeasibility() {
-        let model = make_model(
-            vec![1.0],
-            vec![0.0],
-            vec![INF],
-            vec![1.0],
-            vec![1.0],
-            &[(0, 0, 1e-15)],
-        );
+        let model =
+            make_model(vec![1.0], vec![0.0], vec![INF], vec![1.0], vec![1.0], &[(0, 0, 1e-15)]);
         let mut inc = IncrementalDualSimplex::new(&model, false);
         assert_eq!(inc.solve(100, None).status, IncLpStatus::NumericalError);
     }
@@ -4239,9 +4125,8 @@ mod tests {
         let mut high = vec![2.0; fixed_col + 1];
         low[fixed_col] = 3.0;
         high[fixed_col] = 3.0;
-        let entries: Vec<_> = (0..ROWS)
-            .flat_map(|r| [(r, 2 * r, 1.0), (r, 2 * r + 1, 1.0)])
-            .collect();
+        let entries: Vec<_> =
+            (0..ROWS).flat_map(|r| [(r, 2 * r, 1.0), (r, 2 * r + 1, 1.0)]).collect();
         let model = make_model(cost, low, high, vec![1.0; ROWS], vec![INF; ROWS], &entries);
         let mut inc = IncrementalDualSimplex::new(&model, false);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -4274,8 +4159,7 @@ mod tests {
         assert!(!inc.is_perturbed);
         assert_eq!(inc.work_cost, inc.orig_cost);
 
-        inc.add_row_cut(&[alternatives[0]], &[1.0], 1.5, INF)
-            .unwrap();
+        inc.add_row_cut(&[alternatives[0]], &[1.0], 1.5, INF).unwrap();
         inc.load_basis(&snapshot).unwrap();
         let cut = inc.solve_with_deadline(1000, None, Some(deadline));
         assert_eq!(cut.status, IncLpStatus::Optimal);
@@ -4746,12 +4630,10 @@ ENDATA
             total_warm += res.iterations;
 
             let row = model.num_row + round - 1;
-            let cols: Vec<usize> = (0..model.num_col)
-                .filter(|&c| c % (round * 11 + 3) == 0)
-                .collect();
+            let cols: Vec<usize> =
+                (0..model.num_col).filter(|&c| c % (round * 11 + 3) == 0).collect();
             let vals: Vec<f64> = cols.iter().map(|&c| 1.0 + (c % 5) as f64 * 0.125).collect();
-            inc.add_row_cut(&cols, &vals, -INF, 1.0e4 + row as f64)
-                .unwrap();
+            inc.add_row_cut(&cols, &vals, -INF, 1.0e4 + row as f64).unwrap();
             let res = inc.solve(100_000, None);
             assert_eq!(res.status, IncLpStatus::Optimal, "cut round {round}");
             total_warm += res.iterations;
