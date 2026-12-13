@@ -83,7 +83,7 @@ Evaluated on homogeneous dual-socket x86\_64 nodes with strict single-node isola
       <td rowspan="9"><a href="https://plato.asu.edu/ftp/lpopt.html"><strong>Mittelmann LPopt (49 public)</strong></a><sup>*</sup><br/>(<em>N</em> = 49, 3600 s)</td>
       <td rowspan="5"><strong>1T</strong></td>
       <td><strong><code>zlp</code> (ours)</strong></td>
-      <td align="right"><strong>33 / 49 (0 Bad)</strong></td>
+      <td align="right">33 / 49 (0 Bad)</td>
       <td align="right"><strong>361.31 s</strong></td>
       <td align="right"><strong>318.44 s</strong></td>
       <td align="right"><strong>1.00×</strong></td>
@@ -97,7 +97,7 @@ Evaluated on homogeneous dual-socket x86\_64 nodes with strict single-node isola
     </tr>
     <tr>
       <td><code>HiGHS HiPO</code></td>
-      <td align="right">38 / 49 (0 Bad)</td>
+      <td align="right"><strong>38 / 49 (0 Bad)</strong></td>
       <td align="right">607.18 s</td>
       <td align="right">595.24 s</td>
       <td align="right">1.68×</td>
@@ -126,14 +126,14 @@ Evaluated on homogeneous dual-socket x86\_64 nodes with strict single-node isola
     </tr>
     <tr>
       <td><strong><code>zlp</code> (ours)</strong></td>
-      <td align="right"><strong>35 / 49 (0 Bad)</strong></td>
+      <td align="right">35 / 49 (0 Bad)</td>
       <td align="right"><strong>157.66 s</strong></td>
       <td align="right"><strong>120.07 s</strong></td>
       <td align="right"><strong>1.33×</strong></td>
     </tr>
     <tr>
       <td><code>HiGHS HiPO</code></td>
-      <td align="right">39 / 49 (0 Bad)</td>
+      <td align="right"><strong>39 / 49 (0 Bad)</strong></td>
       <td align="right">425.29 s</td>
       <td align="right">409.86 s</td>
       <td align="right">3.59×</td>
@@ -149,7 +149,7 @@ Evaluated on homogeneous dual-socket x86\_64 nodes with strict single-node isola
       <td rowspan="10"><a href="https://miplib.zib.de/tag_benchmark.html"><strong>MIPLIB 2017 Benchmark-240 LP Relaxation</strong></a><br/>(<em>N</em> = 240, 120 s)</td>
       <td rowspan="5"><strong>1T</strong></td>
       <td><code>CPLEX 20.1</code></td>
-      <td align="right"><strong>233 / 240 (0 Bad)</strong></td>
+      <td align="right">233 / 240 (0 Bad)</td>
       <td align="right"><strong>3.09 s</strong></td>
       <td align="right"><strong>1.40 s</strong></td>
       <td align="right"><strong>1.00×</strong></td>
@@ -250,7 +250,7 @@ Evaluated on homogeneous dual-socket x86\_64 nodes with strict single-node isola
     </tr>
   </tbody>
 </table>
-<sub>$^*$ Mittelmann LPopt (49 public) covers all 49 publicly available instances of the Mittelmann LPopt benchmark (excluding the 16 undisclosed instances). The Large-Scale LP Collection is a deduplicated pure-LP relaxation suite (excluding `INDICATORS` extensions): [MIPLIB 2017 Collection](https://miplib.zib.de/tag_collection.html) (1,023), UCP/UCTest (110), [MIPLIB 2010](https://miplib2010.zib.de/) (34), [MIPLIB 3.0](https://miplib2010.zib.de/miplib3/miplib.html) (18), and [MIPLIB 2003](https://miplib2010.zib.de/miplib2003/) (12). `SGM10 Ratio` is normalized to `1.00×` for the fastest solver within each `(Benchmark, Threads)` block; the best clean open-source and best clean overall results per block are shown in **bold**.</sub>
+<sub>$^*$ Mittelmann LPopt (49 public) covers all 49 publicly available instances of the Mittelmann LPopt benchmark (excluding the 16 undisclosed instances). The Large-Scale LP Collection is a deduplicated pure-LP relaxation suite (excluding `INDICATORS` extensions): [MIPLIB 2017 Collection](https://miplib.zib.de/tag_collection.html) (1,023), UCP/UCTest (110), [MIPLIB 2010](https://miplib2010.zib.de/) (34), [MIPLIB 3.0](https://miplib2010.zib.de/miplib3/miplib.html) (18), and [MIPLIB 2003](https://miplib2010.zib.de/miplib2003/) (12). `SGM10 Ratio` is normalized to `1.00×` for the fastest solver within each `(Benchmark, Threads)` block; within each metric column, the best clean (`0 Bad`) overall cell and the best clean open-source cell are shown in **bold**.</sub>
 
 ## License
 
